@@ -1,5 +1,6 @@
 import { PosOrder, PrinterBridgeSettings } from '../types/pos';
 import { useCachedLogo } from '../utils/imageCache';
+import { formatKarachiOrderTime } from '../utils/karachiTime';
 
 interface ThermalBillCardProps {
   order: PosOrder;
@@ -56,8 +57,8 @@ export function ThermalBillCard({ order, settings, isDraft = false }: ThermalBil
           <span className="font-semibold text-slate-950">{serviceLabel}</span>
         </div>
         <div className="flex items-center justify-between gap-2 text-slate-700">
-          <span>Date</span>
-          <span>{order.createdAt}</span>
+          <span>Date (PKT)</span>
+          <span className="tabular-nums">{formatKarachiOrderTime(order.createdAt)}</span>
         </div>
         <div className="flex items-center justify-between gap-2 text-slate-700">
           <span>Customer</span>
@@ -143,16 +144,12 @@ export function ThermalBillCard({ order, settings, isDraft = false }: ThermalBil
           <span className="tabular-nums">Rs. {order.grandTotal.toLocaleString()}</span>
         </div>
 
-        <div className="mt-2 rounded-md bg-slate-100 py-1.5 text-center text-[11px] font-bold text-slate-900">
-          {order.paymentStatus === 'Paid'
-            ? `PAID · ${order.paymentMethod.toUpperCase()}`
-            : 'CASH ON DELIVERY / DUE'}
-        </div>
-
-        <div className="pt-2 text-center text-[10px] text-slate-500">
+        <div className="pt-2.5 text-center text-[10.5px] font-semibold text-slate-700">
           <div>Thank you · Order online at agha.pizza</div>
           {settings.cashierPrinterName && (
-            <div className="mt-0.5 truncate">Printer: {settings.cashierPrinterName}</div>
+            <div className="mt-0.5 text-[10px] font-normal text-slate-500 truncate">
+              Printer: {settings.cashierPrinterName}
+            </div>
           )}
         </div>
       </div>

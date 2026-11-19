@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  Clock,
   Coffee,
   CupSoda,
   Eye,
@@ -28,7 +29,8 @@ import {
   PrinterBridgeSettings,
   RiderRecord,
 } from '../types/pos';
-import { useCachedLogo } from '../utils/imageCache';
+import { resolveCachedProductImageUrl, useCachedLogo } from '../utils/imageCache';
+import { formatKarachiBillStamp, useKarachiClock } from '../utils/karachiTime';
 import { BillPreviewModal } from './BillPreviewModal';
 
 function getCategoryIcon(cat: string) {
@@ -61,12 +63,35 @@ function ProductCardImage({
   const [stage, setStage] = useState<'primary' | 'fallback' | 'logo'>(() =>
     src ? 'primary' : fallbackSrc ? 'fallback' : 'logo'
   );
+  const [cachedPrimarySrc, setCachedPrimarySrc] = useState<string | undefined>(src);
   const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let objectUrlToRevoke: string | null = null;
+    setCachedPrimarySrc(src);
+    if (src) {
+      void resolveCachedProductImageUrl(src).then((resolved) => {
+        if (!active) {
+          if (resolved && resolved.startsWith('blob:')) URL.revokeObjectURL(resolved);
+          return;
+        }
+        if (resolved) {
+          if (resolved.startsWith('blob:')) objectUrlToRevoke = resolved;
+          setCachedPrimarySrc(resolved);
+        }
+      });
+    }
+    return () => {
+      active = false;
+      if (objectUrlToRevoke) URL.revokeObjectURL(objectUrlToRevoke);
+    };
+  }, [src]);
 
   // Reset image load state when product image URL updates (e.g. Refresh Products & Images)
   const resolvedSrc =
-    stage === 'primary' && src
-      ? src
+    stage === 'primary' && cachedPrimarySrc
+      ? cachedPrimarySrc
       : stage === 'fallback' && fallbackSrc
       ? fallbackSrc
       : logoSrc;
@@ -124,6 +149,8 @@ interface PosTerminalPanelProps {
   customers: CustomerRecord[];
   riders: RiderRecord[];
   settings: PrinterBridgeSettings;
+  isOnline?: boolean;
+  pendingSyncCount?: number;
   prefillCustomer?: CustomerRecord | null;
   onClearPrefill?: () => void;
   onSyncMenu?: () => void;
@@ -151,6 +178,8 @@ export function PosTerminalPanel({
   customers,
   riders,
   settings,
+  isOnline = true,
+  pendingSyncCount = 0,
   prefillCustomer,
   onClearPrefill,
   onSyncMenu,
@@ -176,11 +205,11 @@ export function PosTerminalPanel({
   const [discount, setDiscount] = useState(0);
   const [deliveryCharge, setDeliveryCharge] = useState(100);
   const [notes, setNotes] = useState('');
-  const [paidNow, setPaidNow] = useState(false);
   const [autoPrint, setAutoPrint] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const cachedLogo = useCachedLogo();
+  const karachiClock = useKarachiClock();
 
   const categoryList = useMemo(() => {
     const counts = new Map<string, number>();
@@ -296,7 +325,7 @@ export function PosTerminalPanel({
       discount: safeDiscount,
       deliveryCharge: safeDelivery,
       notes: notes.trim(),
-      paidNow,
+      paidNow: false,
       autoPrint,
       items: cart,
     });
@@ -309,7 +338,9 @@ export function PosTerminalPanel({
     setRiderId('');
     onClearPrefill?.();
     setFeedback(
-      autoPrint
+      !isOnline
+        ? 'Bill saved offline & queued to auto-sync to agha.pizza DB when internet returns.'
+        : autoPrint
         ? 'Order saved and sent to PC Auto-Print Queue (KOT + Customer Bill).'
         : 'Order saved to Cashier Queue.'
     );
@@ -325,12 +356,8 @@ export function PosTerminalPanel({
       serviceType,
       source: 'POS',
       status: 'Confirmed',
-      paymentStatus: paidNow ? 'Paid' : 'Unpaid',
-      paymentMethod: paidNow
-        ? 'Cash'
-        : serviceType === 'DELIVERY'
-        ? 'COD'
-        : 'At counter',
+      paymentStatus: 'Unpaid',
+      paymentMethod: serviceType === 'DELIVERY' ? 'COD' : 'At counter',
       tableNumber: serviceType === 'DINE_IN' ? tableNumber : undefined,
       customerName: customerName.trim() || 'Walk-in Customer',
       customerPhone: customerPhone.trim(),
@@ -354,14 +381,13 @@ export function PosTerminalPanel({
       kotSent: false,
       kotPrintCount: 0,
       receiptPrintCount: 0,
-      createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+      createdAt: formatKarachiBillStamp(),
     };
   }, [
     cart,
     riderId,
     riders,
     serviceType,
-    paidNow,
     tableNumber,
     customerName,
     customerPhone,
@@ -374,8 +400,8 @@ export function PosTerminalPanel({
   ]);
 
   return (
-    <div className="grid grid-cols-1 gap-6 xl:grid-cols-[1fr_424px]">
-      <section className="surface-card p-5 lg:p-6">
+    <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_380px] xl:grid-cols-[minmax(0,1fr)_416px] items-start">
+      <section className="surface-card p-5 lg:p-6 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-4">
           <div>
             <h1 className="text-xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-zinc-50">
@@ -383,9 +409,13 @@ export function PosTerminalPanel({
             </h1>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
               <span className="font-mono tabular-nums">{filteredMenu.length}</span> of{' '}
-              <span className="font-mono tabular-nums">{menu.length}</span> products · Live{' '}
-              <span className="font-mono">agha.pizza</span> images
+              <span className="font-mono tabular-nums">{menu.length}</span> products cached
               {lastSyncedLabel ? ` · Synced ${lastSyncedLabel}` : ''}
+              {!isOnline
+                ? ` · Offline mode${pendingSyncCount > 0 ? ` (${pendingSyncCount} pending DB sync)` : ''}`
+                : pendingSyncCount > 0
+                ? ` · Syncing ${pendingSyncCount} offline bill(s)...`
+                : ''}
             </p>
           </div>
 
@@ -418,8 +448,8 @@ export function PosTerminalPanel({
                 type="button"
                 disabled={syncingMenu}
                 onClick={onSyncMenu}
-                title="Fetch latest products and updated images from agha.pizza"
-                className="btn-secondary btn-sm shrink-0"
+                title="Download updated products and images from agha.pizza"
+                className="btn-secondary btn-md shrink-0"
               >
                 <RefreshCw
                   className={`h-3.5 w-3.5 ${syncingMenu ? 'animate-spin' : ''}`}
@@ -470,7 +500,7 @@ export function PosTerminalPanel({
         </nav>
 
         {syncingMenu && menu.length === 0 ? (
-          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 2xl:grid-cols-3">
             {Array.from({ length: 6 }).map((_, idx) => (
               <div
                 key={idx}
@@ -499,13 +529,13 @@ export function PosTerminalPanel({
                 setSearch('');
                 setCategory('All');
               }}
-              className="btn-secondary btn-sm mt-4"
+              className="btn-secondary btn-md mt-4"
             >
               Show All Products
             </button>
           </div>
         ) : (
-          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 h-fit">
+          <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 2xl:grid-cols-3 h-fit">
             {filteredMenu.map((product, idx) => {
               const activeSize =
                 selectedSizes[product.id] || product.sizes?.[0]?.sizeName || 'Small';
@@ -596,7 +626,7 @@ export function PosTerminalPanel({
                     <button
                       type="button"
                       onClick={() => addProductToCart(product)}
-                      className={`btn-sm w-full ${inBillQty > 0 ? 'btn-primary' : 'btn-dark'}`}
+                      className={`btn-md w-full ${inBillQty > 0 ? 'btn-primary' : 'btn-dark'}`}
                     >
                       <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
                       <span>
@@ -611,45 +641,55 @@ export function PosTerminalPanel({
         )}
       </section>
 
-      <aside className="surface-card flex flex-col justify-between overflow-hidden h-fit lg:sticky lg:top-6">
-        <div className="flex items-center justify-between gap-3 border-b border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 px-5 py-4">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#c8172c]/10 dark:bg-[#c8172c]/20 text-[#c8172c] dark:text-red-400">
-              <Receipt className="h-4 w-4" strokeWidth={1.75} />
-            </span>
-            <div className="min-w-0">
-              <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-50 leading-tight">
-                Bill Ticket
-              </h2>
-              <p className="text-[11.5px] text-slate-500 dark:text-zinc-400 tabular-nums">
-                <span className="font-mono font-medium">
-                  {cart.reduce((s, i) => s + i.qty, 0)}
-                </span>{' '}
-                items ·{' '}
-                {serviceType === 'DINE_IN'
-                  ? `Table ${tableNumber}`
-                  : serviceType === 'PICKUP'
-                  ? 'Takeaway'
-                  : 'Delivery'}
-              </p>
+      <aside className="surface-card flex flex-col justify-between overflow-hidden h-fit lg:sticky lg:top-5">
+        <div className="border-b border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 px-5 py-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#c8172c]/10 dark:bg-[#c8172c]/20 text-[#c8172c] dark:text-red-400">
+                <Receipt className="h-4 w-4" strokeWidth={1.75} />
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-50 leading-tight">
+                  Bill Ticket
+                </h2>
+                <p className="text-[11.5px] text-slate-500 dark:text-zinc-400 tabular-nums">
+                  <span className="font-mono font-medium">
+                    {cart.reduce((s, i) => s + i.qty, 0)}
+                  </span>{' '}
+                  items ·{' '}
+                  {serviceType === 'DINE_IN'
+                    ? `Table ${tableNumber}`
+                    : serviceType === 'PICKUP'
+                    ? 'Takeaway'
+                    : 'Delivery'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {cart.length > 0 && (
+                <>
+                  <span className="font-mono text-sm font-bold text-slate-900 dark:text-zinc-100 tabular-nums">
+                    Rs. {grandTotal.toLocaleString()}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCart([])}
+                    className="btn-secondary btn-sm"
+                  >
+                    Clear
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {cart.length > 0 && (
-              <>
-                <span className="font-mono text-sm font-bold text-slate-900 dark:text-zinc-100 tabular-nums">
-                  Rs. {grandTotal.toLocaleString()}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setCart([])}
-                  className="btn-secondary btn-sm"
-                >
-                  Clear
-                </button>
-              </>
-            )}
+          <div className="flex items-center justify-between gap-2 border-t border-slate-200/60 dark:border-zinc-800/80 pt-2 text-[11px] text-slate-500 dark:text-zinc-400">
+            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-slate-700 dark:text-zinc-300">
+              <Clock className="h-3.5 w-3.5 text-[#c8172c] shrink-0" strokeWidth={1.75} />
+              <span>{karachiClock.timeStr} PKT</span>
+            </span>
+            <span className="font-mono tabular-nums">{karachiClock.dateStr} · Karachi</span>
           </div>
         </div>
 
@@ -928,32 +968,22 @@ export function PosTerminalPanel({
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 text-xs text-slate-700 dark:text-zinc-300">
-              <label className="flex items-center gap-2 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 px-2.5 py-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={paidNow}
-                  onChange={(e) => setPaidNow(e.target.checked)}
-                />
-                <span>Paid cash now</span>
-              </label>
-              <label className="flex items-center gap-2 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 px-2.5 py-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={autoPrint}
-                  onChange={(e) => setAutoPrint(e.target.checked)}
-                />
-                <span>Auto-print bill</span>
-              </label>
-            </div>
+            <label className="flex items-center gap-2.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 px-3 py-2 text-xs text-slate-700 dark:text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoPrint}
+                onChange={(e) => setAutoPrint(e.target.checked)}
+              />
+              <span>Auto-print KOT + 80mm Customer Bill</span>
+            </label>
           </div>
 
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-[auto_1fr] pt-1">
+          <div className="grid grid-cols-2 gap-2.5 pt-1">
             <button
               type="button"
               disabled={!cart.length}
               onClick={() => setPreviewOpen(true)}
-              className="btn-success btn-lg"
+              className="btn-success btn-md h-10 w-full"
             >
               <Eye className="h-4 w-4" strokeWidth={1.75} />
               <span>Preview Bill</span>
@@ -961,10 +991,10 @@ export function PosTerminalPanel({
             <button
               type="button"
               onClick={handleSubmitOrder}
-              className="btn-primary btn-lg"
+              className="btn-primary btn-md h-10 w-full"
             >
               <Printer className="h-4 w-4" strokeWidth={1.75} />
-              <span>Create Bill &amp; Print</span>
+              <span>Create &amp; Print</span>
             </button>
           </div>
         </div>

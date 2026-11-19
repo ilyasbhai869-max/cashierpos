@@ -1,5 +1,6 @@
 <?php
 declare(strict_types=1);
+date_default_timezone_set('Asia/Karachi');
 
 @ini_set('display_errors', '0');
 $GLOBALS['__agha_pos_sent'] = false;

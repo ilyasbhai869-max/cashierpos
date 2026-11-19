@@ -388,6 +388,7 @@ echo json_encode([
 export function buildUpdatedPrinterQueuePhp(): string {
   return `<?php
 declare(strict_types=1);
+date_default_timezone_set('Asia/Karachi');
 
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
@@ -609,7 +610,7 @@ function agha_enqueue_order_print_jobs(PDO $pdo, int $orderId, string $kind, int
         $lines[] = ['text' => $t === 'kot' ? 'KITCHEN ORDER TICKET' : 'CUSTOMER BILL', 'bold' => true, 'size' => 12];
         $lines[] = ['text' => 'ORDER: ' . $order['order_number'], 'bold' => true, 'size' => 11];
         $lines[] = ['text' => 'SERVICE: ' . $service, 'bold' => true];
-        $lines[] = ['text' => 'DATE: ' . date('d/m/Y g:i A', strtotime((string)$order['created_at']))];
+        $lines[] = ['text' => 'DATE: ' . date('d/m/Y g:i A') . ' PKT'];
         if (!empty($order['customer_name'])) $lines[] = ['text' => 'CUSTOMER: ' . $order['customer_name'], 'bold' => true];
         if (!empty($order['phone'])) $lines[] = ['text' => 'PHONE: ' . $order['phone']];
         if ($order['order_type'] === 'DELIVERY') {
@@ -630,7 +631,6 @@ function agha_enqueue_order_print_jobs(PDO $pdo, int $orderId, string $kind, int
         if ($t === 'receipt') {
             $lines[] = ['text' => str_repeat('-', 32)];
             $lines[] = ['text' => 'TOTAL: Rs. ' . number_format((float)$order['grand_total'], 0), 'bold' => true, 'size' => 12];
-            $lines[] = ['text' => $order['payment_status'] === 'Paid' ? 'PAID · ' . $order['payment_method'] : 'CASH ON DELIVERY / DUE', 'bold' => true];
             $lines[] = ['text' => 'THANK YOU · AGHA PIZZA', 'bold' => true];
         }
         $printerName = trim((string)setting($t === 'kot' ? 'kitchen_printer_name' : 'cashier_printer_name'));
@@ -646,6 +646,7 @@ function agha_enqueue_order_print_jobs(PDO $pdo, int $orderId, string $kind, int
 export function buildPosDesktopPhp(): string {
   return `<?php
 declare(strict_types=1);
+date_default_timezone_set('Asia/Karachi');
 
 @ini_set('display_errors', '0');
 $GLOBALS['__agha_pos_sent'] = false;

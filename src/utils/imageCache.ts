@@ -20,6 +20,25 @@ export function getCachedLogoSync(): string {
   return AGHA_LOGO_PATH;
 }
 
+export async function resolveCachedProductImageUrl(url?: string): Promise<string | undefined> {
+  if (!url) return undefined;
+  if (url.startsWith('data:') || url.startsWith('blob:')) return url;
+  if (typeof caches === 'undefined') return url;
+  try {
+    const cache = await caches.open(CACHE_NAME);
+    const match = await cache.match(url);
+    if (match && match.type !== 'opaque' && match.ok) {
+      const blob = await match.blob();
+      if (blob.size > 0) {
+        return URL.createObjectURL(blob);
+      }
+    }
+  } catch {
+    // Fall back to direct URL
+  }
+  return url;
+}
+
 export function warmProductImageUrls(urls: string[], forceRefresh = false): void {
   const unique = Array.from(new Set(urls.map((u) => u.trim()).filter(Boolean)));
   if (unique.length === 0) return;
@@ -32,13 +51,37 @@ export function warmProductImageUrls(urls: string[], forceRefresh = false): void
           await Promise.allSettled(
             unique.map(async (u) => {
               await cache.delete(u);
-              const req = new Request(u, { cache: 'reload', mode: 'no-cors' });
-              const res = await fetch(req);
-              await cache.put(u, res);
+              const req = new Request(u, { cache: 'reload', mode: 'cors' });
+              try {
+                const res = await fetch(req);
+                if (res.ok) {
+                  await cache.put(u, res);
+                  return;
+                }
+              } catch {
+                // Retry opaque no-cors cache if server restricts CORS on images
+              }
+              const opaqueRes = await fetch(new Request(u, { cache: 'reload', mode: 'no-cors' }));
+              await cache.put(u, opaqueRes);
             })
           );
         } else {
-          await Promise.allSettled(unique.map((u) => cache.add(u)));
+          await Promise.allSettled(
+            unique.map(async (u) => {
+              const existing = await cache.match(u);
+              if (existing) return;
+              try {
+                const corsRes = await fetch(new Request(u, { mode: 'cors' }));
+                if (corsRes.ok) {
+                  await cache.put(u, corsRes);
+                  return;
+                }
+              } catch {
+                // Fall back to no-cors cache
+              }
+              await cache.add(u);
+            })
+          );
         }
       })
       .catch(() => {});
