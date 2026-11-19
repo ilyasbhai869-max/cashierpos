@@ -1,0 +1,1833 @@
+import JSZip from 'jszip';
+import { PrinterBridgeSettings } from '../types/pos';
+import { buildPngAndIcoFromLogo } from './imageCache';
+
+export interface PhpSnippetFile {
+  id: string;
+  filename: string;
+  serverPath: string;
+  summary: string;
+  code: string;
+}
+
+export function buildDbPhp(): string {
+  return `<?php
+declare(strict_types=1);
+
+/**
+ * Agha Pizza & Food Centre (agha.pizza)
+ * Production Database Connection & Helper Layer (PDO MySQL)
+ * Place at: /includes/db.php
+ */
+
+date_default_timezone_set('Asia/Karachi');
+
+if (!defined('AGHA_DB_HOST')) define('AGHA_DB_HOST', getenv('DB_HOST') ?: '127.0.0.1');
+if (!defined('AGHA_DB_NAME')) define('AGHA_DB_NAME', getenv('DB_NAME') ?: 'agha_pizza_pos');
+if (!defined('AGHA_DB_USER')) define('AGHA_DB_USER', getenv('DB_USER') ?: 'agha_user');
+if (!defined('AGHA_DB_PASS')) define('AGHA_DB_PASS', getenv('DB_PASS') ?: 'CHANGE_THIS_PASSWORD');
+if (!defined('AGHA_DB_CHARSET')) define('AGHA_DB_CHARSET', 'utf8mb4');
+
+if (!function_exists('agha_cors_headers')) {
+    function agha_cors_headers(): void
+    {
+        if (!headers_sent()) {
+            header('Access-Control-Allow-Origin: *');
+            header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+            header('Access-Control-Allow-Headers: Content-Type, X-Printer-Token, Authorization');
+            header('Content-Type: application/json; charset=utf-8');
+        }
+
+        if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
+            http_response_code(204);
+            exit;
+        }
+    }
+}
+
+if (!function_exists('db')) {
+    function db(): PDO
+    {
+        static $pdo = null;
+        if ($pdo instanceof PDO) {
+            return $pdo;
+        }
+
+        $dsn = sprintf(
+            'mysql:host=%s;dbname=%s;charset=%s',
+            AGHA_DB_HOST,
+            AGHA_DB_NAME,
+            AGHA_DB_CHARSET
+        );
+
+        try {
+            $pdo = new PDO($dsn, AGHA_DB_USER, AGHA_DB_PASS, [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                PDO::ATTR_EMULATE_PREPARES => false,
+                PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci, time_zone = '+05:00'",
+            ]);
+        } catch (PDOException $e) {
+            agha_cors_headers();
+            http_response_code(500);
+            echo json_encode([
+                'ok' => false,
+                'error' => 'Database connection failed: ' . $e->getMessage(),
+                'hint' => 'Check AGHA_DB_HOST, AGHA_DB_NAME, AGHA_DB_USER, AGHA_DB_PASS in /includes/db.php',
+            ], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+
+        return $pdo;
+    }
+}
+
+if (!function_exists('agha_setting')) {
+    function agha_setting(string $key, string $default = ''): string
+    {
+        static $cache = null;
+        if ($cache === null) {
+            $cache = [];
+            try {
+                $rows = db()->query('SELECT setting_key, setting_value FROM ilayas_settings')->fetchAll();
+                foreach ($rows as $row) {
+                    $cache[(string)$row['setting_key']] = (string)$row['setting_value'];
+                }
+            } catch (Throwable $e) {
+                $cache = [];
+            }
+        }
+        return $cache[$key] ?? $default;
+    }
+}
+
+if (!function_exists('setting')) {
+    function setting(string $key, string $default = ''): string
+    {
+        return agha_setting($key, $default);
+    }
+}
+
+if (!function_exists('agha_set_setting')) {
+    function agha_set_setting(string $key, string $value): void
+    {
+        $stmt = db()->prepare(
+            'INSERT INTO ilayas_settings(setting_key, setting_value) VALUES(?, ?)
+             ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)'
+        );
+        $stmt->execute([$key, $value]);
+    }
+}
+
+if (!function_exists('next_daily_order_number')) {
+    function next_daily_order_number(PDO $pdo): string
+    {
+        $count = (int)$pdo->query("SELECT COUNT(*) FROM ilayas_orders WHERE DATE(created_at) = CURRENT_DATE")->fetchColumn();
+        return 'AGH-' . date('ymd') . '-' . str_pad((string)($count + 1), 3, '0', STR_PAD_LEFT);
+    }
+}
+`;
+}
+
+export function buildPosAuthPhp(): string {
+  return `<?php
+declare(strict_types=1);
+
+/**
+ * Agha POS Desktop Login & API Health Test Endpoint
+ * Place at: /admin/api/pos-auth.php
+ * - GET  ?action=ping : Tests PHP + MySQL db() + tables + settings (no login needed)
+ * - POST              : Verifies staff login against ilayas_admins and returns bridge_token
+ */
+
+@ini_set('display_errors', '0');
+$GLOBALS['__agha_sent'] = false;
+
+$aghaCors = static function (): void {
+    if (!headers_sent()) {
+        header('Access-Control-Allow-Origin: *');
+        header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+        header('Access-Control-Allow-Headers: Content-Type, X-Printer-Token, Authorization');
+        header('Content-Type: application/json; charset=utf-8');
+    }
+};
+
+$aghaCors();
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
+    $GLOBALS['__agha_sent'] = true;
+    http_response_code(204);
+    exit;
+}
+
+$aghaSend = static function (array $payload, int $status = 200) use ($aghaCors): void {
+    $GLOBALS['__agha_sent'] = true;
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    $aghaCors();
+    http_response_code($status);
+    $encoded = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    if ($encoded === false) {
+        $encoded = json_encode([
+            'ok' => false,
+            'error' => 'JSON encode error: ' . json_last_error_msg(),
+        ]);
+    }
+    echo $encoded;
+    exit;
+};
+
+register_shutdown_function(static function () use ($aghaCors): void {
+    if (!empty($GLOBALS['__agha_sent'])) {
+        return;
+    }
+    $err = error_get_last();
+    $buffered = '';
+    while (ob_get_level() > 0) {
+        $chunk = @ob_get_clean();
+        if (is_string($chunk)) {
+            $buffered .= $chunk;
+        }
+    }
+    $aghaCors();
+    http_response_code(500);
+    $msg = $err
+        ? ($err['message'] . ' in ' . basename((string)$err['file']) . ':' . $err['line'])
+        : ($buffered !== '' ? trim(strip_tags($buffered)) : 'Script exited unexpectedly without JSON output (check includes/bootstrap.php or includes/db.php).');
+    echo json_encode([
+        'ok' => false,
+        'error' => 'PHP Shutdown Error: ' . $msg,
+    ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+});
+
+ob_start();
+$bootstrapPath = dirname(__DIR__, 2) . '/includes/bootstrap.php';
+$dbPath = dirname(__DIR__, 2) . '/includes/db.php';
+if (is_file($bootstrapPath)) {
+    require $bootstrapPath;
+} elseif (is_file($dbPath)) {
+    require $dbPath;
+} else {
+    $aghaSend([
+        'ok' => false,
+        'error' => 'Missing /includes/bootstrap.php and /includes/db.php on server.',
+    ], 500);
+}
+if (ob_get_level() > 0) {
+    @ob_end_clean();
+}
+
+$readSetting = static function (string $key): string {
+    if (function_exists('setting')) return trim((string)setting($key));
+    if (function_exists('agha_setting')) return trim((string)agha_setting($key));
+    return '';
+};
+
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET') {
+    try {
+        if (!function_exists('db')) {
+            $aghaSend(['ok' => false, 'error' => 'db() helper not defined in bootstrap.php or db.php.'], 500);
+        }
+        $pdo = db();
+        $pdo->query('SELECT 1');
+        $tablesToCheck = [
+            'ilayas_admins',
+            'ilayas_settings',
+            'ilayas_orders',
+            'ilayas_customers',
+            'ilayas_riders',
+            'ilayas_printer_queue',
+        ];
+        $tablesStatus = [];
+        foreach ($tablesToCheck as $tbl) {
+            $exists = $pdo->query("SHOW TABLES LIKE " . $pdo->quote($tbl))->fetchColumn();
+            $tablesStatus[$tbl] = (bool)$exists;
+        }
+        $adminCount = !empty($tablesStatus['ilayas_admins'])
+            ? (int)$pdo->query("SELECT COUNT(*) FROM ilayas_admins WHERE active=1")->fetchColumn()
+            : 0;
+
+        $aghaSend([
+            'ok' => true,
+            'service' => 'Agha POS API Ready',
+            'php_version' => PHP_VERSION,
+            'db_connected' => true,
+            'tables' => $tablesStatus,
+            'active_staff_count' => $adminCount,
+            'has_bridge_token' => $readSetting('cashier_printer_bridge_token') !== '',
+            'kitchen_printer_name' => $readSetting('kitchen_printer_name'),
+            'cashier_printer_name' => $readSetting('cashier_printer_name'),
+            'server_time' => date('Y-m-d H:i:s'),
+        ]);
+    } catch (Throwable $e) {
+        $aghaSend([
+            'ok' => false,
+            'error' => 'API health check failed: ' . $e->getMessage(),
+        ], 500);
+    }
+}
+
+$raw = file_get_contents('php://input');
+$json = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+$input = is_array($json) ? $json : $_POST;
+
+$username = trim((string)($input['username'] ?? ''));
+$password = (string)($input['password'] ?? '');
+
+if ($username === '' || $password === '') {
+    $aghaSend(['ok' => false, 'error' => 'Username and password are required.'], 422);
+}
+
+try {
+    $pdo = db();
+    $stmt = $pdo->prepare('SELECT id, username, password_hash, role, active FROM ilayas_admins WHERE username = ? LIMIT 1');
+    $stmt->execute([$username]);
+    $admin = $stmt->fetch();
+
+    if (!$admin || !(int)$admin['active'] || !password_verify($password, (string)$admin['password_hash'])) {
+        $aghaSend(['ok' => false, 'error' => 'Invalid username or password.'], 401);
+    }
+
+    if (!in_array((string)$admin['role'], ['Cashier', 'Manager', 'Super Admin', 'Waiter'], true)) {
+        $aghaSend(['ok' => false, 'error' => 'This account does not have POS counter access.'], 403);
+    }
+
+    $bridgeToken = $readSetting('cashier_printer_bridge_token');
+    if ($bridgeToken === '') {
+        $bridgeToken = bin2hex(random_bytes(24));
+        $pdo->prepare("INSERT INTO ilayas_settings(setting_key, setting_value) VALUES('cashier_printer_bridge_token', ?) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)")
+            ->execute([$bridgeToken]);
+    }
+
+    $aghaSend([
+        'ok' => true,
+        'user' => [
+            'id' => (int)$admin['id'],
+            'username' => (string)$admin['username'],
+            'role' => (string)$admin['role'],
+        ],
+        'bridge_token' => $bridgeToken,
+        'kitchen_printer_name' => $readSetting('kitchen_printer_name'),
+        'cashier_printer_name' => $readSetting('cashier_printer_name'),
+    ]);
+} catch (Throwable $e) {
+    $aghaSend([
+        'ok' => false,
+        'error' => 'Login API database error: ' . $e->getMessage(),
+    ], 500);
+}
+`;
+}
+
+export function buildPrinterSyncPhp(): string {
+  return `<?php
+declare(strict_types=1);
+
+/**
+ * Unified PC-to-Server Printer Sync API
+ * Place at: /admin/api/printer-sync.php
+ * Saves the PC's connected Windows printer into ilayas_settings so Website,
+ * Mobile App, Waiter tablets, and Desktop POS all print to the SAME connected printer.
+ */
+
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, X-Printer-Token, Authorization');
+header('Content-Type: application/json; charset=utf-8');
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') { http_response_code(204); exit; }
+
+$bootstrapPath = dirname(__DIR__, 2) . '/includes/bootstrap.php';
+if (is_file($bootstrapPath)) {
+    require $bootstrapPath;
+} else {
+    require dirname(__DIR__, 2) . '/includes/db.php';
+}
+
+header('Access-Control-Allow-Origin: *');
+header('Content-Type: application/json; charset=utf-8');
+
+$providedToken = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? ''));
+$bridgeToken = trim((string)setting('cashier_printer_bridge_token'));
+if ($providedToken === '' || $bridgeToken === '' || !hash_equals($bridgeToken, $providedToken)) {
+    http_response_code(403);
+    echo json_encode(['ok' => false, 'error' => 'Invalid X-Printer-Token.']);
+    exit;
+}
+
+$raw = file_get_contents('php://input');
+$json = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+$input = is_array($json) ? $json : $_POST;
+
+$kitchen = trim((string)($input['kitchen_printer_name'] ?? ''));
+$cashier = trim((string)($input['cashier_printer_name'] ?? ''));
+$autoPrint = (string)($input['auto_print_enabled'] ?? '1');
+
+$pdo = db();
+$upsert = $pdo->prepare(
+    'INSERT INTO ilayas_settings(setting_key, setting_value) VALUES(?, ?)
+     ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)'
+);
+
+if ($kitchen !== '') {
+    $upsert->execute(['kitchen_printer_name', $kitchen]);
+}
+if ($cashier !== '') {
+    $upsert->execute(['cashier_printer_name', $cashier]);
+}
+$upsert->execute(['auto_print_enabled', $autoPrint === '0' ? '0' : '1']);
+
+echo json_encode([
+    'ok' => true,
+    'kitchen_printer_name' => $kitchen ?: trim((string)setting('kitchen_printer_name')),
+    'cashier_printer_name' => $cashier ?: trim((string)setting('cashier_printer_name')),
+    'message' => 'Unified printer saved on agha.pizza for Website, Mobile App, and Desktop POS.',
+], JSON_UNESCAPED_UNICODE);
+`;
+}
+
+export function buildUpdatedPrinterQueuePhp(): string {
+  return `<?php
+declare(strict_types=1);
+
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, X-Printer-Token, Authorization');
+header('Content-Type: application/json; charset=utf-8');
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') { http_response_code(204); exit; }
+
+$bootstrapPath = dirname(__DIR__, 2) . '/includes/bootstrap.php';
+if (is_file($bootstrapPath)) {
+    require $bootstrapPath;
+} else {
+    require dirname(__DIR__, 2) . '/includes/db.php';
+}
+
+header('Access-Control-Allow-Origin: *');
+header('Content-Type: application/json; charset=utf-8');
+
+$reply = static function (array $data, int $status = 200): void {
+    http_response_code($status);
+    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    exit;
+};
+
+$action = (string)($_POST['action'] ?? $_GET['action'] ?? '');
+$providedToken = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? $_POST['token'] ?? ''));
+$bridgeToken = trim((string)setting('cashier_printer_bridge_token'));
+
+// 1) PC Bridge, Website & Mobile App Auto-Print Endpoints (authenticated by X-Printer-Token)
+if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $providedToken)) {
+    $pdo = db();
+
+    if ($action === 'claim') {
+        // Auto-enqueue new online orders (Website / Mobile App) not yet in printer queue
+        try {
+            $autoPrintOn = trim((string)(function_exists('setting') ? setting('auto_print_enabled', '1') : '1'));
+            if ($autoPrintOn !== '0') {
+                $pendingOnline = $pdo->query(
+                    "SELECT o.id FROM ilayas_orders o
+                     WHERE o.status='Pending'
+                       AND o.waiter_id IS NULL
+                       AND o.cashier_id IS NULL
+                       AND o.created_at >= DATE_SUB(NOW(), INTERVAL 2 HOUR)
+                       AND NOT EXISTS (SELECT 1 FROM ilayas_printer_queue q WHERE q.order_id = o.id)
+                     ORDER BY o.id ASC LIMIT 3"
+                )->fetchAll(PDO::FETCH_COLUMN);
+                foreach ($pendingOnline as $onlineOrderId) {
+                    agha_enqueue_order_print_jobs($pdo, (int)$onlineOrderId, 'both', 0);
+                }
+            }
+        } catch (Throwable $ignore) {
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $pdo->exec("UPDATE ilayas_printer_queue SET status='queued',claimed_at=NULL WHERE status='printing' AND claimed_at < DATE_SUB(NOW(),INTERVAL 3 MINUTE)");
+            $query = $pdo->query("SELECT * FROM ilayas_printer_queue WHERE status='queued' ORDER BY requested_at,id LIMIT 1 FOR UPDATE");
+            $job = $query->fetch();
+            if (!$job) {
+                $pdo->commit();
+                $reply(['ok' => true, 'job' => null]);
+            }
+            $pdo->prepare("UPDATE ilayas_printer_queue SET status='printing',claimed_at=NOW(),attempt_count=attempt_count+1 WHERE id=? AND status='queued'")
+                ->execute([(int)$job['id']]);
+            $pdo->commit();
+
+            // Always fall back to the active unified PC printer in ilayas_settings
+            $defaultPrinter = $job['job_kind'] === 'kot'
+                ? trim((string)setting('kitchen_printer_name'))
+                : trim((string)setting('cashier_printer_name'));
+
+            $reply([
+                'ok' => true,
+                'job' => [
+                    'id' => (int)$job['id'],
+                    'kind' => $job['job_kind'],
+                    'order_id' => (int)$job['order_id'],
+                    'printer_name' => trim((string)$job['printer_name']) ?: $defaultPrinter,
+                    'paper_width_mm' => (int)$job['paper_width_mm'],
+                    'logo_base64' => (string)($job['logo_base64'] ?? ''),
+                    'job' => json_decode((string)$job['job_payload'], true),
+                ],
+            ]);
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            $reply(['ok' => false, 'error' => 'Could not claim the next print job.'], 500);
+        }
+    }
+
+    if ($action === 'complete') {
+        $jobId = filter_input(INPUT_POST, 'job_id', FILTER_VALIDATE_INT) ?: 0;
+        $result = (string)($_POST['result'] ?? 'failed');
+        $printerName = trim((string)($_POST['printer_name'] ?? ''));
+        $errorText = substr(trim((string)($_POST['error'] ?? '')), 0, 1000);
+        if (!$jobId || !in_array($result, ['printed', 'failed'], true)) {
+            $reply(['ok' => false, 'error' => 'Invalid print completion.'], 422);
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $query = $pdo->prepare("SELECT q.*,k.sent_at,o.status order_status FROM ilayas_printer_queue q JOIN ilayas_orders o ON o.id=q.order_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=q.order_id WHERE q.id=? AND q.status='printing' FOR UPDATE");
+            $query->execute([$jobId]);
+            $job = $query->fetch();
+            if (!$job) throw new RuntimeException('Print job is no longer active.');
+
+            if ($result === 'printed') {
+                $pdo->prepare("UPDATE ilayas_printer_queue SET status='printed',printer_name=?,error_message='',completed_at=NOW() WHERE id=?")
+                    ->execute([$printerName ?: $job['printer_name'], $jobId]);
+                if ($job['job_kind'] === 'kot') {
+                    if ($job['order_status'] === 'Pending') {
+                        $pdo->prepare("UPDATE ilayas_orders SET status='Confirmed' WHERE id=? AND status='Pending'")
+                            ->execute([(int)$job['order_id']]);
+                        $pdo->prepare("INSERT INTO ilayas_order_audit(order_id,actor_id,event_key) VALUES(?,?,'status_Confirmed')")
+                            ->execute([(int)$job['order_id'], (int)$job['requested_by']]);
+                    }
+                    if (!$job['sent_at']) {
+                        $pdo->prepare("UPDATE ilayas_kitchen_orders SET status='New',sent_at=NOW() WHERE order_id=?")
+                            ->execute([(int)$job['order_id']]);
+                        $pdo->prepare("INSERT INTO ilayas_order_audit(order_id,actor_id,event_key,details) VALUES(?,?,'kot_sent',?)")
+                            ->execute([(int)$job['order_id'], (int)$job['requested_by'], json_encode(['printer_name' => $printerName ?: $job['printer_name'], 'remote' => true], JSON_THROW_ON_ERROR)]);
+                    }
+                    $event = 'kot_print';
+                } else {
+                    $event = 'receipt_print';
+                }
+                $pdo->prepare('INSERT INTO ilayas_order_audit(order_id,actor_id,event_key,details) VALUES(?,?,?,?)')
+                    ->execute([(int)$job['order_id'], (int)$job['requested_by'], $event, json_encode(['printer_name' => $printerName ?: $job['printer_name'], 'remote' => true], JSON_THROW_ON_ERROR)]);
+            } else {
+                $pdo->prepare("UPDATE ilayas_printer_queue SET status='failed',error_message=?,completed_at=NOW() WHERE id=?")
+                    ->execute([$errorText ?: 'Printer rejected the job.', $jobId]);
+            }
+            $pdo->commit();
+            $reply(['ok' => true]);
+        } catch (Throwable $error) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            $reply(['ok' => false, 'error' => 'Could not save print result.'], 409);
+        }
+    }
+
+    // Mobile App & Website -> Auto-enqueue KOT + Customer Bill directly to unified PC Printer Queue
+    if ($action === 'mobile_enqueue') {
+        $orderId = filter_input(INPUT_POST, 'order_id', FILTER_VALIDATE_INT) ?: 0;
+        $kind = (string)($_POST['kind'] ?? 'both');
+        if ($orderId < 1 || !in_array($kind, ['kot', 'receipt', 'both'], true)) {
+            $reply(['ok' => false, 'error' => 'Invalid order_id or print kind.'], 422);
+        }
+        $queuedIds = agha_enqueue_order_print_jobs($pdo, $orderId, $kind, 0);
+        $reply(['ok' => true, 'queued_ids' => $queuedIds]);
+    }
+
+    if ($action === 'list') {
+        $rows = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 40")->fetchAll();
+        $reply(['ok' => true, 'jobs' => $rows]);
+    }
+
+    $reply(['ok' => false, 'error' => 'Unknown printer action.'], 422);
+}
+
+// 2) Waiter Phone browser session flow (existing behavior preserved)
+if (!in_array($action, ['enqueue', 'status'], true)) {
+    $reply(['ok' => false, 'error' => 'Printer helper connection was rejected.'], 403);
+}
+csrf_check();
+$user = require_staff(['Waiter', 'Cashier', 'Manager', 'Super Admin']);
+if ($action === 'status') {
+    $queueId = filter_input(INPUT_POST, 'queue_id', FILTER_VALIDATE_INT) ?: 0;
+    $statusQuery = db()->prepare('SELECT status,printer_name,error_message FROM ilayas_printer_queue WHERE id=? AND requested_by=?');
+    $statusQuery->execute([$queueId, (int)$user['id']]);
+    $queueState = $statusQuery->fetch();
+    if (!$queueState) $reply(['ok' => false, 'error' => 'Print request not found.'], 404);
+    $reply(['ok' => true, 'status' => $queueState['status'], 'printer_name' => $queueState['printer_name'], 'error' => $queueState['error_message']]);
+}
+
+$orderId = filter_input(INPUT_POST, 'order_id', FILTER_VALIDATE_INT) ?: 0;
+$kind = (string)($_POST['kind'] ?? '');
+if (!$orderId || !in_array($kind, ['kot', 'receipt'], true)) {
+    $reply(['ok' => false, 'error' => 'Invalid order or print type.'], 422);
+}
+$payload = json_decode((string)($_POST['payload'] ?? ''), true);
+if (!is_array($payload) || !is_array($payload['job'] ?? null) || !is_array($payload['job']['lines'] ?? null)) {
+    $reply(['ok' => false, 'error' => 'The print ticket is invalid.'], 422);
+}
+$serialized = json_encode($payload['job'], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+$logo = (string)($payload['logo_base64'] ?? '');
+$printerSetting = $kind === 'kot' ? 'kitchen_printer_name' : 'cashier_printer_name';
+$insert = db()->prepare("INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,logo_base64,paper_width_mm,status) VALUES(?,?,?,?,?,?,80,'queued')");
+$insert->execute([$orderId, (int)$user['id'], $kind, trim(setting($printerSetting)), $serialized, $logo ?: null]);
+$reply(['ok' => true, 'queue_id' => (int)db()->lastInsertId(), 'message' => 'Sent to the cashier printer queue.']);
+
+function agha_enqueue_order_print_jobs(PDO $pdo, int $orderId, string $kind, int $actorId): array {
+    $oStmt = $pdo->prepare("SELECT o.*,t.table_number,c.name customer_name,c.phone,rd.display_name rider_name FROM ilayas_orders o LEFT JOIN ilayas_tables t ON t.id=o.table_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id LEFT JOIN ilayas_riders rd ON rd.id=o.rider_id WHERE o.id=?");
+    $oStmt->execute([$orderId]);
+    $order = $oStmt->fetch();
+    if (!$order) return [];
+    $iStmt = $pdo->prepare("SELECT item_name,size_name,quantity,unit_price,line_total,notes FROM ilayas_order_items WHERE order_id=? ORDER BY id");
+    $iStmt->execute([$orderId]);
+    $items = $iStmt->fetchAll();
+    if (!$items) return [];
+
+    $restName = trim((string)setting('restaurant_name', 'AGHA PIZZA & FOOD CENTRE'));
+    $restAddr = trim((string)setting('restaurant_address', 'Main RCD Road, Hub Chowki'));
+    $restPhone = trim((string)setting('restaurant_phone', '0318-0233348'));
+    $service = $order['order_type'] === 'DINE_IN'
+        ? 'DINE-IN' . ($order['table_number'] ? ' · TABLE ' . $order['table_number'] : '')
+        : ($order['order_type'] === 'PICKUP' ? 'TAKEAWAY' : 'DELIVERY');
+
+    $ids = [];
+    $targets = $kind === 'both' ? ['kot', 'receipt'] : [$kind];
+    $ins = $pdo->prepare("INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status) VALUES(?,?,?,?,?,80,'queued')");
+
+    foreach ($targets as $t) {
+        $lines = [
+            ['text' => $restName, 'bold' => true, 'size' => 14],
+        ];
+        if ($t === 'receipt') {
+            $lines[] = ['text' => $restAddr, 'size' => 9];
+            $lines[] = ['text' => $restPhone, 'size' => 9];
+        }
+        $lines[] = ['text' => str_repeat('-', 32)];
+        $lines[] = ['text' => $t === 'kot' ? 'KITCHEN ORDER TICKET' : 'CUSTOMER BILL', 'bold' => true, 'size' => 12];
+        $lines[] = ['text' => 'ORDER: ' . $order['order_number'], 'bold' => true, 'size' => 11];
+        $lines[] = ['text' => 'SERVICE: ' . $service, 'bold' => true];
+        $lines[] = ['text' => 'DATE: ' . date('d/m/Y g:i A', strtotime((string)$order['created_at']))];
+        if (!empty($order['customer_name'])) $lines[] = ['text' => 'CUSTOMER: ' . $order['customer_name'], 'bold' => true];
+        if (!empty($order['phone'])) $lines[] = ['text' => 'PHONE: ' . $order['phone']];
+        if ($order['order_type'] === 'DELIVERY') {
+            $lines[] = ['text' => 'ADDRESS: ' . ($order['delivery_address'] ?: 'Not saved'), 'bold' => true];
+            if (!empty($order['rider_name'])) $lines[] = ['text' => 'RIDER: ' . $order['rider_name']];
+        }
+        $lines[] = ['text' => str_repeat('-', 32)];
+        foreach ($items as $item) {
+            $label = (int)$item['quantity'] . ' x ' . $item['item_name'] . ($item['size_name'] ? ' (' . $item['size_name'] . ')' : '');
+            $lines[] = ['text' => $label, 'bold' => true, 'size' => 11];
+            if ($t === 'receipt') {
+                $lines[] = ['text' => '  Rs. ' . number_format((float)$item['line_total'], 0)];
+            }
+            if (!empty($item['notes'])) {
+                $lines[] = ['text' => '  NOTE: ' . $item['notes'], 'bold' => true];
+            }
+        }
+        if ($t === 'receipt') {
+            $lines[] = ['text' => str_repeat('-', 32)];
+            $lines[] = ['text' => 'TOTAL: Rs. ' . number_format((float)$order['grand_total'], 0), 'bold' => true, 'size' => 12];
+            $lines[] = ['text' => $order['payment_status'] === 'Paid' ? 'PAID · ' . $order['payment_method'] : 'CASH ON DELIVERY / DUE', 'bold' => true];
+            $lines[] = ['text' => 'THANK YOU · AGHA PIZZA', 'bold' => true];
+        }
+        $printerName = trim((string)setting($t === 'kot' ? 'kitchen_printer_name' : 'cashier_printer_name'));
+        $payload = json_encode(['title' => strtoupper($t) . ' ' . $order['order_number'], 'lines' => $lines], JSON_UNESCAPED_UNICODE);
+        $ins->execute([$orderId, $actorId, $t, $printerName, $payload]);
+        $ids[] = (int)$pdo->lastInsertId();
+    }
+    return $ids;
+}
+`;
+}
+
+export function buildPosDesktopPhp(): string {
+  return `<?php
+declare(strict_types=1);
+
+@ini_set('display_errors', '0');
+$GLOBALS['__agha_pos_sent'] = false;
+
+$aghaCors = static function (): void {
+    if (!headers_sent()) {
+        header('Access-Control-Allow-Origin: *');
+        header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+        header('Access-Control-Allow-Headers: Content-Type, X-Printer-Token, Authorization');
+        header('Content-Type: application/json; charset=utf-8');
+    }
+};
+
+$aghaCors();
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
+    $GLOBALS['__agha_pos_sent'] = true;
+    http_response_code(204);
+    exit;
+}
+
+$reply = static function (array $data, int $status = 200) use ($aghaCors): void {
+    $GLOBALS['__agha_pos_sent'] = true;
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    $aghaCors();
+    http_response_code($status);
+    $encoded = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    if ($encoded === false) {
+        $encoded = json_encode(['ok' => false, 'error' => 'JSON encode error: ' . json_last_error_msg()]);
+    }
+    echo $encoded;
+    exit;
+};
+
+register_shutdown_function(static function () use ($aghaCors): void {
+    if (!empty($GLOBALS['__agha_pos_sent'])) return;
+    $err = error_get_last();
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    $aghaCors();
+    http_response_code(500);
+    echo json_encode([
+        'ok' => false,
+        'error' => $err ? ($err['message'] . ' in ' . basename((string)$err['file']) . ':' . $err['line']) : 'pos-desktop.php exited unexpectedly.',
+    ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+});
+
+ob_start();
+$bootstrapPath = dirname(__DIR__, 2) . '/includes/bootstrap.php';
+if (is_file($bootstrapPath)) {
+    require $bootstrapPath;
+} else {
+    require dirname(__DIR__, 2) . '/includes/db.php';
+}
+if (ob_get_level() > 0) {
+    @ob_end_clean();
+}
+
+// Authenticate Agha POS .exe Desktop Client using X-Printer-Token
+$providedToken = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? ''));
+$bridgeToken = function_exists('setting')
+    ? trim((string)setting('cashier_printer_bridge_token'))
+    : trim((string)agha_setting('cashier_printer_bridge_token'));
+if ($providedToken === '' || $bridgeToken === '' || !hash_equals($bridgeToken, $providedToken)) {
+    $reply(['ok' => false, 'error' => 'Invalid or missing X-Printer-Token.'], 403);
+}
+
+$pdo = db();
+$raw = file_get_contents('php://input');
+$jsonBody = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+$input = is_array($jsonBody) ? $jsonBody : $_POST;
+$action = (string)($_GET['action'] ?? $input['action'] ?? 'bootstrap');
+
+$aghaDetectOrigin = static function (): string {
+    $host = (string)($_SERVER['HTTP_HOST'] ?? 'agha.pizza');
+    $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https'
+        || stripos((string)($_SERVER['HTTP_CF_VISITOR'] ?? ''), 'https') !== false
+        || (int)($_SERVER['SERVER_PORT'] ?? 0) === 443
+        || stripos($host, 'agha.pizza') !== false;
+    return ($isHttps ? 'https' : 'http') . '://' . $host;
+};
+
+$aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin): array {
+    $sizesByProduct = [];
+    try {
+        foreach ($pdo->query("SELECT product_id, size_name, price FROM ilayas_product_sizes ORDER BY price") as $sz) {
+            $sizesByProduct[(int)$sz['product_id']][] = [
+                'sizeName' => (string)$sz['size_name'],
+                'price' => (float)$sz['price'],
+            ];
+        }
+    } catch (Throwable $e) {
+    }
+
+    $toppingBySize = [];
+    try {
+        foreach ($pdo->query("SELECT size_name, price FROM ilayas_product_toppings WHERE active=1 ORDER BY id") as $tp) {
+            $toppingBySize[(string)$tp['size_name']] = (float)$tp['price'];
+        }
+    } catch (Throwable $e) {
+    }
+
+    $catsById = [];
+    try {
+        foreach ($pdo->query("SELECT id, name, slug, sort_order FROM ilayas_categories WHERE active=1 ORDER BY sort_order, name") as $cat) {
+            $catsById[(int)$cat['id']] = $cat;
+        }
+    } catch (Throwable $e) {
+    }
+
+    $products = [];
+    try {
+        // Match main/menu.php: use products() helper when available, otherwise query ilayas_products + ilayas_categories
+        if (function_exists('products')) {
+            $rawProducts = products();
+        } else {
+            $rawProducts = $pdo->query("SELECT p.*, COALESCE(c.name, 'Pizza') AS category_name, COALESCE(c.slug, 'food') AS category_slug FROM ilayas_products p LEFT JOIN ilayas_categories c ON c.id=p.category_id WHERE p.active=1 ORDER BY COALESCE(c.sort_order, 999), COALESCE(p.sort_order, 999), p.name")->fetchAll();
+        }
+
+        $origin = $aghaDetectOrigin();
+        $allowedCatIcons = ['pizza', 'sandwich-burger', 'appetizers', 'pasta', 'tea', 'beverages'];
+
+        foreach ($rawProducts as $rp) {
+            $pid = (int)($rp['id'] ?? 0);
+            if ($pid <= 0) continue;
+            $cid = (int)($rp['category_id'] ?? 0);
+            $catRow = $catsById[$cid] ?? null;
+            $catName = (string)($catRow['name'] ?? $rp['category_name'] ?? $rp['category'] ?? 'Pizza');
+            $catSlug = (string)($catRow['slug'] ?? $rp['category_slug'] ?? 'food');
+            $iconSlug = in_array($catSlug, $allowedCatIcons, true) ? $catSlug : 'food';
+            $fallbackUrl = $origin . '/main/assets/images/categories/' . $iconSlug . '.svg';
+
+            $rawImg = '';
+            if (function_exists('menu_product_image')) {
+                $rawImg = trim((string)menu_product_image($rp['image'] ?? null, (string)($rp['name'] ?? '')));
+            }
+            if ($rawImg === '') {
+                $rawImg = trim((string)($rp['image'] ?? $rp['image_url'] ?? ''));
+            }
+            if ($rawImg !== '' && !preg_match('#^(https?:)?//#i', $rawImg) && strpos($rawImg, 'data:') !== 0) {
+                $rawImg = $origin . '/' . ltrim($rawImg, '/');
+            }
+
+            $desc = '';
+            if (function_exists('product_description')) {
+                $desc = trim((string)product_description($rp));
+            } elseif (!empty($rp['description'])) {
+                $desc = trim((string)$rp['description']);
+            }
+
+            $isPizza = (int)($rp['is_pizza'] ?? 0) === 1;
+            $products[] = [
+                'id' => $pid,
+                'name' => (string)($rp['name'] ?? ''),
+                'category' => $catName,
+                'category_slug' => $catSlug,
+                'description' => $desc,
+                'is_pizza' => $isPizza ? 1 : 0,
+                'base_price' => (float)($rp['base_price'] ?? $rp['price'] ?? 0),
+                'image_url' => $rawImg !== '' ? $rawImg : $fallbackUrl,
+                'fallback_image' => $fallbackUrl,
+                'sizes' => $sizesByProduct[$pid] ?? [],
+                'topping_extra_by_size' => $isPizza ? $toppingBySize : (object)[],
+            ];
+        }
+    } catch (Throwable $e) {
+        return [];
+    }
+    return $products;
+};
+
+if ($action === 'menu') {
+    $reply([
+        'ok' => true,
+        'products' => $aghaLoadMenuProducts($pdo),
+        'synced_at' => date('Y-m-d H:i:s'),
+    ]);
+}
+
+if ($action === 'bootstrap') {
+    $orders = $pdo->query("SELECT o.*,t.table_number,c.name customer_name,c.phone customer_phone,r.display_name rider_name,k.sent_at FROM ilayas_orders o LEFT JOIN ilayas_tables t ON t.id=o.table_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id LEFT JOIN ilayas_riders r ON r.id=o.rider_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=o.id WHERE o.status<>'Cancelled' ORDER BY o.id DESC LIMIT 80")->fetchAll();
+    if ($orders) {
+        $ids = array_map(static fn($o) => (int)$o['id'], $orders);
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $itemStmt = $pdo->prepare("SELECT order_id,item_name,size_name,quantity,unit_price,line_total,notes FROM ilayas_order_items WHERE order_id IN ($marks) ORDER BY id");
+        $itemStmt->execute($ids);
+        $byOrder = [];
+        foreach ($itemStmt->fetchAll() as $it) {
+            $byOrder[(int)$it['order_id']][] = $it;
+        }
+        foreach ($orders as &$ord) {
+            $ord['items'] = $byOrder[(int)$ord['id']] ?? [];
+        }
+        unset($ord);
+    }
+
+    $customers = $pdo->query("SELECT c.id,c.name,c.phone,COUNT(DISTINCT o.id) total_orders,MAX(o.created_at) last_order_at,(SELECT recent.delivery_address FROM ilayas_orders recent WHERE recent.customer_id=c.id AND recent.order_type='DELIVERY' AND recent.delivery_address IS NOT NULL AND recent.delivery_address<>'' ORDER BY recent.created_at DESC LIMIT 1) last_address FROM ilayas_customers c LEFT JOIN ilayas_orders o ON o.customer_id=c.id GROUP BY c.id ORDER BY last_order_at DESC LIMIT 200")->fetchAll();
+    $riders = $pdo->query("SELECT r.id,r.display_name AS name,r.active FROM ilayas_riders r JOIN ilayas_admins a ON a.id=r.admin_id WHERE r.active=1 AND a.active=1 ORDER BY r.display_name")->fetchAll();
+    $products = $aghaLoadMenuProducts($pdo);
+    $queue = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.job_payload,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 30")->fetchAll();
+
+    $reply([
+        'ok' => true,
+        'orders' => $orders,
+        'customers' => $customers,
+        'riders' => $riders,
+        'products' => $products,
+        'printer_queue' => $queue,
+        'settings' => [
+            'kitchen_printer_name' => trim((string)setting('kitchen_printer_name')),
+            'cashier_printer_name' => trim((string)setting('cashier_printer_name')),
+        ],
+    ]);
+}
+
+if ($action === 'customer_lookup') {
+    $phone = preg_replace('/[^0-9+]/', '', (string)($_GET['phone'] ?? $input['phone'] ?? '')) ?? '';
+    if ($phone === '') $reply(['ok' => true, 'customer' => null]);
+    $stmt = $pdo->prepare("SELECT c.id,c.name,c.phone,(SELECT o.delivery_address FROM ilayas_orders o WHERE o.customer_id=c.id AND o.order_type='DELIVERY' AND o.delivery_address IS NOT NULL AND o.delivery_address<>'' ORDER BY o.created_at DESC LIMIT 1) AS last_address FROM ilayas_customers c WHERE c.phone=? LIMIT 1");
+    $stmt->execute([$phone]);
+    $reply(['ok' => true, 'customer' => $stmt->fetch() ?: null]);
+}
+
+if ($action === 'create_order') {
+    $type = (string)($input['service_type'] ?? 'DINE_IN');
+    if (!in_array($type, ['DINE_IN', 'PICKUP', 'DELIVERY'], true)) $type = 'DINE_IN';
+    $customerName = trim((string)($input['customer_name'] ?? 'Walk-in')) ?: 'Walk-in';
+    $phone = preg_replace('/[^0-9+]/', '', (string)($input['customer_phone'] ?? '')) ?? '';
+    $address = trim((string)($input['delivery_address'] ?? ''));
+    $riderId = (int)($input['rider_id'] ?? 0);
+    $discount = max(0.0, (float)($input['discount'] ?? 0));
+    $deliveryCharge = $type === 'DELIVERY' ? max(0.0, (float)($input['delivery_charge'] ?? 0)) : 0.0;
+    $paidNow = !empty($input['paid_now']);
+    $items = is_array($input['items'] ?? null) ? $input['items'] : [];
+    $autoPrint = !isset($input['auto_print']) || !empty($input['auto_print']);
+    if (!$items) $reply(['ok' => false, 'error' => 'Order must include at least one item.'], 422);
+
+    $pdo->beginTransaction();
+    try {
+        $customerId = null;
+        if ($phone !== '') {
+            $cStmt = $pdo->prepare("INSERT INTO ilayas_customers(name,phone) VALUES(?,?) ON DUPLICATE KEY UPDATE name=VALUES(name),id=LAST_INSERT_ID(id)");
+            $cStmt->execute([$customerName, $phone]);
+            $customerId = (int)$pdo->lastInsertId();
+        }
+        $subtotal = 0.0;
+        foreach ($items as $it) {
+            $subtotal += ((int)($it['qty'] ?? 1)) * ((float)($it['unit_price'] ?? 0));
+        }
+        $grandTotal = max(0.0, $subtotal - $discount) + $deliveryCharge;
+        $orderNumber = next_daily_order_number($pdo);
+        $trackingToken = bin2hex(random_bytes(32));
+        $reqToken = bin2hex(random_bytes(32));
+
+        $ins = $pdo->prepare("INSERT INTO ilayas_orders(order_number,customer_id,order_type,status,subtotal,discount,delivery_charge,grand_total,payment_method,payment_status,delivery_address,rider_id,rider_status,tracking_token,pos_request_token,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        $ins->execute([
+            $orderNumber,
+            $customerId,
+            $type,
+            'Confirmed',
+            $subtotal,
+            $discount,
+            $deliveryCharge,
+            $grandTotal,
+            $paidNow ? 'Cash' : ($type === 'DELIVERY' ? 'COD' : 'At counter'),
+            $paidNow ? 'Paid' : 'Unpaid',
+            $address ?: null,
+            ($type === 'DELIVERY' && $riderId > 0) ? $riderId : null,
+            ($type === 'DELIVERY' && $riderId > 0) ? 'Assigned' : null,
+            $trackingToken,
+            $reqToken,
+            substr(trim((string)($input['notes'] ?? '')), 0, 500),
+        ]);
+        $orderId = (int)$pdo->lastInsertId();
+
+        $itemIns = $pdo->prepare("INSERT INTO ilayas_order_items(order_id,product_id,item_name,size_name,quantity,unit_price,line_total,notes) VALUES(?,?,?,?,?,?,?,?)");
+        foreach ($items as $it) {
+            $qty = max(1, (int)($it['qty'] ?? 1));
+            $unit = (float)($it['unit_price'] ?? 0);
+            $itemIns->execute([
+                $orderId,
+                (int)($it['product_id'] ?? 0) ?: null,
+                (string)($it['name'] ?? 'Item'),
+                $it['size_name'] ?? null,
+                $qty,
+                $unit,
+                $qty * $unit,
+                $it['note'] ?? '',
+            ]);
+        }
+
+        $pdo->prepare("INSERT INTO ilayas_kitchen_orders(order_id,status,sent_at) VALUES(?,'New',NOW())")->execute([$orderId]);
+        if ($paidNow) {
+            $pdo->prepare("INSERT INTO ilayas_payments(order_id,amount,method,received_by) VALUES(?,?, 'Cash', 0)")->execute([$orderId, $grandTotal]);
+            $pdo->prepare("INSERT INTO ilayas_receipts(order_id,receipt_number) VALUES(?,?)")->execute([$orderId, 'RCP-' . date('Ymd') . '-' . $orderId]);
+        }
+        $pdo->commit();
+
+        if ($autoPrint && function_exists('agha_enqueue_order_print_jobs')) {
+            agha_enqueue_order_print_jobs($pdo, $orderId, 'both', 0);
+        }
+        $reply(['ok' => true, 'order_id' => $orderId, 'order_number' => $orderNumber]);
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        $reply(['ok' => false, 'error' => $e->getMessage()], 500);
+    }
+}
+
+if ($action === 'assign_rider') {
+    $orderId = (int)($input['order_id'] ?? 0);
+    $riderId = (int)($input['rider_id'] ?? 0);
+    if ($orderId < 1 || $riderId < 1) $reply(['ok' => false, 'error' => 'Select order and rider.'], 422);
+    $stmt = $pdo->prepare("UPDATE ilayas_orders SET rider_id=?,rider_status='Assigned',status=CASE WHEN status='Pending' THEN 'Confirmed' ELSE status END WHERE id=? AND order_type='DELIVERY'");
+    $stmt->execute([$riderId, $orderId]);
+    $reply(['ok' => true]);
+}
+
+if ($action === 'take_payment') {
+    $orderId = (int)($input['order_id'] ?? 0);
+    if ($orderId < 1) $reply(['ok' => false, 'error' => 'Invalid order_id.'], 422);
+    $pdo->prepare("UPDATE ilayas_orders SET payment_status='Paid',payment_method='Cash' WHERE id=?")->execute([$orderId]);
+    $reply(['ok' => true]);
+}
+
+if ($action === 'update_status') {
+    $orderId = (int)($input['order_id'] ?? 0);
+    $status = (string)($input['status'] ?? '');
+    if ($orderId < 1 || !in_array($status, ['Pending', 'Confirmed', 'Out for Delivery', 'Delivered', 'Cancelled'], true)) {
+        $reply(['ok' => false, 'error' => 'Invalid order or status.'], 422);
+    }
+    $pdo->prepare('UPDATE ilayas_orders SET status=? WHERE id=?')->execute([$status, $orderId]);
+    $reply(['ok' => true]);
+}
+
+if ($action === 'night_close') {
+    // Cleanly clears today's orders & print queue at night close while keeping customers, menu, and riders intact
+    $mode = (string)($input['mode'] ?? 'delete_today');
+    $pdo->beginTransaction();
+    try {
+        if ($mode === 'delete_today') {
+            $ids = $pdo->query("SELECT id FROM ilayas_orders WHERE DATE(created_at)=CURRENT_DATE")->fetchAll(PDO::FETCH_COLUMN);
+            if ($ids) {
+                $marks = implode(',', array_fill(0, count($ids), '?'));
+                $pdo->prepare("DELETE FROM ilayas_order_item_options WHERE order_item_id IN (SELECT id FROM ilayas_order_items WHERE order_id IN ($marks))")->execute($ids);
+                $pdo->prepare("DELETE FROM ilayas_order_items WHERE order_id IN ($marks)")->execute($ids);
+                $pdo->prepare("DELETE FROM ilayas_kitchen_orders WHERE order_id IN ($marks)")->execute($ids);
+                $pdo->prepare("DELETE FROM ilayas_printer_queue WHERE order_id IN ($marks)")->execute($ids);
+                $pdo->prepare("DELETE FROM ilayas_payments WHERE order_id IN ($marks)")->execute($ids);
+                $pdo->prepare("DELETE FROM ilayas_receipts WHERE order_id IN ($marks)")->execute($ids);
+                $pdo->prepare("DELETE FROM ilayas_order_audit WHERE order_id IN ($marks)")->execute($ids);
+                $pdo->prepare("DELETE FROM ilayas_rider_locations WHERE order_id IN ($marks)")->execute($ids);
+                $pdo->prepare("DELETE FROM ilayas_orders WHERE id IN ($marks)")->execute($ids);
+            }
+            $deletedCount = count($ids);
+        } else {
+            $stmt = $pdo->exec("UPDATE ilayas_payments SET report_hidden_at=NOW() WHERE report_hidden_at IS NULL AND DATE(created_at)=CURRENT_DATE");
+            $deletedCount = (int)$stmt;
+        }
+        $pdo->commit();
+        $reply(['ok' => true, 'affected' => $deletedCount]);
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        $reply(['ok' => false, 'error' => 'Night close failed: ' . $e->getMessage()], 500);
+    }
+}
+
+$reply(['ok' => false, 'error' => 'Unknown action.'], 422);
+`;
+}
+
+export function buildCustomerLookupPhp(): string {
+  return `<?php
+declare(strict_types=1);
+
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, X-Printer-Token, Authorization');
+header('Content-Type: application/json; charset=utf-8');
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') { http_response_code(204); exit; }
+
+$bootstrapPath = dirname(__DIR__, 2) . '/includes/bootstrap.php';
+if (is_file($bootstrapPath)) {
+    require $bootstrapPath;
+} else {
+    require dirname(__DIR__, 2) . '/includes/db.php';
+}
+
+header('Access-Control-Allow-Origin: *');
+header('Content-Type: application/json; charset=utf-8');
+
+$user = function_exists('staff_user') ? staff_user() : null;
+$token = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? ''));
+$bridgeToken = trim((string)setting('cashier_printer_bridge_token'));
+if (!$user && ($token === '' || $bridgeToken === '' || !hash_equals($bridgeToken, $token))) {
+    http_response_code(403);
+    echo json_encode(['ok' => false, 'error' => 'Unauthorized']);
+    exit;
+}
+
+$phone = preg_replace('/[^0-9+]/', '', (string)($_GET['phone'] ?? '')) ?? '';
+if (strlen($phone) < 4) {
+    echo json_encode(['ok' => true, 'matches' => []]);
+    exit;
+}
+
+$stmt = db()->prepare(
+    "SELECT c.id, c.name, c.phone,
+            (SELECT o.delivery_address FROM ilayas_orders o
+             WHERE o.customer_id = c.id AND o.order_type = 'DELIVERY'
+               AND o.delivery_address IS NOT NULL AND o.delivery_address <> ''
+             ORDER BY o.created_at DESC LIMIT 1) AS last_address,
+            (SELECT COUNT(*) FROM ilayas_orders o2 WHERE o2.customer_id = c.id) AS total_orders
+     FROM ilayas_customers c
+     WHERE c.phone LIKE ?
+     ORDER BY c.id DESC LIMIT 10"
+);
+$stmt->execute(['%' . $phone . '%']);
+echo json_encode(['ok' => true, 'matches' => $stmt->fetchAll()], JSON_UNESCAPED_UNICODE);
+`;
+}
+
+export function buildApiTestPhp(): string {
+  return `<?php
+/**
+ * Agha POS Zero-Dependency API Diagnostic Tester
+ * Place at: /admin/api/api-test.php
+ * Always returns JSON (never an empty response) even if bootstrap.php or MySQL fails.
+ */
+
+@ini_set('display_errors', '0');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, X-Printer-Token, Authorization');
+header('Content-Type: application/json; charset=utf-8');
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
+$GLOBALS['__agha_test_sent'] = false;
+register_shutdown_function(static function (): void {
+    if (!empty($GLOBALS['__agha_test_sent'])) return;
+    $err = error_get_last();
+    if (!headers_sent()) {
+        header('Access-Control-Allow-Origin: *');
+        header('Content-Type: application/json; charset=utf-8');
+    }
+    http_response_code(500);
+    echo json_encode([
+        'ok' => false,
+        'error' => $err ? ($err['message'] . ' (' . basename((string)$err['file']) . ':' . $err['line'] . ')') : 'Unknown shutdown before output',
+    ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+});
+
+$root = dirname(__DIR__, 2);
+$bootstrapExists = is_file($root . '/includes/bootstrap.php');
+$dbExists = is_file($root . '/includes/db.php');
+
+$report = [
+    'ok' => true,
+    'php_version' => PHP_VERSION,
+    'pdo_mysql' => extension_loaded('pdo_mysql'),
+    'bootstrap_php_exists' => $bootstrapExists,
+    'db_php_exists' => $dbExists,
+    'db_connected' => false,
+    'error' => null,
+];
+
+try {
+    ob_start();
+    if ($bootstrapExists) {
+        require_once $root . '/includes/bootstrap.php';
+    } elseif ($dbExists) {
+        require_once $root . '/includes/db.php';
+    }
+    ob_end_clean();
+
+    if (function_exists('db')) {
+        $pdo = db();
+        $pdo->query('SELECT 1');
+        $report['db_connected'] = true;
+        $report['admin_count'] = (int)$pdo->query('SELECT COUNT(*) FROM ilayas_admins')->fetchColumn();
+    } else {
+        $report['ok'] = false;
+        $report['error'] = 'Neither bootstrap.php nor db.php defined db().';
+    }
+} catch (Throwable $e) {
+    if (ob_get_level() > 0) @ob_end_clean();
+    $report['ok'] = false;
+    $report['error'] = $e->getMessage();
+}
+
+$GLOBALS['__agha_test_sent'] = true;
+echo json_encode($report, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+`;
+}
+
+export function getPhpApiFiles(): PhpSnippetFile[] {
+  return [
+    {
+      id: 'db',
+      filename: 'db.php',
+      serverPath: '/includes/db.php',
+      summary: 'Production MySQL PDO connection for agha.pizza with utf8mb4, PKT (+05:00) timezone, and CORS helpers.',
+      code: buildDbPhp(),
+    },
+    {
+      id: 'pos-auth',
+      filename: 'pos-auth.php',
+      serverPath: '/admin/api/pos-auth.php',
+      summary: 'Staff login API & ?action=ping health check with fatal-error JSON catcher (never returns empty response).',
+      code: buildPosAuthPhp(),
+    },
+    {
+      id: 'api-test',
+      filename: 'api-test.php',
+      serverPath: '/admin/api/api-test.php',
+      summary: 'Standalone zero-dependency API diagnostic script to pinpoint PHP/DB/bootstrap issues.',
+      code: buildApiTestPhp(),
+    },
+    {
+      id: 'printer-sync',
+      filename: 'printer-sync.php',
+      serverPath: '/admin/api/printer-sync.php',
+      summary: 'Saves the PC connected printer into ilayas_settings so Website, Mobile App, and POS share one printer.',
+      code: buildPrinterSyncPhp(),
+    },
+    {
+      id: 'printer-queue',
+      filename: 'printer-queue.php',
+      serverPath: '/admin/api/printer-queue.php',
+      summary: 'Updated printer queue API with Mobile App auto-enqueue, PC claim/complete, and queue listing.',
+      code: buildUpdatedPrinterQueuePhp(),
+    },
+    {
+      id: 'pos-desktop',
+      filename: 'pos-desktop.php',
+      serverPath: '/admin/api/pos-desktop.php',
+      summary: 'Full Agha POS .exe sync API: orders, menu products, riders, payment, auto-print, and night-close cleanup.',
+      code: buildPosDesktopPhp(),
+    },
+    {
+      id: 'customer-lookup',
+      filename: 'customer-lookup.php',
+      serverPath: '/admin/api/customer-lookup.php',
+      summary: 'Fast phone lookup API returning saved customer name and latest delivery address.',
+      code: buildCustomerLookupPhp(),
+    },
+  ];
+}
+
+export function buildElectronMainJs(settings: PrinterBridgeSettings): string {
+  return `const { app, BrowserWindow, ipcMain } = require('electron');
+const http = require('http');
+const path = require('path');
+const fs = require('fs');
+
+let mainWindow = null;
+let bridgeConfig = {
+  serverUrl: ${JSON.stringify(settings.serverUrl)},
+  bridgeToken: ${JSON.stringify(settings.bridgeToken)},
+  kitchenPrinterName: ${JSON.stringify(settings.kitchenPrinterName)},
+  cashierPrinterName: ${JSON.stringify(settings.cashierPrinterName)},
+  paperWidthMm: ${settings.paperWidthMm},
+  pollIntervalSec: ${settings.pollIntervalSec},
+  autoPrintEnabled: ${settings.autoPrintEnabled}
+};
+
+const configPath = path.join(app.getPath('userData'), 'agha-pos-bridge.json');
+try {
+  if (fs.existsSync(configPath)) {
+    bridgeConfig = { ...bridgeConfig, ...JSON.parse(fs.readFileSync(configPath, 'utf8')) };
+  }
+} catch (_) {}
+
+function saveConfig(next) {
+  bridgeConfig = { ...bridgeConfig, ...next };
+  fs.writeFileSync(configPath, JSON.stringify(bridgeConfig, null, 2));
+}
+
+// Local HTTP Printer Discovery Server (127.0.0.1:38471/printers)
+function startLocalPrinterServer() {
+  const server = http.createServer(async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
+
+    if (req.url === '/printers' && req.method === 'GET') {
+      const printers = mainWindow ? await mainWindow.webContents.getPrintersAsync() : [];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, printers: printers.map(p => ({ name: p.name, isDefault: p.isDefault })) }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
+  });
+  server.listen(38471, '127.0.0.1');
+}
+
+async function printThermalLinesSilent(job) {
+  const win = new BrowserWindow({
+    show: false,
+    width: 340,
+    height: 700,
+    webPreferences: { offscreen: true }
+  });
+
+  const logoPath = path.join(__dirname, 'assets', 'agha-logo.webp');
+  let logoTag = '';
+  if (fs.existsSync(logoPath)) {
+    const b64 = fs.readFileSync(logoPath).toString('base64');
+    logoTag = '<img src="data:image/webp;base64,' + b64 + '" style="width:76px;height:76px;object-fit:contain;display:block;margin:0 auto 6px;" />';
+  }
+
+  const linesHtml = (job.lines || []).map(l => {
+    const sz = l.size || 11;
+    const fw = l.bold ? '700' : '400';
+    return '<div style="font-size:' + sz + 'px;font-weight:' + fw + ';margin:2px 0;white-space:pre-wrap;">' +
+      String(l.text || '').replace(/</g, '&lt;') + '</div>';
+  }).join('');
+
+  const html = '<!doctype html><html><body style="margin:0;padding:4mm;width:' +
+    (job.paper_width_mm || 80) + 'mm;font-family:Consolas,monospace;color:#000;background:#fff;">' +
+    logoTag + linesHtml + '</body></html>';
+
+  await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+  const targetPrinter = job.printer_name || (job.kind === 'kot' ? bridgeConfig.kitchenPrinterName : bridgeConfig.cashierPrinterName) || '';
+
+  return new Promise((resolve) => {
+    win.webContents.print(
+      { silent: true, printBackground: true, deviceName: targetPrinter || undefined, margins: { marginType: 'none' } },
+      (success, failureReason) => {
+        win.close();
+        resolve({ ok: success, error: failureReason || '' });
+      }
+    );
+  });
+}
+
+// Mobile + Website -> agha.pizza PHP Server -> PC Connected Printer Auto-Print Poller
+async function pollPhpPrinterQueue() {
+  if (!bridgeConfig.autoPrintEnabled || !bridgeConfig.serverUrl || !bridgeConfig.bridgeToken) return;
+  const endpoint = bridgeConfig.serverUrl.replace(/\\/+$/, '') + '/admin/api/printer-queue.php';
+  try {
+    const claimBody = new URLSearchParams({ action: 'claim' });
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'X-Printer-Token': bridgeConfig.bridgeToken },
+      body: claimBody
+    });
+    const data = await res.json();
+    if (!data.ok || !data.job) return;
+
+    const result = await printThermalLinesSilent({
+      kind: data.job.kind,
+      printer_name: data.job.printer_name,
+      paper_width_mm: data.job.paper_width_mm,
+      lines: data.job.job?.lines || []
+    });
+
+    const completeBody = new URLSearchParams({
+      action: 'complete',
+      job_id: String(data.job.id),
+      result: result.ok ? 'printed' : 'failed',
+      printer_name: data.job.printer_name || bridgeConfig.cashierPrinterName || '',
+      error: result.error || ''
+    });
+    await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'X-Printer-Token': bridgeConfig.bridgeToken },
+      body: completeBody
+    });
+  } catch (_) {}
+}
+
+function createWindow() {
+  const pngIcon = path.join(__dirname, 'assets', 'icon.png');
+  const webpIcon = path.join(__dirname, 'assets', 'agha-logo.webp');
+  mainWindow = new BrowserWindow({
+    width: 1340,
+    height: 860,
+    minWidth: 1024,
+    minHeight: 680,
+    title: 'Agha POS — agha.pizza',
+    icon: fs.existsSync(pngIcon) ? pngIcon : webpIcon,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+  mainWindow.loadFile(path.join(__dirname, 'app', 'index.html'));
+}
+
+ipcMain.handle('agha:getPrinters', async () => {
+  if (!mainWindow) return [];
+  return mainWindow.webContents.getPrintersAsync();
+});
+ipcMain.handle('agha:printTicket', async (_ev, job) => printThermalLinesSilent(job));
+ipcMain.handle('agha:getConfig', () => bridgeConfig);
+ipcMain.handle('agha:saveConfig', (_ev, next) => { saveConfig(next); return bridgeConfig; });
+
+app.whenReady().then(() => {
+  createWindow();
+  startLocalPrinterServer();
+  setInterval(pollPhpPrinterQueue, Math.max(1500, (bridgeConfig.pollIntervalSec || 2) * 1000));
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+`;
+}
+
+export function getGithubExeWorkflowYml(): string {
+  return `name: Build Windows .EXE (Agha POS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    name: Build Agha-POS Windows .EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build Agha POS Web & Desktop App
+        run: npm run build
+
+      - name: Package Windows Installer & Portable .EXE
+        run: |
+          npm install --no-save --no-audit --no-fund electron@33.2.0 electron-builder@25.1.8
+          npx electron-builder --win nsis portable --config electron-builder.json
+
+      - name: Upload .EXE Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Agha-POS-Windows-EXE
+          path: |
+            release/Agha-POS-Setup.exe
+            release/Agha-POS-Portable.exe
+
+      - name: Publish Direct .EXE Download Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Agha POS Windows Desktop (.EXE)
+          body: |
+            Direct Windows builds for Agha POS (agha.pizza):
+            - Agha-POS-Portable.exe (Run directly without installer)
+            - Agha-POS-Setup.exe (Full Windows Installer)
+          draft: false
+          prerelease: false
+          make_latest: true
+          files: |
+            release/Agha-POS-Setup.exe
+            release/Agha-POS-Portable.exe
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+`;
+}
+
+export function buildElectronDesktopHtml(settings: PrinterBridgeSettings): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agha POS — agha.pizza</title>
+  <style>
+    :root { --bg:#f1f5f9; --card:#ffffff; --subtle:#f8fafc; --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --red:#c8172c; }
+    html.dark { --bg:#09090b; --card:#18181b; --subtle:#111114; --ink:#f4f4f5; --muted:#a1a1aa; --line:#27272a; --red:#dc2626; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:"Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--ink); }
+    .hidden { display:none !important; }
+    .login-shell { min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; }
+    .login-card { width:100%; max-width:390px; background:var(--card); border:1px solid var(--line); border-radius:16px; padding:28px; box-shadow:0 20px 48px -16px rgba(15,23,42,.15); text-align:center; }
+    .login-card img { width:76px; height:76px; border-radius:14px; object-fit:contain; background:#fff; padding:6px; border:1px solid var(--line); }
+    .shell { display:flex; min-height:100vh; }
+    .sidebar { width:242px; flex-shrink:0; background:var(--card); border-right:1px solid var(--line); display:flex; flex-direction:column; justify-content:space-between; position:sticky; top:0; height:100vh; }
+    .sb-head { display:flex; align-items:center; gap:10px; padding:16px; border-bottom:1px solid var(--line); font-weight:700; font-size:15px; }
+    .sb-head img { width:34px; height:34px; border-radius:8px; object-fit:contain; background:#fff; border:1px solid var(--line); }
+    .sb-nav { padding:14px 10px; display:flex; flex-direction:column; gap:4px; }
+    .nav-btn { width:100%; text-align:left; padding:9px 12px; border-radius:9px; border:none; background:transparent; color:var(--muted); font-size:13px; font-weight:600; cursor:pointer; display:flex; justify-content:space-between; align-items:center; }
+    .nav-btn:hover { background:var(--subtle); color:var(--ink); }
+    .nav-btn.active { background:rgba(200,23,44,.12); color:var(--red); }
+    .sb-foot { padding:12px; border-top:1px solid var(--line); display:flex; flex-direction:column; gap:8px; }
+    .main { flex:1; padding:24px; max-width:1360px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:16px; }
+    .btn { padding:9px 14px; border-radius:9px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; font-weight:600; font-size:12.5px; }
+    .btn-primary { background:var(--red); color:#fff; border-color:var(--red); }
+    label { display:block; text-align:left; font-size:12px; font-weight:600; color:var(--muted); margin:10px 0 4px; }
+    input, select { width:100%; padding:9px 11px; border:1px solid var(--line); border-radius:8px; background:var(--subtle); color:var(--ink); font-size:13px; }
+    .menu-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(210px,1fr)); gap:14px; margin-top:14px; }
+    .prod { border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--subtle); display:flex; flex-direction:column; justify-content:space-between; }
+    .prod img { width:100%; aspect-ratio:4/3; object-fit:cover; background:#fff; display:block; }
+    .prod-body { padding:10px 12px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; margin-top:10px; }
+    th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); }
+  </style>
+</head>
+<body>
+  <div id="loginView" class="login-shell">
+    <div class="login-card">
+      <img src="../assets/agha-logo.webp" alt="Agha Pizza Logo" />
+      <h2 style="margin:12px 0 2px;font-size:20px;">Agha POS</h2>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:14px;">agha.pizza</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:14px;">
+        <button class="btn" onclick="setTheme('light')">Light</button>
+        <button class="btn" onclick="setTheme('dark')">Dark</button>
+      </div>
+      <input id="loginUrl" type="hidden" value="${settings.serverUrl || 'https://agha.pizza'}" />
+      <label>Staff Username</label>
+      <input id="loginUser" placeholder="cashier" />
+      <label>Password</label>
+      <input id="loginPass" type="password" placeholder="Password" />
+      <button class="btn btn-primary" style="width:100%;margin-top:14px;" onclick="loginStaff()">Sign In</button>
+      <p id="loginErr" style="color:var(--red);font-size:12px;margin-top:8px;"></p>
+    </div>
+  </div>
+
+  <div id="appView" class="shell hidden">
+    <aside class="sidebar">
+      <div>
+        <div class="sb-head">
+          <img src="../assets/agha-logo.webp" alt="Agha Pizza" />
+          <div><div>Agha POS</div><small style="color:var(--muted);font-weight:500;">agha.pizza</small></div>
+        </div>
+        <nav class="sb-nav">
+          <button class="nav-btn active" onclick="showTab('menu',this)"><span>POS Menu &amp; Images</span><span id="menuCount">0</span></button>
+          <button class="nav-btn" onclick="showTab('orders',this)"><span>Live Orders</span><span id="ordCount">0</span></button>
+          <button class="nav-btn" onclick="showTab('printer',this)"><span>PC Printer Hub</span></button>
+          <button class="nav-btn" onclick="showTab('night',this)"><span>Night Close</span></button>
+        </nav>
+      </div>
+      <div class="sb-foot">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+          <button class="btn" onclick="setTheme('light')">Light</button>
+          <button class="btn" onclick="setTheme('dark')">Dark</button>
+        </div>
+        <button class="btn btn-primary" onclick="syncFromPhp()">Sync agha.pizza</button>
+        <div style="font-size:12px;color:var(--muted);">Staff: <strong id="staffName">Cashier</strong></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div id="tab-menu" class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+          <h2 style="margin:0;font-size:18px;">Agha POS Menu (Live Images)</h2>
+          <button class="btn" onclick="syncFromPhp()">Refresh Products</button>
+        </div>
+        <div id="menuGrid" class="menu-grid"></div>
+      </div>
+
+      <div id="tab-orders" class="card hidden">
+        <h2 style="margin:0 0 8px;font-size:18px;">Live Orders</h2>
+        <table>
+          <thead><tr><th>Order</th><th>Customer &amp; Phone</th><th>Service / Address</th><th>Total</th><th>Rider</th></tr></thead>
+          <tbody id="orderRows"><tr><td colspan="5">Syncing orders...</td></tr></tbody>
+        </table>
+      </div>
+
+      <div id="tab-printer" class="card hidden">
+        <h2 style="margin:0 0 8px;font-size:18px;">Master PC Printer (Web + Mobile App + POS)</h2>
+        <label>PHP Server URL</label>
+        <input id="serverUrl" value="${settings.serverUrl}" />
+        <label>Bridge Token (X-Printer-Token)</label>
+        <input id="bridgeToken" value="${settings.bridgeToken}" />
+        <label>Kitchen KOT Printer (Windows)</label>
+        <input id="kitchenPrinter" value="${settings.kitchenPrinterName}" />
+        <label>Cashier Receipt Printer (Windows)</label>
+        <input id="cashierPrinter" value="${settings.cashierPrinterName}" />
+        <button class="btn btn-primary" style="margin-top:14px;" onclick="saveAndSyncPrinter()">Save &amp; Sync Printer to agha.pizza</button>
+        <p id="statusMsg" style="font-size:12px;color:var(--muted);margin-top:10px;"></p>
+      </div>
+
+      <div id="tab-night" class="card hidden">
+        <h2 style="margin:0 0 8px;font-size:18px;">Night Close · Clear Today's Orders</h2>
+        <p style="font-size:13px;color:var(--muted);">Deletes today's shift orders &amp; print queue while keeping Customers, Menu, and Riders.</p>
+        <button class="btn btn-primary" onclick="nightClose()">Delete Tonight's Orders</button>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    function setTheme(mode) { document.documentElement.classList.toggle('dark', mode === 'dark'); }
+    function showTab(name, btn) {
+      ['menu', 'orders', 'printer', 'night'].forEach(t => document.getElementById('tab-' + t).classList.toggle('hidden', t !== name));
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+    }
+    async function loginStaff() {
+      const base = document.getElementById('loginUrl').value.trim().replace(/\\/+$/, '');
+      const username = document.getElementById('loginUser').value.trim();
+      const password = document.getElementById('loginPass').value;
+      try {
+        const res = await fetch(base + '/admin/api/pos-auth.php', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password })
+        });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || 'Login failed');
+        document.getElementById('serverUrl').value = base;
+        if (data.bridge_token) document.getElementById('bridgeToken').value = data.bridge_token;
+        if (data.kitchen_printer_name) document.getElementById('kitchenPrinter').value = data.kitchen_printer_name;
+        if (data.cashier_printer_name) document.getElementById('cashierPrinter').value = data.cashier_printer_name;
+        document.getElementById('staffName').innerText = data.user.username;
+        document.getElementById('loginView').classList.add('hidden');
+        document.getElementById('appView').classList.remove('hidden');
+        if (window.aghaDesktop) await window.aghaDesktop.saveConfig({ serverUrl: base, bridgeToken: data.bridge_token, autoPrintEnabled: true });
+        syncFromPhp();
+        setInterval(syncFromPhp, 30000);
+      } catch (e) {
+        document.getElementById('loginErr').innerText = e.message;
+      }
+    }
+    async function saveAndSyncPrinter() {
+      const cfg = {
+        serverUrl: document.getElementById('serverUrl').value.trim(),
+        bridgeToken: document.getElementById('bridgeToken').value.trim(),
+        kitchenPrinterName: document.getElementById('kitchenPrinter').value.trim(),
+        cashierPrinterName: document.getElementById('cashierPrinter').value.trim(),
+        autoPrintEnabled: true
+      };
+      if (window.aghaDesktop) await window.aghaDesktop.saveConfig(cfg);
+      const res = await fetch(cfg.serverUrl.replace(/\\/+$/, '') + '/admin/api/printer-sync.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Printer-Token': cfg.bridgeToken },
+        body: JSON.stringify({ kitchen_printer_name: cfg.kitchenPrinterName, cashier_printer_name: cfg.cashierPrinterName, auto_print_enabled: '1' })
+      });
+      const data = await res.json();
+      document.getElementById('statusMsg').innerText = data.message || data.error || 'Updated';
+    }
+    async function syncFromPhp() {
+      const url = document.getElementById('serverUrl').value.trim().replace(/\\/+$/, '') + '/admin/api/pos-desktop.php?action=bootstrap&_t=' + Date.now();
+      const token = document.getElementById('bridgeToken').value.trim();
+      const res = await fetch(url, { headers: { 'X-Printer-Token': token } });
+      const data = await res.json();
+      if (!data.ok) return;
+      const prods = data.products || [];
+      document.getElementById('menuCount').innerText = String(prods.length);
+      document.getElementById('menuGrid').innerHTML = prods.map(p =>
+        '<div class="prod"><img src="' + (p.image_url || '../assets/agha-logo.webp') + '" alt="' + (p.name || '') + '" onerror="this.src=\\'../assets/agha-logo.webp\\'" /><div class="prod-body"><div style="font-size:11px;color:var(--muted);">' + (p.category || '') + '</div><div style="font-weight:700;font-size:13.5px;margin:2px 0;">' + (p.name || '') + '</div><div style="font-weight:700;color:var(--red);font-size:13px;">Rs. ' + Math.round(p.base_price || 0) + '</div></div></div>'
+      ).join('');
+      const ords = data.orders || [];
+      document.getElementById('ordCount').innerText = String(ords.length);
+      document.getElementById('orderRows').innerHTML = ords.map(o =>
+        '<tr><td><strong>' + o.order_number + '</strong></td><td>' + (o.customer_name || 'Walk-in') + '<br><small>' + (o.customer_phone || '') + '</small></td><td>' + (o.order_type === 'DELIVERY' ? (o.delivery_address || 'Delivery') : o.order_type) + '</td><td>Rs. ' + Math.round(o.grand_total) + '</td><td>' + (o.rider_name || 'Unassigned') + '</td></tr>'
+      ).join('') || '<tr><td colspan="5">No open orders today.</td></tr>';
+    }
+    async function nightClose() {
+      if (!confirm('Clear all of today\\'s orders from the active POS shift?')) return;
+      const url = document.getElementById('serverUrl').value.trim().replace(/\\/+$/, '') + '/admin/api/pos-desktop.php';
+      const token = document.getElementById('bridgeToken').value.trim();
+      await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Printer-Token': token },
+        body: JSON.stringify({ action: 'night_close', mode: 'delete_today' })
+      });
+      syncFromPhp();
+    }
+  </script>
+</body>
+</html>`;
+}
+
+export async function downloadAghaExeZip(settings: PrinterBridgeSettings): Promise<void> {
+  const zip = new JSZip();
+
+  const { pngBytes, icoBytes } = await buildPngAndIcoFromLogo();
+  const hasIco = Boolean(icoBytes && icoBytes.length > 0);
+
+  const packageJson = JSON.stringify(
+    {
+      name: 'agha-pos-desktop',
+      version: '1.0.0',
+      description: 'Agha Pizza & Food Centre Windows Desktop POS & Auto-Print Bridge',
+      main: 'main.js',
+      author: 'Agha Pizza & Food Centre',
+      scripts: {
+        start: 'electron .',
+        'build:exe': 'electron-builder --win nsis portable',
+      },
+      build: {
+        appId: 'com.aghapizza.pos',
+        productName: 'Agha POS',
+        directories: { output: 'release' },
+        files: ['main.js', 'preload.js', 'app/**/*', 'assets/**/*'],
+        win: {
+          ...(hasIco ? { icon: 'assets/icon.ico' } : {}),
+          target: [
+            { target: 'nsis', arch: ['x64'] },
+            { target: 'portable', arch: ['x64'] },
+          ],
+        },
+        nsis: {
+          artifactName: 'Agha-POS-Setup.exe',
+          oneClick: false,
+          allowToChangeInstallationDirectory: true,
+          createDesktopShortcut: true,
+          createStartMenuShortcut: true,
+        },
+        portable: {
+          artifactName: 'Agha-POS-Portable.exe',
+        },
+      },
+      devDependencies: {
+        electron: '^33.2.0',
+        'electron-builder': '^25.1.8',
+      },
+    },
+    null,
+    2
+  );
+
+  const preloadJs = `const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('aghaDesktop', {
+  getPrinters: () => ipcRenderer.invoke('agha:getPrinters'),
+  printTicket: (job) => ipcRenderer.invoke('agha:printTicket', job),
+  getConfig: () => ipcRenderer.invoke('agha:getConfig'),
+  saveConfig: (cfg) => ipcRenderer.invoke('agha:saveConfig', cfg)
+});
+`;
+
+  const ghWorkflowYml = `name: Build Windows .EXE (Agha POS)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm install --no-audit --no-fund
+      - run: npm run build:exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Agha-POS-Windows-EXE
+          path: |
+            release/Agha-POS-Setup.exe
+            release/Agha-POS-Portable.exe
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Agha POS Windows Desktop (.EXE)
+          make_latest: true
+          files: |
+            release/Agha-POS-Setup.exe
+            release/Agha-POS-Portable.exe
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+`;
+
+  const readmeTxt = `AGHA POS — GITHUB DIRECT .EXE BUILD GUIDE
+==================================================
+
+1. DIRECT .EXE BUILD VIA GITHUB (RECOMMENDED — NO .BAT NEEDED):
+   - Create a GitHub repository and upload this project (or push directly from AI Studio).
+   - GitHub Actions (.github/workflows/build-windows-exe.yml) automatically builds:
+     * Agha-POS-Setup.exe     (Windows Installer)
+     * Agha-POS-Portable.exe  (Run directly without installing)
+   - Download both .exe files straight from your GitHub Releases page OR inside
+     Agha POS -> Download .EXE tab!
+
+2. UPLOAD PHP BACKEND TO agha.pizza (php-backend/ folder):
+   - php-backend/db.php              -> /includes/db.php
+   - php-backend/pos-auth.php        -> /admin/api/pos-auth.php
+   - php-backend/api-test.php        -> /admin/api/api-test.php
+   - php-backend/printer-sync.php    -> /admin/api/printer-sync.php
+   - php-backend/printer-queue.php   -> /admin/api/printer-queue.php
+   - php-backend/pos-desktop.php     -> /admin/api/pos-desktop.php
+   - php-backend/customer-lookup.php -> /admin/api/customer-lookup.php
+`;
+
+  zip.file('package.json', packageJson);
+  zip.file('main.js', buildElectronMainJs(settings));
+  zip.file('preload.js', preloadJs);
+  zip.file('app/index.html', buildElectronDesktopHtml(settings));
+  zip.file('README-AGHA-POS.txt', readmeTxt);
+  zip.file('.github/workflows/build-windows-exe.yml', ghWorkflowYml);
+
+  for (const phpFile of getPhpApiFiles()) {
+    zip.file(`php-backend/${phpFile.filename}`, phpFile.code);
+  }
+
+  if (pngBytes) {
+    zip.file('assets/icon.png', pngBytes);
+  }
+  if (icoBytes) {
+    zip.file('assets/icon.ico', icoBytes);
+  }
+
+  try {
+    const logoResp = await fetch('./assets/aistudio/agha-logo_58c90fc3.webp');
+    if (logoResp.ok) {
+      const logoBuf = await logoResp.arrayBuffer();
+      zip.file('assets/agha-logo.webp', logoBuf);
+    }
+  } catch {
+    // Continue packaging even if asset fetch fails
+  }
+
+  const blob = await zip.generateAsync({ type: 'blob' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'agha-pos-github-exe.zip';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function downloadPhpBackendZip(): Promise<void> {
+  const zip = new JSZip();
+  for (const phpFile of getPhpApiFiles()) {
+    const relativePath = phpFile.serverPath.replace(/^\/+/, '');
+    zip.file(relativePath, phpFile.code);
+  }
+  zip.file(
+    'UPLOAD-README.txt',
+    `AGHA.PIZZA PHP UPLOAD GUIDE
+==========================
+Extract this ZIP and upload folders directly into your public_html root:
+- includes/db.php              (Set your DB_NAME, DB_USER, DB_PASS)
+- admin/api/pos-auth.php
+- admin/api/printer-sync.php
+- admin/api/printer-queue.php
+- admin/api/pos-desktop.php
+- admin/api/customer-lookup.php
+`
+  );
+  const blob = await zip.generateAsync({ type: 'blob' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'agha-pizza-php-backend.zip';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function downloadSinglePhpFile(file: PhpSnippetFile): void {
+  const blob = new Blob([file.code], { type: 'application/x-httpd-php;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = file.filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+

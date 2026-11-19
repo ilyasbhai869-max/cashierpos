@@ -1,0 +1,6 @@
+{
+  "name": "Agha POS — Restaurant Desktop & EXE Studio",
+  "description": "Agha Pizza & Food Centre desktop POS, mobile-to-PC auto-print bridge, customer delivery dispatch, PHP API sync, and Windows .exe builder.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

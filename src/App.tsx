@@ -1,0 +1,1185 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  Bike,
+  ClipboardList,
+  Code2,
+  Download,
+  LogOut,
+  Menu,
+  Moon,
+  MoonStar,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Printer,
+  Receipt,
+  RefreshCw,
+  ShoppingBag,
+  Sun,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  DEFAULT_BRIDGE_SETTINGS,
+  INITIAL_CUSTOMERS,
+  INITIAL_MENU,
+  INITIAL_ORDERS,
+  INITIAL_PRINT_QUEUE,
+  INITIAL_RIDERS,
+} from './data/aghaMenu';
+import { useCachedLogo, warmAghaImageCache, warmProductImageUrls } from './utils/imageCache';
+import {
+  CartItem,
+  CustomerRecord,
+  MenuProduct,
+  OrderServiceType,
+  PosOrder,
+  PosTab,
+  PrintQueueJob,
+  PrinterBridgeSettings,
+  RiderRecord,
+  StaffSession,
+} from './types/pos';
+import {
+  fetchBootstrapApi,
+  fetchMenuApi,
+  remoteAssignRiderApi,
+  remoteCreateOrderApi,
+  remoteNightCloseApi,
+  remoteTakePaymentApi,
+  remoteUpdateStatusApi,
+} from './utils/aghaApiClient';
+import { LoginPage } from './components/LoginPage';
+import { PosTerminalPanel } from './components/PosTerminalPanel';
+import { OrdersDispatchPanel } from './components/OrdersDispatchPanel';
+import { BillsReceiptsPanel } from './components/BillsReceiptsPanel';
+import { DeliveryRidersPanel } from './components/DeliveryRidersPanel';
+import { CustomersPanel } from './components/CustomersPanel';
+import { PrinterBridgePanel } from './components/PrinterBridgePanel';
+import { NightClosePanel } from './components/NightClosePanel';
+import { PhpApiPanel } from './components/PhpApiPanel';
+import { AghaExeExportPanel } from './components/AghaExeExportPanel';
+import { BillPreviewModal } from './components/BillPreviewModal';
+import { OnlineOrderToast, OnlineToastEntry } from './components/OnlineOrderToast';
+
+function playNewOrderChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = [880, 1174.66];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.12);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.12);
+      gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.12 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.12 + 0.28);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.12);
+      osc.stop(now + idx * 0.12 + 0.3);
+    });
+  } catch {
+    // Ignore audio context autoplay blocks
+  }
+}
+
+const NAV_GROUPS: {
+  groupLabel: string;
+  items: { id: PosTab; label: string; icon: typeof ShoppingBag }[];
+}[] = [
+  {
+    groupLabel: 'Counter',
+    items: [
+      { id: 'pos', label: 'POS Billing', icon: ShoppingBag },
+      { id: 'orders', label: 'Live Orders', icon: ClipboardList },
+      { id: 'bills', label: 'Bill & Receipt', icon: Receipt },
+    ],
+  },
+  {
+    groupLabel: 'Dispatch & CRM',
+    items: [
+      { id: 'delivery', label: 'Delivery & Riders', icon: Bike },
+      { id: 'customers', label: 'Customers', icon: Users },
+    ],
+  },
+  {
+    groupLabel: 'System & Backend',
+    items: [
+      { id: 'printer', label: 'PC Printer Hub', icon: Printer },
+      { id: 'night-close', label: 'Night Close', icon: MoonStar },
+      { id: 'php', label: 'PHP & db.php', icon: Code2 },
+      { id: 'export', label: 'Download .EXE', icon: Download },
+    ],
+  },
+];
+
+const ALL_NAV_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
+
+function readPersisted<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function buildTicketLines(
+  order: PosOrder,
+  kind: 'kot' | 'receipt',
+  settings: PrinterBridgeSettings
+): { text: string; bold?: boolean; size?: number }[] {
+  const serviceLabel =
+    order.serviceType === 'DINE_IN'
+      ? `DINE-IN${order.tableNumber ? ` · TABLE ${order.tableNumber}` : ''}`
+      : order.serviceType === 'PICKUP'
+      ? 'TAKEAWAY'
+      : 'DELIVERY';
+
+  const lines: { text: string; bold?: boolean; size?: number }[] = [
+    { text: settings.restaurantName, bold: true, size: 13 },
+  ];
+  if (kind === 'receipt') {
+    lines.push({ text: settings.restaurantAddress, size: 9 });
+    lines.push({ text: settings.restaurantPhone, size: 9 });
+  }
+  lines.push({ text: '--------------------------------' });
+  lines.push({
+    text: kind === 'kot' ? 'KITCHEN ORDER TICKET' : 'CUSTOMER BILL',
+    bold: true,
+    size: 12,
+  });
+  lines.push({ text: `ORDER: ${order.orderNumber} · ${order.source}`, bold: true, size: 11 });
+  lines.push({ text: `SERVICE: ${serviceLabel}`, bold: true });
+  lines.push({ text: `TIME: ${order.createdAt}` });
+  if (order.customerName) lines.push({ text: `CUSTOMER: ${order.customerName}`, bold: true });
+  if (order.customerPhone) lines.push({ text: `PHONE: ${order.customerPhone}` });
+  if (order.serviceType === 'DELIVERY') {
+    lines.push({ text: `ADDRESS: ${order.deliveryAddress || '—'}`, bold: true });
+    if (order.riderName) lines.push({ text: `RIDER: ${order.riderName}`, bold: true });
+  }
+  lines.push({ text: '--------------------------------' });
+  for (const item of order.items) {
+    lines.push({
+      text: `${item.qty} x ${item.name}${item.sizeName ? ` (${item.sizeName})` : ''}`,
+      bold: true,
+      size: 11,
+    });
+    if (kind === 'receipt') {
+      lines.push({ text: `   Rs. ${item.lineTotal.toLocaleString()}` });
+    }
+  }
+  if (order.notes) {
+    lines.push({ text: `NOTE: ${order.notes}`, bold: true });
+  }
+  if (kind === 'receipt') {
+    lines.push({ text: '--------------------------------' });
+    if (order.discount > 0) {
+      lines.push({ text: `DISCOUNT: -Rs. ${order.discount.toLocaleString()}` });
+    }
+    if (order.deliveryCharge > 0) {
+      lines.push({ text: `DELIVERY: Rs. ${order.deliveryCharge.toLocaleString()}` });
+    }
+    lines.push({
+      text: `NET TOTAL: Rs. ${order.grandTotal.toLocaleString()}`,
+      bold: true,
+      size: 12,
+    });
+    lines.push({
+      text: order.paymentStatus === 'Paid' ? 'PAID · CASH' : 'CASH ON DELIVERY / DUE',
+      bold: true,
+    });
+    lines.push({ text: 'THANK YOU · AGHA PIZZA', bold: true });
+  }
+  return lines;
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<PosTab>('pos');
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem('agha_pos_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  const [session, setSession] = useState<StaffSession | null>(() =>
+    readPersisted<StaffSession | null>('agha_pos_session_v1', null)
+  );
+  const [menu, setMenu] = useState<MenuProduct[]>(() =>
+    readPersisted('agha_pos_menu_v1', INITIAL_MENU)
+  );
+  const [orders, setOrders] = useState<PosOrder[]>(() =>
+    readPersisted('agha_pos_orders_v1', INITIAL_ORDERS)
+  );
+  const [customers, setCustomers] = useState<CustomerRecord[]>(() =>
+    readPersisted('agha_pos_customers_v1', INITIAL_CUSTOMERS)
+  );
+  const [riders, setRiders] = useState<RiderRecord[]>(() =>
+    readPersisted('agha_pos_riders_v1', INITIAL_RIDERS)
+  );
+  const [printQueue, setPrintQueue] = useState<PrintQueueJob[]>(() =>
+    readPersisted('agha_pos_queue_v1', INITIAL_PRINT_QUEUE)
+  );
+  const [bridgeSettings, setBridgeSettings] = useState<PrinterBridgeSettings>(() =>
+    readPersisted('agha_pos_bridge_v1', DEFAULT_BRIDGE_SETTINGS)
+  );
+  const [prefillCustomer, setPrefillCustomer] = useState<CustomerRecord | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [menuRefreshing, setMenuRefreshing] = useState(false);
+  const [lastMenuSync, setLastMenuSync] = useState<string | null>(null);
+  const [menuSyncNotice, setMenuSyncNotice] = useState<string | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [previewOrder, setPreviewOrder] = useState<PosOrder | null>(null);
+  const [onlineToasts, setOnlineToasts] = useState<OnlineToastEntry[]>([]);
+  const seenOrderIdsRef = useRef<Set<number>>(new Set(orders.map((o) => o.id)));
+  const hasBaselineSyncRef = useRef(false);
+  const logoSrc = useCachedLogo();
+
+  const pushOnlineOrderToast = useCallback((order: PosOrder) => {
+    const toastId = `${order.id}-${Date.now()}`;
+    setOnlineToasts((prev) => [{ toastId, order }, ...prev].slice(0, 3));
+    playNewOrderChime();
+    window.setTimeout(() => {
+      setOnlineToasts((prev) => prev.filter((t) => t.toastId !== toastId));
+    }, 15000);
+  }, []);
+
+  useEffect(() => {
+    void warmAghaImageCache();
+    warmProductImageUrls(
+      menu.map((item) => item.image).filter((u): u is string => Boolean(u))
+    );
+    if (session && bridgeSettings.bridgeToken) {
+      void syncFromServer();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Auto-sync live online orders, print queue & product images every 8s and on window focus
+  useEffect(() => {
+    if (!session || !bridgeSettings.bridgeToken) return;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncFromServer();
+      }
+    }, 8000);
+    const onFocus = () => {
+      void syncFromServer();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', onFocus);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, bridgeSettings.bridgeToken, bridgeSettings.serverUrl]);
+
+  // Sync printer configuration with Electron Desktop (.EXE) background poller
+  useEffect(() => {
+    if (window.aghaDesktop && bridgeSettings.bridgeToken) {
+      void window.aghaDesktop.saveConfig({
+        serverUrl: bridgeSettings.serverUrl,
+        bridgeToken: bridgeSettings.bridgeToken,
+        kitchenPrinterName: bridgeSettings.kitchenPrinterName,
+        cashierPrinterName: bridgeSettings.cashierPrinterName,
+        paperWidthMm: bridgeSettings.paperWidthMm,
+        pollIntervalSec: bridgeSettings.pollIntervalSec,
+        autoPrintEnabled: bridgeSettings.autoPrintEnabled,
+      });
+    }
+  }, [
+    bridgeSettings.serverUrl,
+    bridgeSettings.bridgeToken,
+    bridgeSettings.kitchenPrinterName,
+    bridgeSettings.cashierPrinterName,
+    bridgeSettings.paperWidthMm,
+    bridgeSettings.pollIntervalSec,
+    bridgeSettings.autoPrintEnabled,
+  ]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('agha_pos_menu_v1', JSON.stringify(menu));
+    } catch {}
+  }, [menu]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
+    try {
+      localStorage.setItem('agha_pos_theme', theme);
+    } catch {}
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      if (session) localStorage.setItem('agha_pos_session_v1', JSON.stringify(session));
+      else localStorage.removeItem('agha_pos_session_v1');
+    } catch {}
+  }, [session]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('agha_pos_orders_v1', JSON.stringify(orders));
+    } catch {}
+  }, [orders]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('agha_pos_customers_v1', JSON.stringify(customers));
+    } catch {}
+  }, [customers]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('agha_pos_riders_v1', JSON.stringify(riders));
+    } catch {}
+  }, [riders]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('agha_pos_queue_v1', JSON.stringify(printQueue));
+    } catch {}
+  }, [printQueue]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('agha_pos_bridge_v1', JSON.stringify(bridgeSettings));
+    } catch {}
+  }, [bridgeSettings]);
+
+  const syncFromServer = useCallback(
+    async (serverUrlOverride?: string, tokenOverride?: string) => {
+      const targetUrl = serverUrlOverride || bridgeSettings.serverUrl;
+      const targetToken = tokenOverride || bridgeSettings.bridgeToken;
+      if (!targetUrl || !targetToken) return;
+      setSyncing(true);
+      try {
+        const res = await fetchBootstrapApi(targetUrl, targetToken);
+        if (res.ok) {
+          if (res.orders) {
+            if (hasBaselineSyncRef.current) {
+              const incomingOnline = res.orders.filter(
+                (o) =>
+                  (o.source === 'WEB' || o.source === 'MOBILE_APP') &&
+                  !seenOrderIdsRef.current.has(o.id)
+              );
+              incomingOnline.slice(0, 3).forEach((o) => pushOnlineOrderToast(o));
+            }
+            res.orders.forEach((o) => seenOrderIdsRef.current.add(o.id));
+            hasBaselineSyncRef.current = true;
+            setOrders(res.orders);
+          }
+          if (res.customers) setCustomers(res.customers);
+          if (res.riders && res.riders.length > 0) setRiders(res.riders);
+          if (res.products && res.products.length > 0) {
+            setMenu(res.products);
+            warmProductImageUrls(
+              res.products.map((p) => p.image).filter((u): u is string => Boolean(u))
+            );
+          }
+          if (res.printQueue) setPrintQueue(res.printQueue);
+          if (res.kitchenPrinterName || res.cashierPrinterName) {
+            setBridgeSettings((prev) => ({
+              ...prev,
+              kitchenPrinterName: res.kitchenPrinterName || prev.kitchenPrinterName,
+              cashierPrinterName: res.cashierPrinterName || prev.cashierPrinterName,
+            }));
+          }
+          setLastMenuSync(
+            new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          );
+        }
+      } catch {
+        // Stay gracefully on local cache when server is unreachable
+      } finally {
+        setSyncing(false);
+      }
+    },
+    [bridgeSettings.serverUrl, bridgeSettings.bridgeToken, pushOnlineOrderToast]
+  );
+
+  const refreshMenuAndImages = useCallback(async () => {
+    const targetUrl = bridgeSettings.serverUrl;
+    const targetToken = bridgeSettings.bridgeToken;
+    if (!targetUrl || !targetToken) {
+      warmProductImageUrls(
+        menu.map((item) => item.image).filter((u): u is string => Boolean(u)),
+        true
+      );
+      setMenuSyncNotice('Connect to agha.pizza with your staff login to fetch updated server images.');
+      setTimeout(() => setMenuSyncNotice(null), 3500);
+      return;
+    }
+    setMenuRefreshing(true);
+    setMenuSyncNotice(null);
+    try {
+      const res = await fetchMenuApi(targetUrl, targetToken, true);
+      if (res.ok && res.products && res.products.length > 0) {
+        setMenu(res.products);
+        warmProductImageUrls(
+          res.products.map((p) => p.image).filter((u): u is string => Boolean(u)),
+          true
+        );
+        setLastMenuSync(
+          new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        );
+        setMenuSyncNotice(`Refreshed ${res.products.length} products & updated images from agha.pizza.`);
+      } else {
+        setMenuSyncNotice(res.error || 'Could not load products from pos-desktop.php?action=menu.');
+      }
+    } catch {
+      setMenuSyncNotice('Network error while refreshing product images.');
+    } finally {
+      setMenuRefreshing(false);
+      setTimeout(() => setMenuSyncNotice(null), 3500);
+    }
+  }, [bridgeSettings.serverUrl, bridgeSettings.bridgeToken, menu]);
+
+  const enqueuePrintJob = (order: PosOrder, kind: 'kot' | 'receipt') => {
+    const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    const targetPrinter =
+      kind === 'kot'
+        ? bridgeSettings.kitchenPrinterName || 'Default Kitchen Printer'
+        : bridgeSettings.cashierPrinterName || 'Default Cashier Printer';
+    const lines = buildTicketLines(order, kind, bridgeSettings);
+
+    const job: PrintQueueJob = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      kind,
+      source: order.source,
+      printerName: targetPrinter,
+      status: bridgeSettings.autoPrintEnabled ? 'printed' : 'queued',
+      lines,
+      createdAt: now,
+      completedAt: bridgeSettings.autoPrintEnabled ? now : undefined,
+    };
+    setPrintQueue((prev) => [job, ...prev].slice(0, 50));
+
+    // If running inside Agha POS .EXE, print directly & silently on the Windows printer
+    if (window.aghaDesktop?.printTicket) {
+      void window.aghaDesktop.printTicket({
+        kind,
+        printer_name:
+          kind === 'kot'
+            ? bridgeSettings.kitchenPrinterName
+            : bridgeSettings.cashierPrinterName,
+        paper_width_mm: bridgeSettings.paperWidthMm,
+        lines,
+      });
+    }
+  };
+
+  const upsertCustomerFromOrder = (name: string, phone: string, address: string) => {
+    const cleanPhone = phone.replace(/[^0-9+]/g, '');
+    if (!cleanPhone) return;
+    const now = new Date().toISOString().slice(0, 16).replace('T', ' ');
+    setCustomers((prev) => {
+      const idx = prev.findIndex(
+        (c) => c.phone.replace(/\D/g, '') === cleanPhone.replace(/\D/g, '')
+      );
+      if (idx >= 0) {
+        const updated = [...prev];
+        updated[idx] = {
+          ...updated[idx],
+          name: name || updated[idx].name,
+          lastAddress: address || updated[idx].lastAddress,
+          totalOrders: updated[idx].totalOrders + 1,
+          lastOrderAt: now,
+        };
+        return updated;
+      }
+      return [
+        {
+          id: Date.now(),
+          name: name || 'Customer',
+          phone: cleanPhone,
+          lastAddress: address,
+          totalOrders: 1,
+          lastOrderAt: now,
+        },
+        ...prev,
+      ];
+    });
+  };
+
+  const handleCreateOrder = (payload: {
+    serviceType: OrderServiceType;
+    tableNumber?: string;
+    customerName: string;
+    customerPhone: string;
+    deliveryAddress: string;
+    riderId: number | null;
+    discount: number;
+    deliveryCharge: number;
+    notes: string;
+    paidNow: boolean;
+    autoPrint: boolean;
+    items: CartItem[];
+  }) => {
+    const nextSeq = orders.length + 1;
+    const orderNumber = `AGH-${String(nextSeq).padStart(3, '0')}`;
+    const subtotal = payload.items.reduce((s, i) => s + i.unitPrice * i.qty, 0);
+    const grandTotal = Math.max(0, subtotal - payload.discount) + payload.deliveryCharge;
+    const riderObj = payload.riderId
+      ? riders.find((r) => r.id === payload.riderId) || null
+      : null;
+
+    const newOrder: PosOrder = {
+      id: Date.now(),
+      orderNumber,
+      serviceType: payload.serviceType,
+      source: 'POS',
+      status: 'Confirmed',
+      paymentStatus: payload.paidNow ? 'Paid' : 'Unpaid',
+      paymentMethod: payload.paidNow
+        ? 'Cash'
+        : payload.serviceType === 'DELIVERY'
+        ? 'COD'
+        : 'At counter',
+      tableNumber: payload.tableNumber,
+      customerName: payload.customerName,
+      customerPhone: payload.customerPhone,
+      deliveryAddress: payload.deliveryAddress,
+      riderId: riderObj ? riderObj.id : null,
+      riderName: riderObj ? riderObj.name : null,
+      riderStatus: riderObj ? 'Assigned' : null,
+      items: payload.items.map((i) => ({
+        name: i.name,
+        sizeName: i.sizeName,
+        qty: i.qty,
+        unitPrice: i.unitPrice,
+        lineTotal: i.unitPrice * i.qty,
+        options: i.extraTopping ? 'Extra Cheese' : undefined,
+      })),
+      subtotal,
+      discount: payload.discount,
+      deliveryCharge: payload.deliveryCharge,
+      grandTotal,
+      notes: payload.notes,
+      kotSent: true,
+      kotPrintCount: payload.autoPrint ? 1 : 0,
+      receiptPrintCount: payload.autoPrint ? 1 : 0,
+      createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+    };
+
+    setOrders((prev) => [newOrder, ...prev]);
+    upsertCustomerFromOrder(
+      payload.customerName,
+      payload.customerPhone,
+      payload.deliveryAddress
+    );
+
+    if (payload.autoPrint) {
+      enqueuePrintJob(newOrder, 'kot');
+      enqueuePrintJob(newOrder, 'receipt');
+    }
+
+    if (bridgeSettings.bridgeToken) {
+      remoteCreateOrderApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, payload).catch(
+        () => {}
+      );
+    }
+  };
+
+  const handleAssignRider = (orderId: number, riderId: number) => {
+    const rider = riders.find((r) => r.id === riderId);
+    if (!rider) return;
+    setOrders((prev) =>
+      prev.map((o) =>
+        o.id === orderId
+          ? {
+              ...o,
+              riderId: rider.id,
+              riderName: rider.name,
+              riderStatus: 'Assigned',
+              status: o.status === 'Pending' ? 'Confirmed' : o.status,
+            }
+          : o
+      )
+    );
+    if (bridgeSettings.bridgeToken) {
+      remoteAssignRiderApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, orderId, riderId).catch(
+        () => {}
+      );
+    }
+  };
+
+  const handlePrintOrder = (order: PosOrder, kind: 'kot' | 'receipt') => {
+    enqueuePrintJob(order, kind);
+    setOrders((prev) =>
+      prev.map((o) =>
+        o.id === order.id
+          ? {
+              ...o,
+              kotPrintCount: kind === 'kot' ? o.kotPrintCount + 1 : o.kotPrintCount,
+              receiptPrintCount:
+                kind === 'receipt' ? o.receiptPrintCount + 1 : o.receiptPrintCount,
+            }
+          : o
+      )
+    );
+  };
+
+  const handleTakePayment = (orderId: number) => {
+    setOrders((prev) =>
+      prev.map((o) => {
+        if (o.id !== orderId) return o;
+        const paidOrder: PosOrder = {
+          ...o,
+          paymentStatus: 'Paid',
+          paymentMethod: 'Cash',
+          receiptPrintCount: o.receiptPrintCount + 1,
+        };
+        enqueuePrintJob(paidOrder, 'receipt');
+        return paidOrder;
+      })
+    );
+    if (bridgeSettings.bridgeToken) {
+      remoteTakePaymentApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, orderId).catch(
+        () => {}
+      );
+    }
+  };
+
+  const handleUpdateStatus = (orderId: number, status: PosOrder['status']) => {
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)));
+    if (bridgeSettings.bridgeToken) {
+      remoteUpdateStatusApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, orderId, status).catch(
+        () => {}
+      );
+    }
+  };
+
+  const handleNightClearOrders = async () => {
+    setOrders([]);
+    setPrintQueue([]);
+    if (bridgeSettings.serverUrl && bridgeSettings.bridgeToken) {
+      try {
+        await remoteNightCloseApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken);
+      } catch {
+        // Local state cleared cleanly
+      }
+    }
+  };
+
+  const handleSimulateMobileOrder = () => {
+    const sampleCust = customers[0] || {
+      id: 99,
+      name: 'Mobile App Customer',
+      phone: '03180233348',
+      lastAddress: 'Main RCD Road, Hub Chowki',
+      totalOrders: 1,
+      lastOrderAt: '',
+    };
+    const nextSeq = orders.length + 1;
+    const mobileOrder: PosOrder = {
+      id: Date.now(),
+      orderNumber: `AGH-${String(nextSeq).padStart(3, '0')}`,
+      serviceType: 'DELIVERY',
+      source: 'MOBILE_APP',
+      status: 'Pending',
+      paymentStatus: 'Unpaid',
+      paymentMethod: 'COD',
+      customerName: sampleCust.name,
+      customerPhone: sampleCust.phone,
+      deliveryAddress: sampleCust.lastAddress,
+      riderId: null,
+      riderName: null,
+      riderStatus: null,
+      items: [
+        {
+          name: 'Chicken Fajita Pizza',
+          sizeName: 'Medium',
+          qty: 1,
+          unitPrice: 1050,
+          lineTotal: 1050,
+        },
+        { name: 'Koyla Special Chai', qty: 2, unitPrice: 120, lineTotal: 240 },
+      ],
+      subtotal: 1290,
+      discount: 0,
+      deliveryCharge: 100,
+      grandTotal: 1390,
+      notes: 'Mobile app test order',
+      kotSent: true,
+      kotPrintCount: 1,
+      receiptPrintCount: 1,
+      createdAt: new Date().toISOString().slice(0, 16).replace('T', ' '),
+    };
+    seenOrderIdsRef.current.add(mobileOrder.id);
+    setOrders((prev) => [mobileOrder, ...prev]);
+    enqueuePrintJob(mobileOrder, 'kot');
+    enqueuePrintJob(mobileOrder, 'receipt');
+    pushOnlineOrderToast(mobileOrder);
+  };
+
+  const handleSaveCustomer = (c: { name: string; phone: string; lastAddress: string }) => {
+    upsertCustomerFromOrder(c.name, c.phone, c.lastAddress);
+  };
+
+  const handleAddRider = (name: string, phone: string) => {
+    setRiders((prev) => [...prev, { id: Date.now(), name, phone, active: true }]);
+  };
+
+  const handleToggleRider = (riderId: number) => {
+    setRiders((prev) =>
+      prev.map((r) => (r.id === riderId ? { ...r, active: !r.active } : r))
+    );
+  };
+
+  if (!session) {
+    return (
+      <LoginPage
+        defaultServerUrl={bridgeSettings.serverUrl}
+        theme={theme}
+        onSetTheme={setTheme}
+        onLoginSuccess={({
+          session: nextSession,
+          bridgeToken,
+          kitchenPrinterName,
+          cashierPrinterName,
+        }) => {
+          setSession(nextSession);
+          const nextSettings: PrinterBridgeSettings = {
+            ...bridgeSettings,
+            serverUrl: nextSession.serverUrl || bridgeSettings.serverUrl,
+            bridgeToken: bridgeToken || bridgeSettings.bridgeToken,
+            kitchenPrinterName: kitchenPrinterName || bridgeSettings.kitchenPrinterName,
+            cashierPrinterName: cashierPrinterName || bridgeSettings.cashierPrinterName,
+          };
+          setBridgeSettings(nextSettings);
+          if (nextSettings.bridgeToken) {
+            void syncFromServer(nextSettings.serverUrl, nextSettings.bridgeToken);
+          }
+        }}
+      />
+    );
+  }
+
+  const handleSelectNav = (tab: PosTab) => {
+    setActiveTab(tab);
+    setMobileMenuOpen(false);
+    if (tab === 'pos' && bridgeSettings.bridgeToken) {
+      void syncFromServer();
+    }
+  };
+
+  const activeNavLabel = ALL_NAV_ITEMS.find((i) => i.id === activeTab)?.label || 'POS Billing';
+
+  return (
+    <div className="min-h-screen bg-slate-100/75 dark:bg-zinc-950 text-slate-900 dark:text-zinc-100 flex flex-col md:flex-row transition-colors duration-300">
+      {/* Slim mobile bar (< 768px only) */}
+      <div className="flex h-14 items-center justify-between border-b border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-4 md:hidden">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Open navigation sidebar"
+            className="btn-secondary btn-sm px-2"
+          >
+            <Menu className="h-4 w-4" strokeWidth={1.75} />
+          </button>
+          <img
+            src={logoSrc}
+            alt="Agha Pizza Logo"
+            decoding="async"
+            className="h-8 w-8 rounded-lg object-contain bg-white p-0.5 border border-slate-200 dark:border-zinc-800 shrink-0"
+          />
+          <span className="font-display text-sm font-bold tracking-tight truncate">
+            {activeNavLabel}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
+            aria-label="Switch theme"
+            className="btn-secondary btn-sm px-2"
+          >
+            {theme === 'light' ? (
+              <Moon className="h-3.5 w-3.5" strokeWidth={1.75} />
+            ) : (
+              <Sun className="h-3.5 w-3.5" strokeWidth={1.75} />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Mobile drawer backdrop */}
+      {mobileMenuOpen && (
+        <div
+          onClick={() => setMobileMenuOpen(false)}
+          className="fixed inset-0 z-40 bg-slate-950/40 backdrop-blur-[1px] md:hidden"
+        />
+      )}
+
+      {/* Clean Permanent Vertical Left Sidebar */}
+      <aside
+        className={`${
+          mobileMenuOpen ? 'fixed inset-y-0 left-0 z-50 flex' : 'hidden md:flex'
+        } ${
+          sidebarCollapsed ? 'md:w-[76px]' : 'w-[248px]'
+        } shrink-0 border-r border-slate-200/80 dark:border-zinc-800/90 bg-white dark:bg-zinc-950 shadow-[4px_0_24px_-12px_rgba(15,23,42,0.06)] dark:shadow-[4px_0_24px_-12px_rgba(0,0,0,0.5)] md:sticky md:top-0 md:h-screen flex-col justify-between transition-all duration-200`}
+      >
+        <div className="flex flex-col min-h-0 flex-1">
+          <div
+            className={`flex h-16 shrink-0 items-center border-b border-slate-200/80 dark:border-zinc-800/90 ${
+              sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-4'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <img
+                src={logoSrc}
+                alt="Agha Pizza Logo"
+                decoding="async"
+                className="h-9 w-9 shrink-0 rounded-lg object-contain bg-white p-0.5 border border-slate-200 dark:border-zinc-800"
+              />
+              {!sidebarCollapsed && (
+                <div className="min-w-0">
+                  <span className="block font-display text-[16px] font-bold tracking-[-0.025em] text-slate-900 dark:text-zinc-50 whitespace-nowrap truncate">
+                    Agha POS
+                  </span>
+                  <span className="block text-[11px] font-medium text-slate-500 dark:text-zinc-400 truncate">
+                    agha.pizza
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              aria-label="Close sidebar"
+              className="btn-secondary btn-sm px-1.5 md:hidden"
+            >
+              <X className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+
+            {!sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(true)}
+                title="Collapse sidebar"
+                aria-label="Collapse sidebar"
+                className="hidden md:inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-900 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer"
+              >
+                <PanelLeftClose className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+            )}
+          </div>
+
+          {sidebarCollapsed && (
+            <div className="hidden md:flex justify-center pt-2.5">
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(false)}
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-900 hover:text-slate-700 dark:hover:text-zinc-200 cursor-pointer"
+              >
+                <PanelLeftOpen className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+            </div>
+          )}
+
+          <nav
+            className="flex flex-col gap-4 overflow-y-auto px-3 py-4"
+            aria-label="Agha POS sections"
+          >
+            {NAV_GROUPS.map((group) => (
+              <div key={group.groupLabel} className="flex flex-col gap-0.5">
+                {!sidebarCollapsed && (
+                  <div className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-slate-400 dark:text-zinc-500">
+                    {group.groupLabel}
+                  </div>
+                )}
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      title={sidebarCollapsed ? item.label : undefined}
+                      onClick={() => handleSelectNav(item.id)}
+                      className={`group flex items-center ${
+                        sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-2.5'
+                      } gap-2.5 rounded-lg py-2 text-[13px] transition-colors whitespace-nowrap cursor-pointer ${
+                        active
+                          ? 'bg-[#c8172c]/10 dark:bg-[#c8172c]/15 font-semibold text-[#b31225] dark:text-red-300'
+                          : 'font-medium text-slate-600 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-900 hover:text-slate-900 dark:hover:text-zinc-100'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors ${
+                            active
+                              ? 'bg-[#c8172c] text-white shadow-[0_2px_6px_-1px_rgba(200,23,44,0.35)]'
+                              : 'bg-slate-100 dark:bg-zinc-900 text-slate-500 dark:text-zinc-400 group-hover:text-slate-900 dark:group-hover:text-zinc-200'
+                          }`}
+                        >
+                          <Icon className="h-[15px] w-[15px]" strokeWidth={1.75} />
+                        </span>
+                        {!sidebarCollapsed && (
+                          <span className="tracking-[-0.01em] truncate">{item.label}</span>
+                        )}
+                      </span>
+                      {!sidebarCollapsed && item.id === 'orders' && orders.length > 0 && (
+                        <span
+                          className={`font-mono text-xs tabular-nums ${
+                            active
+                              ? 'text-[#b31225] dark:text-red-300 font-semibold'
+                              : 'text-slate-400 dark:text-zinc-500'
+                          }`}
+                        >
+                          {orders.length}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </nav>
+        </div>
+
+        <div
+          className={`border-t border-slate-200/80 dark:border-zinc-800/90 ${
+            sidebarCollapsed ? 'p-2.5' : 'px-3.5 py-3.5'
+          } space-y-2.5 shrink-0`}
+        >
+          {!sidebarCollapsed ? (
+            <>
+              <div
+                role="tablist"
+                aria-label="Theme switcher"
+                className="grid grid-cols-2 gap-0.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900 p-0.5 shadow-inner"
+              >
+                {(['light', 'dark'] as const).map((mode) => {
+                  const active = theme === mode;
+                  const Icon = mode === 'light' ? Sun : Moon;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setTheme(mode)}
+                      className={`relative flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-semibold transition-colors duration-200 cursor-pointer select-none whitespace-nowrap ${
+                        active
+                          ? 'text-slate-900 dark:text-zinc-100'
+                          : 'text-slate-500 dark:text-zinc-400 hover:text-slate-800 dark:hover:text-zinc-200'
+                      }`}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="appThemeTab"
+                          transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                          className="absolute inset-0 rounded-md bg-white dark:bg-zinc-800 shadow-[0_2px_6px_rgba(15,23,42,0.08)] dark:shadow-[0_2px_6px_rgba(0,0,0,0.45)]"
+                        />
+                      )}
+                      <Icon className="relative z-10 h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span className="relative z-10 capitalize">{mode}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {bridgeSettings.bridgeToken && (
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={() => void syncFromServer()}
+                  className="btn-secondary btn-sm w-full"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`}
+                    strokeWidth={1.75}
+                  />
+                  <span>{syncing ? 'Auto-syncing...' : 'Sync agha.pizza'}</span>
+                </button>
+              )}
+
+              <div className="px-0.5 pt-0.5">
+                <div className="font-display text-[13px] font-semibold text-slate-900 dark:text-zinc-100 truncate">
+                  {session.username} · {session.role}
+                </div>
+                <div className="mt-0.5 text-[11.5px] text-slate-500 dark:text-zinc-400 truncate">
+                  {bridgeSettings.cashierPrinterName}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSession(null)}
+                className="btn-secondary btn-sm w-full"
+              >
+                <LogOut className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>Sign Out</span>
+              </button>
+            </>
+          ) : (
+            <div className="flex flex-col items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
+                title="Switch theme"
+                aria-label="Switch theme"
+                className="btn-secondary btn-sm w-full px-0"
+              >
+                {theme === 'light' ? (
+                  <Moon className="h-3.5 w-3.5" strokeWidth={1.75} />
+                ) : (
+                  <Sun className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSession(null)}
+                title="Sign Out"
+                aria-label="Sign Out"
+                className="btn-secondary btn-sm w-full px-0"
+              >
+                <LogOut className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </button>
+            </div>
+          )}
+        </div>
+      </aside>
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        <main className="flex-1 p-4 sm:p-6 lg:p-7 max-w-[1440px] w-full mx-auto">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            >
+          {activeTab === 'pos' && (
+            <PosTerminalPanel
+              key={prefillCustomer ? `cust-${prefillCustomer.id}` : 'pos-std'}
+              menu={menu}
+              customers={customers}
+              riders={riders}
+              settings={bridgeSettings}
+              prefillCustomer={prefillCustomer}
+              onClearPrefill={() => setPrefillCustomer(null)}
+              onSyncMenu={() => void refreshMenuAndImages()}
+              syncingMenu={syncing || menuRefreshing}
+              lastSyncedLabel={lastMenuSync}
+              menuSyncNotice={menuSyncNotice}
+              onCreateOrder={handleCreateOrder}
+            />
+          )}
+
+          {activeTab === 'orders' && (
+            <OrdersDispatchPanel
+              orders={orders}
+              riders={riders}
+              onAssignRider={handleAssignRider}
+              onPrintOrder={handlePrintOrder}
+              onPreviewBill={(o) => setPreviewOrder(o)}
+              onTakePayment={handleTakePayment}
+              onUpdateStatus={handleUpdateStatus}
+              onOpenBills={() => setActiveTab('bills')}
+            />
+          )}
+
+          {activeTab === 'bills' && (
+            <BillsReceiptsPanel
+              orders={orders}
+              settings={bridgeSettings}
+              onPrintOrder={handlePrintOrder}
+              onTakePayment={handleTakePayment}
+              onPreviewBill={(o) => setPreviewOrder(o)}
+            />
+          )}
+
+          {activeTab === 'delivery' && (
+            <DeliveryRidersPanel
+              orders={orders}
+              riders={riders}
+              onAssignRider={handleAssignRider}
+              onUpdateStatus={handleUpdateStatus}
+              onAddRider={handleAddRider}
+              onToggleRider={handleToggleRider}
+            />
+          )}
+
+          {activeTab === 'customers' && (
+            <CustomersPanel
+              customers={customers}
+              onSaveCustomer={handleSaveCustomer}
+              onPickupForDelivery={(cust) => {
+                setPrefillCustomer(cust);
+                setActiveTab('pos');
+              }}
+            />
+          )}
+
+          {activeTab === 'printer' && (
+            <PrinterBridgePanel
+              settings={bridgeSettings}
+              queue={printQueue}
+              onUpdateSettings={(patch) =>
+                setBridgeSettings((prev) => ({ ...prev, ...patch }))
+              }
+              onSimulateMobileOrder={handleSimulateMobileOrder}
+              onReprintJob={(job) => {
+                const targetOrder = orders.find((o) => o.id === job.orderId);
+                if (targetOrder) handlePrintOrder(targetOrder, job.kind);
+              }}
+            />
+          )}
+
+          {activeTab === 'night-close' && (
+            <NightClosePanel
+              orders={orders}
+              onNightClearOrders={handleNightClearOrders}
+            />
+          )}
+
+          {activeTab === 'php' && <PhpApiPanel />}
+
+          {activeTab === 'export' && <AghaExeExportPanel settings={bridgeSettings} />}
+            </motion.div>
+          </AnimatePresence>
+        </main>
+      </div>
+
+      <OnlineOrderToast
+        toasts={onlineToasts}
+        onDismiss={(toastId) =>
+          setOnlineToasts((prev) => prev.filter((t) => t.toastId !== toastId))
+        }
+        onPreviewBill={(order) => setPreviewOrder(order)}
+        onPrintOrder={(order) => {
+          handlePrintOrder(order, 'kot');
+          handlePrintOrder(order, 'receipt');
+        }}
+        onOpenOrders={() => setActiveTab('orders')}
+      />
+
+      <BillPreviewModal
+        order={previewOrder}
+        settings={bridgeSettings}
+        onClose={() => setPreviewOrder(null)}
+        onPrintKot={(order) => handlePrintOrder(order, 'kot')}
+        onPrintBill={(order) => handlePrintOrder(order, 'receipt')}
+      />
+    </div>
+  );
+}

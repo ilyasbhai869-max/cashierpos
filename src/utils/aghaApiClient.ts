@@ -1,0 +1,610 @@
+import {
+  CartItem,
+  CustomerRecord,
+  MenuProduct,
+  OrderServiceType,
+  OrderSource,
+  OrderStatus,
+  PosOrder,
+  PrintQueueJob,
+  RiderRecord,
+  StaffSession,
+} from '../types/pos';
+
+function cleanBaseUrl(url: string): string {
+  return (url || 'https://agha.pizza').trim().replace(/\/+$/, '');
+}
+
+function buildHeaders(token?: string): HeadersInit {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (token && token.trim()) {
+    headers['X-Printer-Token'] = token.trim();
+  }
+  return headers;
+}
+
+export interface StaffLoginResponse {
+  ok: boolean;
+  error?: string;
+  user?: StaffSession;
+  bridge_token?: string;
+  kitchen_printer_name?: string;
+  cashier_printer_name?: string;
+}
+
+export interface BootstrapResponse {
+  ok: boolean;
+  error?: string;
+  orders?: PosOrder[];
+  customers?: CustomerRecord[];
+  riders?: RiderRecord[];
+  products?: MenuProduct[];
+  printQueue?: PrintQueueJob[];
+  kitchenPrinterName?: string;
+  cashierPrinterName?: string;
+}
+
+async function safeParseJsonResponse(res: Response): Promise<{
+  data: Record<string, unknown> | null;
+  rawText: string;
+}> {
+  const rawText = await res.text();
+  if (!rawText) return { data: null, rawText: '' };
+  try {
+    const parsed = JSON.parse(rawText);
+    return {
+      data: parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null,
+      rawText,
+    };
+  } catch {
+    return { data: null, rawText };
+  }
+}
+
+function summarizeNonJsonError(status: number, endpoint: string, rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return `HTTP ${status} Empty Response (0 bytes) from ${endpoint}. PHP exited silently (fatal error in bootstrap.php/db.php or invalid UTF-8). Upload the updated pos-auth.php (with shutdown JSON error catcher) or /admin/api/api-test.php.`;
+  }
+  const stripped = trimmed.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  const snippet = stripped.slice(0, 140);
+  if (status === 404) {
+    return `HTTP 404 Not Found at ${endpoint}. Upload pos-auth.php to /admin/api/pos-auth.php on agha.pizza.`;
+  }
+  return `HTTP ${status} invalid JSON from ${endpoint}${snippet ? `: ${snippet}` : ''}`;
+}
+
+export interface ApiTestResult {
+  ok: boolean;
+  endpoint: string;
+  httpStatus: number;
+  latencyMs: number;
+  message: string;
+  payload?: Record<string, unknown> | null;
+  rawSnippet?: string;
+}
+
+export async function testApiConnection(serverUrl: string): Promise<ApiTestResult> {
+  const base = cleanBaseUrl(serverUrl);
+  const endpoint = `${base}/admin/api/pos-auth.php?action=ping`;
+  const start = performance.now();
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
+    });
+    const latencyMs = Math.round(performance.now() - start);
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) {
+      // Fallback probe to /admin/api/api-test.php if pos-auth.php returned empty/404
+      try {
+        const diagRes = await fetch(`${base}/admin/api/api-test.php`, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(5000),
+        });
+        const diagParsed = await safeParseJsonResponse(diagRes);
+        if (diagParsed.data) {
+          return {
+            ok: false,
+            endpoint,
+            httpStatus: res.status,
+            latencyMs,
+            message: `${summarizeNonJsonError(res.status, endpoint, rawText)} | api-test.php reported: ${String(diagParsed.data.error || 'OK')}`,
+            payload: diagParsed.data,
+          };
+        }
+      } catch {
+        // Ignore fallback error
+      }
+      return {
+        ok: false,
+        endpoint,
+        httpStatus: res.status,
+        latencyMs,
+        message: summarizeNonJsonError(res.status, endpoint, rawText),
+        rawSnippet: rawText.slice(0, 400),
+      };
+    }
+    if (!res.ok || data.ok === false) {
+      return {
+        ok: false,
+        endpoint,
+        httpStatus: res.status,
+        latencyMs,
+        message: String(data.error || `HTTP ${res.status} error from pos-auth.php`),
+        payload: data,
+      };
+    }
+    const staffCount = Number(data.active_staff_count ?? 0);
+    return {
+      ok: true,
+      endpoint,
+      httpStatus: res.status,
+      latencyMs,
+      message: `API Connected (${latencyMs}ms) · PHP ${String(data.php_version || '')} · DB OK · ${staffCount} staff accounts`,
+      payload: data,
+    };
+  } catch (err) {
+    const latencyMs = Math.round(performance.now() - start);
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      endpoint,
+      httpStatus: 0,
+      latencyMs,
+      message: `Network / CORS blocked calling ${endpoint} (${msg}). Re-upload updated pos-auth.php with CORS headers at the top.`,
+    };
+  }
+}
+
+export async function loginStaffApi(
+  serverUrl: string,
+  username: string,
+  password: string
+): Promise<StaffLoginResponse> {
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-auth.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) {
+      return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: String(data.error || `Login rejected (HTTP ${res.status})`) };
+    }
+    const userObj = (data.user as Record<string, unknown>) || {};
+    return {
+      ok: true,
+      user: {
+        id: Number(userObj.id || 1),
+        username: String(userObj.username || username),
+        role: String(userObj.role || 'Cashier'),
+        mode: 'live',
+        serverUrl: cleanBaseUrl(serverUrl),
+      },
+      bridge_token: String(data.bridge_token || ''),
+      kitchen_printer_name: String(data.kitchen_printer_name || ''),
+      cashier_printer_name: String(data.cashier_printer_name || ''),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      error: `Request failed (${msg}). Click "Test API Connection" below to inspect exact status.`,
+    };
+  }
+}
+
+function normalizeSource(raw: unknown): OrderSource {
+  const s = String(raw || 'POS').toUpperCase();
+  if (s.includes('MOBILE') || s.includes('APP')) return 'MOBILE_APP';
+  if (s.includes('WEB')) return 'WEB';
+  if (s.includes('WAITER')) return 'WAITER';
+  return 'POS';
+}
+
+function normalizeStatus(raw: unknown): OrderStatus {
+  const s = String(raw || 'Confirmed');
+  if (s === 'Pending' || s === 'Confirmed' || s === 'Out for Delivery' || s === 'Delivered' || s === 'Cancelled') {
+    return s;
+  }
+  return 'Confirmed';
+}
+
+function resolveServerAssetUrl(
+  rawPath: unknown,
+  serverUrl: string,
+  cacheBustToken?: string
+): string | undefined {
+  const raw = String(rawPath ?? '').trim();
+  if (!raw) return undefined;
+  let fullUrl: string;
+  if (/^(https?:)?\/\//i.test(raw) || raw.startsWith('data:')) {
+    fullUrl = raw;
+  } else {
+    fullUrl = `${cleanBaseUrl(serverUrl)}/${raw.replace(/^\/+/, '')}`;
+  }
+  if (cacheBustToken && /^https?:\/\//i.test(fullUrl)) {
+    const sep = fullUrl.includes('?') ? '&' : '?';
+    return `${fullUrl}${sep}v=${encodeURIComponent(cacheBustToken)}`;
+  }
+  return fullUrl;
+}
+
+function mapApiProducts(
+  rawList: unknown,
+  serverUrl: string,
+  cacheBustToken?: string
+): MenuProduct[] | undefined {
+  if (!Array.isArray(rawList) || rawList.length === 0) return undefined;
+  return rawList.map((item) => {
+    const p = item as Record<string, unknown>;
+    const resolvedImg = resolveServerAssetUrl(
+      p.image_url ?? p.image ?? '',
+      serverUrl,
+      cacheBustToken
+    );
+    const resolvedFallback = resolveServerAssetUrl(
+      p.fallback_image ?? '',
+      serverUrl,
+      cacheBustToken
+    );
+    const sizes = Array.isArray(p.sizes)
+      ? (p.sizes as Record<string, unknown>[]).map((s) => ({
+          sizeName: String(s.sizeName ?? s.size_name ?? 'Small'),
+          price: Number(s.price ?? 0),
+        }))
+      : undefined;
+    const toppingRaw = p.topping_extra_by_size as Record<string, unknown> | undefined;
+    const toppingExtraBySize =
+      toppingRaw && typeof toppingRaw === 'object' && !Array.isArray(toppingRaw)
+        ? Object.fromEntries(
+            Object.entries(toppingRaw).map(([k, v]) => [k, Number(v) || 0])
+          )
+        : undefined;
+
+    return {
+      id: Number(p.id),
+      name: String(p.name || ''),
+      category: String(p.category || 'Pizza'),
+      categorySlug: p.category_slug ? String(p.category_slug) : undefined,
+      description: p.description ? String(p.description) : undefined,
+      isPizza: Boolean(Number(p.is_pizza || 0)),
+      basePrice: Number(p.base_price || p.price || 0),
+      image: resolvedImg,
+      fallbackImage: resolvedFallback,
+      sizes: sizes && sizes.length > 0 ? sizes : undefined,
+      toppingExtraBySize,
+    };
+  });
+}
+
+export interface MenuRefreshResponse {
+  ok: boolean;
+  error?: string;
+  products?: MenuProduct[];
+}
+
+export async function fetchMenuApi(
+  serverUrl: string,
+  token: string,
+  bustImages = true
+): Promise<MenuRefreshResponse> {
+  if (!token.trim()) {
+    return { ok: false, error: 'Missing X-Printer-Token.' };
+  }
+  const bust = bustImages ? String(Date.now()) : undefined;
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php?action=menu&_t=${Date.now()}`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: buildHeaders(token),
+      signal: AbortSignal.timeout(7000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) {
+      return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: String(data.error || `Menu refresh failed (${res.status})`) };
+    }
+    return {
+      ok: true,
+      products: mapApiProducts(data.products, serverUrl, bust) || [],
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Menu refresh network error',
+    };
+  }
+}
+
+export async function fetchBootstrapApi(
+  serverUrl: string,
+  token: string,
+  bustImages = false
+): Promise<BootstrapResponse> {
+  if (!token.trim()) {
+    return { ok: false, error: 'Missing X-Printer-Token.' };
+  }
+  const bust = bustImages ? String(Date.now()) : undefined;
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php?action=bootstrap&_t=${Date.now()}`;
+  const res = await fetch(endpoint, {
+    method: 'GET',
+    cache: 'no-store',
+    headers: buildHeaders(token),
+    signal: AbortSignal.timeout(7000),
+  });
+  const { data, rawText } = await safeParseJsonResponse(res);
+  if (!data) {
+    return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+  }
+  if (!res.ok || !data.ok) {
+    return { ok: false, error: String(data.error || `Bootstrap failed (${res.status})`) };
+  }
+
+  const orders: PosOrder[] = Array.isArray(data.orders)
+    ? data.orders.map((o: Record<string, unknown>) => ({
+        id: Number(o.id),
+        orderNumber: String(o.order_number || `AGH-${o.id}`),
+        serviceType: (o.order_type as OrderServiceType) || 'DINE_IN',
+        source: normalizeSource(o.source || (o.waiter_id ? 'WAITER' : o.cashier_id ? 'POS' : 'WEB')),
+        status: normalizeStatus(o.status),
+        paymentStatus: String(o.payment_status) === 'Paid' ? 'Paid' : 'Unpaid',
+        paymentMethod:
+          String(o.payment_method) === 'Cash'
+            ? 'Cash'
+            : String(o.payment_method) === 'COD'
+            ? 'COD'
+            : 'At counter',
+        tableNumber: o.table_number ? String(o.table_number) : undefined,
+        customerName: String(o.customer_name || 'Walk-in Customer'),
+        customerPhone: String(o.customer_phone || ''),
+        deliveryAddress: o.delivery_address ? String(o.delivery_address) : undefined,
+        riderId: o.rider_id ? Number(o.rider_id) : null,
+        riderName: o.rider_name ? String(o.rider_name) : null,
+        riderStatus: (o.rider_status as PosOrder['riderStatus']) || null,
+        items: Array.isArray(o.items)
+          ? (o.items as Record<string, unknown>[]).map((it) => ({
+              name: String(it.item_name || it.name || 'Item'),
+              sizeName: it.size_name ? String(it.size_name) : undefined,
+              qty: Number(it.quantity || it.qty || 1),
+              unitPrice: Number(it.unit_price || 0),
+              lineTotal: Number(it.line_total || 0),
+              note: it.notes ? String(it.notes) : undefined,
+            }))
+          : [],
+        subtotal: Number(o.subtotal || o.grand_total || 0),
+        discount: Number(o.discount || 0),
+        deliveryCharge: Number(o.delivery_charge || 0),
+        grandTotal: Number(o.grand_total || 0),
+        notes: o.notes ? String(o.notes) : undefined,
+        kotSent: Boolean(o.sent_at),
+        kotPrintCount: Number(o.kot_print_count || 0),
+        receiptPrintCount: Number(o.receipt_print_count || 0),
+        createdAt: String(o.created_at || ''),
+      }))
+    : [];
+
+  const customers: CustomerRecord[] = Array.isArray(data.customers)
+    ? data.customers.map((c: Record<string, unknown>) => ({
+        id: Number(c.id),
+        name: String(c.name || 'Customer'),
+        phone: String(c.phone || ''),
+        lastAddress: String(c.last_address || ''),
+        totalOrders: Number(c.total_orders || 0),
+        lastOrderAt: String(c.last_order_at || ''),
+      }))
+    : [];
+
+  const riders: RiderRecord[] = Array.isArray(data.riders)
+    ? data.riders.map((r: Record<string, unknown>) => ({
+        id: Number(r.id),
+        name: String(r.name || r.display_name || 'Rider'),
+        phone: String(r.phone || ''),
+        active: Number(r.active ?? 1) === 1,
+      }))
+    : [];
+
+  const products = mapApiProducts(data.products, serverUrl, bust);
+
+  const printQueue: PrintQueueJob[] | undefined = Array.isArray(data.printer_queue)
+    ? data.printer_queue.map((j: Record<string, unknown>) => {
+        let parsedLines: { text: string; bold?: boolean; size?: number }[] = [];
+        try {
+          const decoded =
+            typeof j.job_payload === 'string' ? JSON.parse(j.job_payload) : j.job_payload;
+          if (Array.isArray(decoded?.lines)) {
+            parsedLines = decoded.lines;
+          }
+        } catch {
+          parsedLines = [];
+        }
+        return {
+          id: Number(j.id),
+          orderId: Number(j.order_id || 0),
+          orderNumber: String(j.order_number || `AGH-${j.order_id}`),
+          kind: String(j.job_kind) === 'receipt' ? 'receipt' : 'kot',
+          source: normalizeSource(j.source || 'POS'),
+          printerName: String(j.printer_name || 'Default Printer'),
+          status: (j.status as PrintQueueJob['status']) || 'queued',
+          lines: parsedLines,
+          createdAt: String(j.requested_at || ''),
+          completedAt: j.completed_at ? String(j.completed_at) : undefined,
+          error: j.error_message ? String(j.error_message) : undefined,
+        };
+      })
+    : undefined;
+
+  const settingsObj =
+    data.settings && typeof data.settings === 'object'
+      ? (data.settings as Record<string, unknown>)
+      : {};
+
+  return {
+    ok: true,
+    orders,
+    customers,
+    riders,
+    products,
+    printQueue,
+    kitchenPrinterName: String(settingsObj.kitchen_printer_name || ''),
+    cashierPrinterName: String(settingsObj.cashier_printer_name || ''),
+  };
+}
+
+export async function syncPrintersToServerApi(
+  serverUrl: string,
+  token: string,
+  kitchenPrinterName: string,
+  cashierPrinterName: string,
+  autoPrintEnabled: boolean
+): Promise<{ ok: boolean; error?: string; message?: string }> {
+  if (!token.trim()) {
+    return { ok: false, error: 'Enter X-Printer-Token before syncing to agha.pizza.' };
+  }
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/printer-sync.php`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: buildHeaders(token),
+    body: JSON.stringify({
+      kitchen_printer_name: kitchenPrinterName,
+      cashier_printer_name: cashierPrinterName,
+      auto_print_enabled: autoPrintEnabled ? '1' : '0',
+    }),
+    signal: AbortSignal.timeout(7000),
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    return { ok: false, error: data.error || `Sync failed (${res.status})` };
+  }
+  return {
+    ok: true,
+    message:
+      data.message ||
+      'Unified printer saved to agha.pizza! Website, Mobile App, and Desktop POS now share this printer.',
+  };
+}
+
+export async function remoteCreateOrderApi(
+  serverUrl: string,
+  token: string,
+  payload: {
+    serviceType: OrderServiceType;
+    tableNumber?: string;
+    customerName: string;
+    customerPhone: string;
+    deliveryAddress: string;
+    riderId: number | null;
+    discount: number;
+    deliveryCharge: number;
+    notes: string;
+    paidNow: boolean;
+    autoPrint: boolean;
+    items: CartItem[];
+  }
+): Promise<{ ok: boolean; order_id?: number; order_number?: string; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: buildHeaders(token),
+    body: JSON.stringify({
+      action: 'create_order',
+      service_type: payload.serviceType,
+      table_number: payload.tableNumber || '',
+      customer_name: payload.customerName,
+      customer_phone: payload.customerPhone,
+      delivery_address: payload.deliveryAddress,
+      rider_id: payload.riderId || 0,
+      discount: payload.discount,
+      delivery_charge: payload.deliveryCharge,
+      notes: payload.notes,
+      paid_now: payload.paidNow,
+      auto_print: payload.autoPrint,
+      items: payload.items.map((i) => ({
+        product_id: i.productId,
+        name: i.name,
+        size_name: i.sizeName || null,
+        qty: i.qty,
+        unit_price: i.unitPrice,
+        note: i.extraTopping ? 'Extra Cheese' : i.note || '',
+      })),
+    }),
+    signal: AbortSignal.timeout(7000),
+  });
+  return res.json();
+}
+
+export async function remoteAssignRiderApi(
+  serverUrl: string,
+  token: string,
+  orderId: number,
+  riderId: number
+): Promise<void> {
+  if (!token.trim()) return;
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  await fetch(endpoint, {
+    method: 'POST',
+    headers: buildHeaders(token),
+    body: JSON.stringify({ action: 'assign_rider', order_id: orderId, rider_id: riderId }),
+    signal: AbortSignal.timeout(5000),
+  });
+}
+
+export async function remoteTakePaymentApi(
+  serverUrl: string,
+  token: string,
+  orderId: number
+): Promise<void> {
+  if (!token.trim()) return;
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  await fetch(endpoint, {
+    method: 'POST',
+    headers: buildHeaders(token),
+    body: JSON.stringify({ action: 'take_payment', order_id: orderId }),
+    signal: AbortSignal.timeout(5000),
+  });
+}
+
+export async function remoteUpdateStatusApi(
+  serverUrl: string,
+  token: string,
+  orderId: number,
+  status: OrderStatus
+): Promise<void> {
+  if (!token.trim()) return;
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  await fetch(endpoint, {
+    method: 'POST',
+    headers: buildHeaders(token),
+    body: JSON.stringify({ action: 'update_status', order_id: orderId, status }),
+    signal: AbortSignal.timeout(5000),
+  });
+}
+
+export async function remoteNightCloseApi(
+  serverUrl: string,
+  token: string
+): Promise<{ ok: boolean; affected?: number; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: buildHeaders(token),
+    body: JSON.stringify({ action: 'night_close', mode: 'delete_today' }),
+    signal: AbortSignal.timeout(7000),
+  });
+  return res.json();
+}

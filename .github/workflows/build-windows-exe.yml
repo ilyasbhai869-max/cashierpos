@@ -1,0 +1,60 @@
+name: Build Windows .EXE (Agha POS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    name: Build Agha-POS Windows .EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build Agha POS Web & Desktop App
+        run: npm run build
+
+      - name: Package Windows Installer & Portable .EXE
+        run: |
+          npm install --no-save --no-audit --no-fund electron@33.2.0 electron-builder@25.1.8
+          npx electron-builder --win nsis portable --config electron-builder.json
+
+      - name: Upload .EXE Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Agha-POS-Windows-EXE
+          path: |
+            release/Agha-POS-Setup.exe
+            release/Agha-POS-Portable.exe
+
+      - name: Publish Direct .EXE Download Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Agha POS Windows Desktop (.EXE)
+          body: |
+            Direct Windows builds for **Agha POS (agha.pizza)**:
+            - **Agha-POS-Portable.exe** — Double-click and run immediately (no installation required)
+            - **Agha-POS-Setup.exe** — Full Windows installer with Desktop & Start Menu shortcut
+          draft: false
+          prerelease: false
+          make_latest: true
+          files: |
+            release/Agha-POS-Setup.exe
+            release/Agha-POS-Portable.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

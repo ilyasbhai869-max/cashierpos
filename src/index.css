@@ -1,0 +1,87 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html,
+  body {
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    transition: background-color 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    letter-spacing: -0.02em;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  .surface-card {
+    @apply rounded-2xl border border-slate-200/80 dark:border-zinc-800/80 bg-white dark:bg-zinc-900 shadow-[0_6px_24px_-6px_rgba(15,23,42,0.06)] dark:shadow-[0_10px_28px_-6px_rgba(0,0,0,0.45)] transition-colors duration-300;
+  }
+
+  .surface-elevated {
+    @apply rounded-2xl border border-slate-200/80 dark:border-zinc-800/90 bg-white dark:bg-zinc-900 shadow-[0_20px_50px_-14px_rgba(15,23,42,0.12)] dark:shadow-[0_24px_56px_-14px_rgba(0,0,0,0.65)] transition-colors duration-300;
+  }
+
+  .surface-subtle {
+    @apply rounded-xl border border-slate-200/75 dark:border-zinc-800/80 bg-slate-50/80 dark:bg-zinc-950/60 shadow-[0_2px_10px_-3px_rgba(15,23,42,0.04)] dark:shadow-[0_4px_14px_-4px_rgba(0,0,0,0.35)] transition-all duration-200;
+  }
+
+  .btn-base {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer select-none active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#c8172c] disabled:opacity-50 disabled:pointer-events-none;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg font-semibold transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer select-none active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#c8172c] disabled:opacity-50 disabled:pointer-events-none bg-[#c8172c] text-white hover:bg-[#ad1224] shadow-[0_3px_12px_-2px_rgba(200,23,44,0.38)] hover:shadow-[0_6px_16px_-2px_rgba(200,23,44,0.48)];
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer select-none active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#c8172c] disabled:opacity-50 disabled:pointer-events-none border border-slate-200/90 dark:border-zinc-700/80 bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-200 shadow-[0_1px_4px_rgba(15,23,42,0.04)] hover:bg-slate-50 dark:hover:bg-zinc-800 hover:border-slate-300 dark:hover:border-zinc-600;
+  }
+
+  .btn-dark {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg font-semibold transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer select-none active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#c8172c] disabled:opacity-50 disabled:pointer-events-none bg-slate-900 dark:bg-zinc-100 text-white dark:text-zinc-950 shadow-[0_3px_10px_-2px_rgba(15,23,42,0.22)] hover:bg-slate-800 dark:hover:bg-white;
+  }
+
+  .btn-success {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg font-semibold transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer select-none active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600 disabled:opacity-50 disabled:pointer-events-none bg-emerald-600 text-white shadow-[0_3px_10px_-2px_rgba(5,150,105,0.32)] hover:bg-emerald-700;
+  }
+
+  .btn-danger-outline {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg font-semibold transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer select-none active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 disabled:opacity-50 disabled:pointer-events-none border border-red-200 dark:border-red-900/70 bg-white dark:bg-zinc-900 text-red-700 dark:text-red-400 shadow-[0_1px_4px_rgba(220,38,38,0.06)] hover:bg-red-50 dark:hover:bg-red-950/40;
+  }
+
+  .btn-sm {
+    @apply h-8 px-3 text-xs;
+  }
+
+  .btn-md {
+    @apply h-9 px-3.5 text-xs;
+  }
+
+  .btn-lg {
+    @apply h-10 px-4 text-sm;
+  }
+
+  .input-clean {
+    @apply w-full rounded-lg border border-slate-200/90 dark:border-zinc-700/80 bg-white dark:bg-zinc-950 px-3 py-2 text-sm text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 dark:placeholder:text-zinc-500 shadow-[inset_0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-200 focus:border-[#c8172c] focus:shadow-[0_0_0_3px_rgba(200,23,44,0.12)] focus:outline-none;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

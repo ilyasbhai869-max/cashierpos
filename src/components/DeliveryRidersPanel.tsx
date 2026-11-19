@@ -1,0 +1,210 @@
+import { FormEvent, useState } from 'react';
+import { Bike, Check, MapPin, Plus, Truck } from 'lucide-react';
+import { PosOrder, RiderRecord } from '../types/pos';
+
+interface DeliveryRidersPanelProps {
+  orders: PosOrder[];
+  riders: RiderRecord[];
+  onAssignRider: (orderId: number, riderId: number) => void;
+  onUpdateStatus: (orderId: number, status: PosOrder['status']) => void;
+  onAddRider: (name: string, phone: string) => void;
+  onToggleRider: (riderId: number) => void;
+}
+
+export function DeliveryRidersPanel({
+  orders,
+  riders,
+  onAssignRider,
+  onUpdateStatus,
+  onAddRider,
+  onToggleRider,
+}: DeliveryRidersPanelProps) {
+  const [riderName, setRiderName] = useState('');
+  const [riderPhone, setRiderPhone] = useState('');
+
+  const deliveryOrders = orders.filter((o) => o.serviceType === 'DELIVERY');
+  const unassignedCount = deliveryOrders.filter((o) => !o.riderId).length;
+
+  const handleAddRider = (e: FormEvent) => {
+    e.preventDefault();
+    if (!riderName.trim()) return;
+    onAddRider(riderName.trim(), riderPhone.trim());
+    setRiderName('');
+    setRiderPhone('');
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-zinc-800 pb-5">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-zinc-50">
+            Delivery Dispatch &amp; Riders
+          </h1>
+          <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
+            Dedicated delivery desk: assign riders to delivery orders, track dispatch status, and manage active riders.
+          </p>
+        </div>
+        <div className="font-mono text-xs text-slate-600 dark:text-zinc-400 tabular-nums">
+          {deliveryOrders.length} deliveries · {unassignedCount} unassigned
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1.25fr_1fr]">
+        <section className="surface-card p-6 space-y-4">
+          <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
+            Active Delivery Orders
+          </h2>
+
+          {!deliveryOrders.length ? (
+            <div className="py-10 text-center text-xs text-slate-500 dark:text-zinc-400">
+              No delivery orders in the active shift yet.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {deliveryOrders.map((order) => (
+                <div
+                  key={order.id}
+                  className="rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 p-4 space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="font-mono font-bold text-slate-900 dark:text-zinc-100">
+                          {order.orderNumber}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-slate-500 dark:text-zinc-400">
+                          {order.source.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-display text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                        {order.customerName}
+                        {order.customerPhone ? ` · ${order.customerPhone}` : ''}
+                      </div>
+                      <div className="mt-1 flex items-start gap-1.5 text-xs text-slate-600 dark:text-zinc-400">
+                        <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                        <span>{order.deliveryAddress || 'Address not provided'}</span>
+                      </div>
+                    </div>
+
+                    <div className="text-right shrink-0">
+                      <div className="font-mono text-sm font-bold text-slate-900 dark:text-zinc-100 tabular-nums">
+                        Rs. {order.grandTotal.toLocaleString()}
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-zinc-400">
+                        {order.status}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 border-t border-slate-200/70 dark:border-zinc-800 pt-3">
+                    <Truck className="h-4 w-4 text-slate-500 shrink-0" strokeWidth={1.75} />
+                    <select
+                      value={order.riderId || ''}
+                      onChange={(e) => {
+                        const rid = Number(e.target.value);
+                        if (rid) onAssignRider(order.id, rid);
+                      }}
+                      aria-label={`Select rider for ${order.orderNumber}`}
+                      className="input-clean flex-1 min-w-[180px] py-1.5 text-xs"
+                    >
+                      <option value="">Assign delivery rider...</option>
+                      {riders
+                        .filter((r) => r.active)
+                        .map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.name} ({r.phone})
+                          </option>
+                        ))}
+                    </select>
+
+                    {order.riderId && order.status !== 'Out for Delivery' && order.status !== 'Delivered' && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateStatus(order.id, 'Out for Delivery')}
+                        className="btn-secondary btn-sm"
+                      >
+                        Dispatch Rider
+                      </button>
+                    )}
+
+                    {order.status !== 'Delivered' && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateStatus(order.id, 'Delivered')}
+                        className="btn-success btn-sm"
+                      >
+                        <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        <span>Delivered</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="surface-card p-6 space-y-5 h-fit">
+          <div>
+            <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
+              Delivery Riders Roster
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
+              Add riders or toggle shift availability.
+            </p>
+          </div>
+
+          <form onSubmit={handleAddRider} className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <input
+              type="text"
+              value={riderName}
+              onChange={(e) => setRiderName(e.target.value)}
+              placeholder="Rider name"
+              className="input-clean py-1.5 text-xs"
+            />
+            <input
+              type="tel"
+              value={riderPhone}
+              onChange={(e) => setRiderPhone(e.target.value)}
+              placeholder="03xx-xxxxxxx"
+              className="input-clean py-1.5 font-mono text-xs"
+            />
+            <button type="submit" className="btn-dark btn-md sm:col-span-2">
+              <Plus className="h-4 w-4" strokeWidth={1.75} />
+              <span>Add Delivery Rider</span>
+            </button>
+          </form>
+
+          <div className="space-y-2 border-t border-slate-100 dark:border-zinc-800 pt-4">
+            {riders.map((rider) => (
+              <div
+                key={rider.id}
+                className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 px-3.5 py-2.5"
+              >
+                <div className="flex items-center gap-2.5">
+                  <Bike className="h-4 w-4 text-slate-500 dark:text-zinc-400 shrink-0" strokeWidth={1.75} />
+                  <div>
+                    <div className="text-sm font-medium text-slate-900 dark:text-zinc-100">
+                      {rider.name}
+                    </div>
+                    <div className="font-mono text-xs text-slate-500 dark:text-zinc-400">
+                      {rider.phone || 'Active Rider'}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onToggleRider(rider.id)}
+                  className={rider.active ? 'btn-success btn-sm' : 'btn-secondary btn-sm'}
+                >
+                  {rider.active ? 'On Duty' : 'Off Duty'}
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
