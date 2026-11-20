@@ -23,7 +23,7 @@ export function OrdersDispatchPanel({
   onUpdateStatus,
   onOpenBills,
 }: OrdersDispatchPanelProps) {
-  const [filter, setFilter] = useState<'ALL' | 'ONLINE' | OrderServiceType>('ALL');
+  const [filter, setFilter] = useState<'ALL' | 'ONLINE' | 'WAITER' | OrderServiceType>('ALL');
   const [search, setSearch] = useState('');
 
   const visibleOrders = useMemo(() => {
@@ -34,6 +34,8 @@ export function OrdersDispatchPanel({
           ? true
           : filter === 'ONLINE'
           ? o.source === 'WEB' || o.source === 'MOBILE_APP'
+          : filter === 'WAITER'
+          ? o.source === 'WAITER'
           : o.serviceType === filter;
       const qOk =
         !q ||
@@ -50,6 +52,7 @@ export function OrdersDispatchPanel({
   const onlineCount = orders.filter(
     (o) => o.source === 'WEB' || o.source === 'MOBILE_APP'
   ).length;
+  const waiterCount = orders.filter((o) => o.source === 'WAITER').length;
   const deliveryCount = orders.filter((o) => o.serviceType === 'DELIVERY').length;
 
   return (
@@ -60,7 +63,7 @@ export function OrdersDispatchPanel({
             Live Orders Queue
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
-            Auto-syncs every 8s · Website (<span className="font-mono">agha.pizza</span>), Mobile App, Waiter, and Counter tickets auto-print KOT &amp; Customer Bill.
+            Auto-syncs every 8s · Website (<span className="font-mono">agha.pizza</span>), Waiter App, Mobile App, and Counter tickets auto-print KOT &amp; Customer Bill.
           </p>
         </div>
 
@@ -106,10 +109,11 @@ export function OrdersDispatchPanel({
           {([
             ['ALL', 'All'],
             ['ONLINE', `Online (${onlineCount})`],
+            ['WAITER', `Waiter (${waiterCount})`],
             ['DINE_IN', 'Dine-in'],
             ['PICKUP', 'Takeaway'],
             ['DELIVERY', 'Delivery'],
-          ] as ['ALL' | 'ONLINE' | OrderServiceType, string][]).map(([id, label]) => (
+          ] as ['ALL' | 'ONLINE' | 'WAITER' | OrderServiceType, string][]).map(([id, label]) => (
             <button
               key={id}
               type="button"
@@ -175,6 +179,8 @@ export function OrdersDispatchPanel({
                       className={
                         order.source === 'WEB' || order.source === 'MOBILE_APP'
                           ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                          : order.source === 'WAITER'
+                          ? 'font-semibold text-blue-700 dark:text-blue-400'
                           : 'font-mono'
                       }
                     >
@@ -182,6 +188,8 @@ export function OrdersDispatchPanel({
                         ? 'Website'
                         : order.source === 'MOBILE_APP'
                         ? 'Mobile App'
+                        : order.source === 'WAITER'
+                        ? 'Waiter App'
                         : 'POS Counter'}
                     </span>
                   </div>

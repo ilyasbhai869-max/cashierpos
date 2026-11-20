@@ -412,30 +412,36 @@ $reply = static function (array $data, int $status = 200): void {
     exit;
 };
 
-$action = (string)($_POST['action'] ?? $_GET['action'] ?? '');
-$providedToken = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? $_POST['token'] ?? ''));
+$rawInput = file_get_contents('php://input');
+$jsonBody = is_string($rawInput) && $rawInput !== '' ? json_decode($rawInput, true) : null;
+if (!is_array($jsonBody)) $jsonBody = [];
+
+$action = (string)($_POST['action'] ?? $_GET['action'] ?? $jsonBody['action'] ?? '');
+$providedToken = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? $_POST['token'] ?? $jsonBody['token'] ?? ''));
 $bridgeToken = trim((string)setting('cashier_printer_bridge_token'));
 
-// 1) PC Bridge, Website & Mobile App Auto-Print Endpoints (authenticated by X-Printer-Token)
+// 1) PC Bridge, Waiter Mobile App & Website Auto-Print Endpoints (authenticated by X-Printer-Token)
 if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $providedToken)) {
     $pdo = db();
 
     if ($action === 'claim') {
-        // Auto-enqueue new online orders (Website / Mobile App) not yet in printer queue
+        // Auto-enqueue new Online (Web / Mobile App) & Waiter Mobile App orders not yet in printer queue
         try {
             $autoPrintOn = trim((string)(function_exists('setting') ? setting('auto_print_enabled', '1') : '1'));
             if ($autoPrintOn !== '0') {
-                $pendingOnline = $pdo->query(
+                $pendingAuto = $pdo->query(
                     "SELECT o.id FROM ilayas_orders o
-                     WHERE o.status='Pending'
-                       AND o.waiter_id IS NULL
-                       AND o.cashier_id IS NULL
+                     WHERE o.cashier_id IS NULL
+                       AND (
+                         (o.waiter_id IS NULL AND o.status='Pending')
+                         OR (o.waiter_id IS NOT NULL AND o.status IN ('Pending','Confirmed'))
+                       )
                        AND o.created_at >= DATE_SUB(NOW(), INTERVAL 2 HOUR)
                        AND NOT EXISTS (SELECT 1 FROM ilayas_printer_queue q WHERE q.order_id = o.id)
-                     ORDER BY o.id ASC LIMIT 3"
+                     ORDER BY o.id ASC LIMIT 4"
                 )->fetchAll(PDO::FETCH_COLUMN);
-                foreach ($pendingOnline as $onlineOrderId) {
-                    agha_enqueue_order_print_jobs($pdo, (int)$onlineOrderId, 'both', 0);
+                foreach ($pendingAuto as $autoOrderId) {
+                    agha_enqueue_order_print_jobs($pdo, (int)$autoOrderId, 'both', 0);
                 }
             }
         } catch (Throwable $ignore) {
@@ -527,15 +533,35 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
         }
     }
 
-    // Mobile App & Website -> Auto-enqueue KOT + Customer Bill directly to unified PC Printer Queue
-    if ($action === 'mobile_enqueue') {
-        $orderId = filter_input(INPUT_POST, 'order_id', FILTER_VALIDATE_INT) ?: 0;
-        $kind = (string)($_POST['kind'] ?? 'both');
+    // Waiter Mobile App & Website -> Auto-enqueue KOT + Customer Bill directly to unified PC Printer Queue
+    if ($action === 'mobile_enqueue' || $action === 'waiter_enqueue') {
+        $orderId = (int)($_POST['order_id'] ?? $_GET['order_id'] ?? $jsonBody['order_id'] ?? 0);
+        $kind = (string)($_POST['kind'] ?? $_GET['kind'] ?? $jsonBody['kind'] ?? 'both');
+        $actorId = (int)($_POST['waiter_id'] ?? $jsonBody['waiter_id'] ?? 0);
         if ($orderId < 1 || !in_array($kind, ['kot', 'receipt', 'both'], true)) {
             $reply(['ok' => false, 'error' => 'Invalid order_id or print kind.'], 422);
         }
-        $queuedIds = agha_enqueue_order_print_jobs($pdo, $orderId, $kind, 0);
-        $reply(['ok' => true, 'queued_ids' => $queuedIds]);
+        $queuedIds = agha_enqueue_order_print_jobs($pdo, $orderId, $kind, $actorId);
+        $reply([
+            'ok' => true,
+            'queued_ids' => $queuedIds,
+            'queue_id' => $queuedIds[0] ?? null,
+            'message' => 'Sent to Agha PC Thermal Printer Queue.',
+        ]);
+    }
+
+    if ($action === 'job_status') {
+        $queueId = (int)($_GET['queue_id'] ?? $_POST['queue_id'] ?? $jsonBody['queue_id'] ?? 0);
+        if ($queueId < 1) {
+            $reply(['ok' => false, 'error' => 'Invalid queue_id.'], 422);
+        }
+        $st = $pdo->prepare('SELECT id,order_id,job_kind,printer_name,status,error_message,completed_at FROM ilayas_printer_queue WHERE id=?');
+        $st->execute([$queueId]);
+        $row = $st->fetch();
+        if (!$row) {
+            $reply(['ok' => false, 'error' => 'Print job not found.'], 404);
+        }
+        $reply(['ok' => true, 'job' => $row]);
     }
 
     if ($action === 'list') {

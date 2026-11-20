@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, CloudUpload, Printer, RefreshCw, Smartphone } from 'lucide-react';
+import { Check, CloudUpload, Copy, Printer, RefreshCw, Smartphone } from 'lucide-react';
 import { PrintQueueJob, PrinterBridgeSettings } from '../types/pos';
 import { syncPrintersToServerApi } from '../utils/aghaApiClient';
 
@@ -26,7 +26,28 @@ export function PrinterBridgePanel({
   );
   const [syncBusy, setSyncBusy] = useState(false);
   const [testPrinting, setTestPrinting] = useState(false);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [syncMessage, setSyncMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const serverOrigin = (settings.serverUrl || 'https://agha.pizza').replace(/\/+$/, '');
+  const waiterIntegrationPrompt = `Build the Agha Pizza Waiter Mobile App connected live to ${serverOrigin}:
+1. Staff Login: POST ${serverOrigin}/admin/api/pos-auth.php with { username, password } -> save the returned bridge_token (X-Printer-Token) and staff info.
+2. Menu & Products: GET ${serverOrigin}/admin/api/pos-desktop.php?action=menu with header X-Printer-Token to load categories, items, sizes, and product images once (cache locally with Refresh button).
+3. Create Waiter Table Order & Auto-Print KOT + Bill on Cashier PC Printer:
+   - Step A: POST ${serverOrigin}/admin/api/pos-desktop.php (header X-Printer-Token) with { action: "create_order", service_type: "DINE_IN", table_number, customer_name, waiter_id, notes, auto_print: true, items: [...] } -> returns { ok: true, order_id, order_number }.
+   - Step B (Optional manual reprint button): POST ${serverOrigin}/admin/api/printer-queue.php (header X-Printer-Token) with JSON { action: "waiter_enqueue", order_id, kind: "kot", waiter_id } (use kind: "kot", "receipt", or "both").
+   - Step C (Live Print Status): GET ${serverOrigin}/admin/api/printer-queue.php?action=job_status&queue_id=ID (header X-Printer-Token) returns status: queued -> printing -> printed.
+4. Keep offline order queue in localStorage so waiters can take table orders offline and auto-sync when Wi-Fi returns.`;
+
+  const handleCopyWaiterPrompt = async () => {
+    try {
+      await navigator.clipboard.writeText(waiterIntegrationPrompt);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 2500);
+    } catch {
+      setCopiedPrompt(false);
+    }
+  };
 
   const handleCheckLocalPrinters = async () => {
     setBridgeStatus('Checking Windows printers...');
@@ -145,10 +166,10 @@ export function PrinterBridgePanel({
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-zinc-800 pb-5">
         <div>
           <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-zinc-50">
-            PC Printer Hub (Web + Mobile App + POS)
+            PC Printer Hub (Waiter App + Web + POS)
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
-            Connect your Windows printer once here and sync to <span className="font-mono text-xs">agha.pizza</span>. Website, Mobile App, Waiter tablets, and Desktop POS all auto-print on this PC printer.
+            Connect your Windows printer once here and sync to <span className="font-mono text-xs">agha.pizza</span>. Waiter Mobile App, Website, and Desktop POS all auto-print silently on this PC printer.
           </p>
         </div>
 
@@ -158,7 +179,7 @@ export function PrinterBridgePanel({
           className="btn-primary btn-md"
         >
           <Smartphone className="h-[15px] w-[15px]" strokeWidth={1.75} />
-          <span>Test Mobile App Auto-Print</span>
+          <span>Test Waiter / Mobile Print</span>
         </button>
       </div>
 
@@ -357,6 +378,57 @@ export function PrinterBridgePanel({
               ))}
             </tbody>
           </table>
+        </div>
+      </section>
+      <section className="surface-card p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-3">
+          <div>
+            <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
+              Waiter Mobile App Printer Setup
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
+              Waiter phone connects to <span className="font-mono">agha.pizza</span> API and sends KOT/Bills through the server queue to this PC Windows printer (no Bluetooth/USB needed on phone).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCopyWaiterPrompt()}
+            className="btn-success btn-md"
+          >
+            {copiedPrompt ? (
+              <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+            ) : (
+              <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+            )}
+            <span>{copiedPrompt ? 'Copied Waiter Prompt' : 'Copy Prompt for Waiter App'}</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3 text-xs">
+          <div className="surface-subtle p-3.5 space-y-1">
+            <div className="font-semibold text-slate-900 dark:text-zinc-100">
+              1. Waiter Order Submit
+            </div>
+            <p className="text-slate-600 dark:text-zinc-400 leading-relaxed">
+              Waiter app submits order to <span className="font-mono">pos-desktop.php</span> or <span className="font-mono">printer-queue.php?action=waiter_enqueue</span> with <span className="font-mono">X-Printer-Token</span>.
+            </p>
+          </div>
+          <div className="surface-subtle p-3.5 space-y-1">
+            <div className="font-semibold text-slate-900 dark:text-zinc-100">
+              2. MySQL Print Queue
+            </div>
+            <p className="text-slate-600 dark:text-zinc-400 leading-relaxed">
+              PHP builds 80mm KOT + Bill lines in <span className="font-mono">ilayas_printer_queue</span> using PKT Karachi time and your saved Windows printer name.
+            </p>
+          </div>
+          <div className="surface-subtle p-3.5 space-y-1">
+            <div className="font-semibold text-slate-900 dark:text-zinc-100">
+              3. Silent PC .EXE Print
+            </div>
+            <p className="text-slate-600 dark:text-zinc-400 leading-relaxed">
+              Agha POS <span className="font-mono">.EXE</span> polls every 2 seconds, claims queued jobs, prints silently on the 80mm USB/LAN printer, and marks status <span className="font-mono">printed</span>.
+            </p>
+          </div>
         </div>
       </section>
     </div>
