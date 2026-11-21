@@ -3,18 +3,15 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Bike,
   ClipboardList,
-  Code2,
-  Download,
+  FileBarChart2,
   LogOut,
   Menu,
   Moon,
-  MoonStar,
   PanelLeftClose,
   PanelLeftOpen,
   Printer,
   Receipt,
   RefreshCw,
-  ShieldCheck,
   ShoppingBag,
   Sun,
   Users,
@@ -38,9 +35,7 @@ import {
   PosTab,
   PrintQueueJob,
   PrinterBridgeSettings,
-  ProductSize,
   RiderRecord,
-  StaffAccountRecord,
   StaffSession,
 } from './types/pos';
 import {
@@ -48,13 +43,10 @@ import {
   fetchMenuApi,
   remoteAssignRiderApi,
   remoteCreateOrderApi,
-  remoteCreateStaffApi,
+  remoteDeleteOrderApi,
   remoteNightCloseApi,
-  remoteSaveProductApi,
   remoteTakePaymentApi,
-  remoteToggleStaffApi,
   remoteUpdateStatusApi,
-  remoteUploadProductImageApi,
 } from './utils/aghaApiClient';
 import { LoginPage } from './components/LoginPage';
 import { PosTerminalPanel } from './components/PosTerminalPanel';
@@ -62,11 +54,8 @@ import { OrdersDispatchPanel } from './components/OrdersDispatchPanel';
 import { BillsReceiptsPanel } from './components/BillsReceiptsPanel';
 import { DeliveryRidersPanel } from './components/DeliveryRidersPanel';
 import { CustomersPanel } from './components/CustomersPanel';
-import { ManagerPanel } from './components/ManagerPanel';
 import { PrinterBridgePanel } from './components/PrinterBridgePanel';
 import { NightClosePanel } from './components/NightClosePanel';
-import { PhpApiPanel } from './components/PhpApiPanel';
-import { AghaExeExportPanel } from './components/AghaExeExportPanel';
 import { BillPreviewModal } from './components/BillPreviewModal';
 import { OnlineOrderToast, OnlineToastEntry } from './components/OnlineOrderToast';
 import {
@@ -117,20 +106,12 @@ const NAV_GROUPS: {
     ],
   },
   {
-    groupLabel: 'Dispatch & Manager',
+    groupLabel: 'Operations & Reports',
     items: [
       { id: 'delivery', label: 'Delivery & Riders', icon: Bike },
       { id: 'customers', label: 'Customers', icon: Users },
-      { id: 'manager', label: 'Manager Console', icon: ShieldCheck },
-    ],
-  },
-  {
-    groupLabel: 'System & Backend',
-    items: [
-      { id: 'printer', label: 'PC Printer Hub', icon: Printer },
-      { id: 'night-close', label: 'Night Close', icon: MoonStar },
-      { id: 'php', label: 'PHP & db.php', icon: Code2 },
-      { id: 'export', label: 'Download .EXE', icon: Download },
+      { id: 'reports', label: 'Shift Report', icon: FileBarChart2 },
+      { id: 'printer', label: 'PC Printer', icon: Printer },
     ],
   },
 ];
@@ -237,18 +218,6 @@ export default function App() {
   const [riders, setRiders] = useState<RiderRecord[]>(() =>
     readPersisted('agha_pos_riders_v1', INITIAL_RIDERS)
   );
-  const [staffList, setStaffList] = useState<StaffAccountRecord[]>(() =>
-    readPersisted('agha_pos_staff_v1', [])
-  );
-  const [serverCategories, setServerCategories] = useState<string[]>([
-    'Deals',
-    'Pizza',
-    'Sandwich & Burger',
-    'Appetizers',
-    'Pasta',
-    'Koyla Special Tea',
-    'Beverages',
-  ]);
   const [printQueue, setPrintQueue] = useState<PrintQueueJob[]>(() =>
     readPersisted('agha_pos_queue_v1', INITIAL_PRINT_QUEUE)
   );
@@ -410,12 +379,6 @@ export default function App() {
 
   useEffect(() => {
     try {
-      localStorage.setItem('agha_pos_staff_v1', JSON.stringify(staffList));
-    } catch {}
-  }, [staffList]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem('agha_pos_queue_v1', JSON.stringify(printQueue));
     } catch {}
   }, [printQueue]);
@@ -491,7 +454,7 @@ export default function App() {
             if (hasBaselineSyncRef.current) {
               const incomingOnline = res.orders.filter(
                 (o) =>
-                  (o.source === 'WEB' || o.source === 'MOBILE_APP') &&
+                  (o.source === 'WHATSAPP' || o.source === 'WEB' || o.source === 'MOBILE_APP') &&
                   !seenOrderIdsRef.current.has(o.id)
               );
               incomingOnline.slice(0, 3).forEach((o) => pushOnlineOrderToast(o));
@@ -515,8 +478,6 @@ export default function App() {
           }
           if (res.customers) setCustomers(res.customers);
           if (res.riders && res.riders.length > 0) setRiders(res.riders);
-          if (res.staff && res.staff.length > 0) setStaffList(res.staff);
-          if (res.categories && res.categories.length > 0) setServerCategories(res.categories);
           if (
             res.products &&
             res.products.length > 0 &&
@@ -876,6 +837,18 @@ export default function App() {
     }
   };
 
+  const handleDeleteOrder = async (orderId: number) => {
+    setOrders((prev) => prev.filter((o) => o.id !== orderId));
+    setPrintQueue((prev) => prev.filter((j) => j.orderId !== orderId));
+    if (bridgeSettings.serverUrl && bridgeSettings.bridgeToken && navigator.onLine) {
+      try {
+        await remoteDeleteOrderApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, orderId);
+      } catch {
+        // Removed locally cleanly
+      }
+    }
+  };
+
   const handleNightClearOrders = async () => {
     setOrders([]);
     setPrintQueue([]);
@@ -951,164 +924,6 @@ export default function App() {
     setRiders((prev) =>
       prev.map((r) => (r.id === riderId ? { ...r, active: !r.active } : r))
     );
-  };
-
-  const handleCreateStaff = async (payload: {
-    username: string;
-    password: string;
-    role: 'Cashier' | 'Rider' | 'Waiter' | 'Manager';
-    displayName: string;
-    phone: string;
-  }): Promise<{ ok: boolean; message: string }> => {
-    const localRecord: StaffAccountRecord = {
-      id: Date.now(),
-      username: payload.username,
-      displayName: payload.displayName || payload.username,
-      role: payload.role,
-      phone: payload.phone,
-      active: true,
-    };
-
-    if (bridgeSettings.bridgeToken && navigator.onLine) {
-      const res = await remoteCreateStaffApi(
-        bridgeSettings.serverUrl,
-        bridgeSettings.bridgeToken,
-        payload
-      );
-      if (res.ok && res.staff) {
-        const created = res.staff;
-        setStaffList((prev) => [created, ...prev]);
-        if (created.role === 'Rider') {
-          setRiders((prev) => [
-            {
-              id: created.riderId || created.id,
-              name: created.displayName || created.username,
-              phone: created.phone || '',
-              active: true,
-            },
-            ...prev,
-          ]);
-        }
-        return {
-          ok: true,
-          message: `Created ${created.role} account "${created.username}" on agha.pizza!`,
-        };
-      }
-      return {
-        ok: false,
-        message: res.error || 'Could not create staff on agha.pizza.',
-      };
-    }
-
-    setStaffList((prev) => [localRecord, ...prev]);
-    if (payload.role === 'Rider') {
-      setRiders((prev) => [
-        {
-          id: localRecord.id,
-          name: payload.displayName || payload.username,
-          phone: payload.phone,
-          active: true,
-        },
-        ...prev,
-      ]);
-    }
-    return {
-      ok: true,
-      message: `Created ${payload.role} "${payload.username}" locally (sign in live to sync with MySQL).`,
-    };
-  };
-
-  const handleToggleStaff = async (staffId: number) => {
-    setStaffList((prev) =>
-      prev.map((s) => (s.id === staffId ? { ...s, active: !s.active } : s))
-    );
-    if (bridgeSettings.bridgeToken && navigator.onLine) {
-      await remoteToggleStaffApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, staffId);
-    }
-  };
-
-  const handleUploadProductImage = async (name: string, dataUrl: string) => {
-    if (bridgeSettings.bridgeToken && navigator.onLine) {
-      return remoteUploadProductImageApi(
-        bridgeSettings.serverUrl,
-        bridgeSettings.bridgeToken,
-        name,
-        dataUrl
-      );
-    }
-    return { ok: true, imagePath: dataUrl, imageUrl: dataUrl };
-  };
-
-  const handleSaveProduct = async (payload: {
-    productId?: number;
-    name: string;
-    category: string;
-    description: string;
-    basePrice: number;
-    isPizza: boolean;
-    image?: string;
-    sizes?: ProductSize[];
-  }): Promise<{ ok: boolean; message: string }> => {
-    if (bridgeSettings.bridgeToken && navigator.onLine) {
-      const res = await remoteSaveProductApi(
-        bridgeSettings.serverUrl,
-        bridgeSettings.bridgeToken,
-        payload
-      );
-      if (res.ok) {
-        if (res.products && res.products.length > 0) {
-          setMenu(res.products);
-          warmProductImageUrls(
-            res.products.map((p) => p.image).filter((u): u is string => Boolean(u)),
-            true
-          );
-        }
-        return {
-          ok: true,
-          message: payload.productId
-            ? `Saved "${payload.name}" on agha.pizza.`
-            : `Published new deal "${payload.name}" on agha.pizza!`,
-        };
-      }
-      return { ok: false, message: res.error || 'Could not save product on server.' };
-    }
-
-    // Offline / local menu update fallback
-    setMenu((prev) => {
-      if (payload.productId) {
-        return prev.map((p) =>
-          p.id === payload.productId
-            ? {
-                ...p,
-                name: payload.name,
-                category: payload.category,
-                description: payload.description,
-                basePrice: payload.basePrice,
-                image: payload.image || p.image,
-                sizes: payload.sizes ?? p.sizes,
-              }
-            : p
-        );
-      }
-      const newProd: MenuProduct = {
-        id: Date.now(),
-        name: payload.name,
-        category: payload.category || 'Deals',
-        categorySlug: (payload.category || 'deals').toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-        description: payload.description,
-        isPizza: payload.isPizza,
-        basePrice: payload.basePrice,
-        image: payload.image,
-        sizes: payload.sizes,
-      };
-      return [newProd, ...prev];
-    });
-    return {
-      ok: true,
-      message: payload.productId
-        ? `Updated "${payload.name}" locally.`
-        : `Created deal "${payload.name}" locally.`,
-    };
   };
 
   if (!session) {
@@ -1515,19 +1330,11 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'manager' && (
-            <ManagerPanel
+          {activeTab === 'reports' && (
+            <NightClosePanel
               orders={orders}
-              menu={menu}
-              categories={serverCategories}
-              staffList={staffList}
-              serverUrl={bridgeSettings.serverUrl}
-              bridgeToken={bridgeSettings.bridgeToken}
-              currentRole={session.role}
-              onCreateStaff={handleCreateStaff}
-              onToggleStaff={handleToggleStaff}
-              onUploadProductImage={handleUploadProductImage}
-              onSaveProduct={handleSaveProduct}
+              onDeleteOrder={handleDeleteOrder}
+              onNightClearOrders={handleNightClearOrders}
             />
           )}
 
@@ -1545,17 +1352,6 @@ export default function App() {
               }}
             />
           )}
-
-          {activeTab === 'night-close' && (
-            <NightClosePanel
-              orders={orders}
-              onNightClearOrders={handleNightClearOrders}
-            />
-          )}
-
-          {activeTab === 'php' && <PhpApiPanel />}
-
-          {activeTab === 'export' && <AghaExeExportPanel settings={bridgeSettings} />}
             </motion.div>
           </AnimatePresence>
         </main>

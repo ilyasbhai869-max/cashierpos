@@ -1,6 +1,6 @@
 export type OrderServiceType = 'DINE_IN' | 'PICKUP' | 'DELIVERY';
 export type OrderStatus = 'Pending' | 'Confirmed' | 'Out for Delivery' | 'Delivered' | 'Cancelled';
-export type OrderSource = 'POS' | 'MOBILE_APP' | 'WEB' | 'WAITER';
+export type OrderSource = 'POS' | 'MOBILE_APP' | 'WEB' | 'WAITER' | 'WHATSAPP';
 
 export type PosTab =
   | 'pos'
@@ -8,11 +8,8 @@ export type PosTab =
   | 'bills'
   | 'delivery'
   | 'customers'
-  | 'manager'
-  | 'printer'
-  | 'night-close'
-  | 'php'
-  | 'export';
+  | 'reports'
+  | 'printer';
 
 export type StaffRole = 'Super Admin' | 'Manager' | 'Cashier' | 'Waiter' | 'Rider';
 

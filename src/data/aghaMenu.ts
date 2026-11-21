@@ -33,7 +33,7 @@ export const AGHA_CATEGORIES = [
   'Beverages',
 ];
 
-export const AGHA_TABLES = ['1', '2', '3', '4', '5', '6', '7', '8'];
+export const AGHA_TABLES = Array.from({ length: 40 }, (_, i) => String(i + 1));
 
 export const INITIAL_MENU: MenuProduct[] = [
   {

@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { Eye, Globe, Printer, Smartphone, X } from 'lucide-react';
+import { Eye, Globe, MessageCircle, Printer, Smartphone, X } from 'lucide-react';
 import { PosOrder } from '../types/pos';
 
 export interface OnlineToastEntry {
@@ -30,8 +30,9 @@ export function OnlineOrderToast({
     >
       <AnimatePresence initial={false}>
         {toasts.map(({ toastId, order }) => {
+          const isWhatsApp = order.source === 'WHATSAPP';
           const isMobileApp = order.source === 'MOBILE_APP';
-          const SourceIcon = isMobileApp ? Smartphone : Globe;
+          const SourceIcon = isWhatsApp ? MessageCircle : isMobileApp ? Smartphone : Globe;
           const serviceLabel =
             order.serviceType === 'DINE_IN'
               ? `Dine-in${order.tableNumber ? ` · Table ${order.tableNumber}` : ''}`
@@ -59,10 +60,12 @@ export function OnlineOrderToast({
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-zinc-400">
                       <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                        New Online Order
+                        {isWhatsApp ? 'Confirmed WhatsApp Order' : 'New Online Order'}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span>{isMobileApp ? 'Mobile App' : 'agha.pizza Web'}</span>
+                      <span>
+                        {isWhatsApp ? 'WhatsApp' : isMobileApp ? 'Mobile App' : 'agha.pizza Web'}
+                      </span>
                     </div>
                     <div className="mt-0.5 flex items-baseline gap-2">
                       <span className="font-mono text-[15px] font-bold text-slate-900 dark:text-zinc-50">

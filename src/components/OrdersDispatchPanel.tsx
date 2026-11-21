@@ -177,14 +177,18 @@ export function OrdersDispatchPanel({
                     <span aria-hidden="true">·</span>
                     <span
                       className={
-                        order.source === 'WEB' || order.source === 'MOBILE_APP'
+                        order.source === 'WHATSAPP' ||
+                        order.source === 'WEB' ||
+                        order.source === 'MOBILE_APP'
                           ? 'font-semibold text-emerald-700 dark:text-emerald-400'
                           : order.source === 'WAITER'
                           ? 'font-semibold text-blue-700 dark:text-blue-400'
                           : 'font-mono'
                       }
                     >
-                      {order.source === 'WEB'
+                      {order.source === 'WHATSAPP'
+                        ? 'WhatsApp Order'
+                        : order.source === 'WEB'
                         ? 'Website'
                         : order.source === 'MOBILE_APP'
                         ? 'Mobile App'

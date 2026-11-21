@@ -211,6 +211,7 @@ export async function loginStaffApi(
 
 function normalizeSource(raw: unknown): OrderSource {
   const s = String(raw || 'POS').toUpperCase();
+  if (s.includes('WHATSAPP') || s.includes('WA_BOT')) return 'WHATSAPP';
   if (s.includes('MOBILE') || s.includes('APP')) return 'MOBILE_APP';
   if (s.includes('WEB')) return 'WEB';
   if (s.includes('WAITER')) return 'WAITER';
@@ -364,7 +365,16 @@ export async function fetchBootstrapApi(
         id: Number(o.id),
         orderNumber: String(o.order_number || `AGH-${o.id}`),
         serviceType: (o.order_type as OrderServiceType) || 'DINE_IN',
-        source: normalizeSource(o.source || (o.waiter_id ? 'WAITER' : o.cashier_id ? 'POS' : 'WEB')),
+        source: normalizeSource(
+          o.source ||
+            (String(o.notes || '').toUpperCase().startsWith('[WHATSAPP]')
+              ? 'WHATSAPP'
+              : o.waiter_id
+              ? 'WAITER'
+              : o.cashier_id
+              ? 'POS'
+              : 'WEB')
+        ),
         status: normalizeStatus(o.status),
         paymentStatus: String(o.payment_status) === 'Paid' ? 'Paid' : 'Unpaid',
         paymentMethod:
@@ -628,6 +638,22 @@ export async function remoteNightCloseApi(
     headers: buildHeaders(token),
     body: JSON.stringify({ action: 'night_close', mode: 'delete_today' }),
     signal: AbortSignal.timeout(7000),
+  });
+  return res.json();
+}
+
+export async function remoteDeleteOrderApi(
+  serverUrl: string,
+  token: string,
+  orderId: number
+): Promise<{ ok: boolean; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: buildHeaders(token),
+    body: JSON.stringify({ action: 'delete_order', order_id: orderId }),
+    signal: AbortSignal.timeout(6000),
   });
   return res.json();
 }

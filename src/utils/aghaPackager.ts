@@ -856,16 +856,52 @@ $aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin): arra
     return $products;
 };
 
+$aghaEnsure40Tables = static function (PDO $pdo): array {
+    try {
+        $existing = $pdo->query("SELECT table_number FROM ilayas_tables")->fetchAll(PDO::FETCH_COLUMN);
+        $have = [];
+        foreach ($existing as $tn) {
+            $have[trim((string)$tn)] = true;
+        }
+        $insTbl = $pdo->prepare("INSERT INTO ilayas_tables (table_number, capacity) VALUES (?, 4)");
+        for ($n = 1; $n <= 40; $n++) {
+            $key = (string)$n;
+            if (!isset($have[$key])) {
+                try {
+                    $insTbl->execute([$key]);
+                } catch (Throwable $ignore) {
+                }
+            }
+        }
+        return $pdo->query("SELECT t.id,t.table_number,t.capacity,COUNT(CASE WHEN o.order_type='DINE_IN' AND o.status IN ('Pending','Confirmed') AND o.payment_status<>'Paid' THEN 1 END) AS active_tickets FROM ilayas_tables t LEFT JOIN ilayas_orders o ON o.table_id=t.id AND DATE(o.created_at)=CURRENT_DATE GROUP BY t.id ORDER BY CAST(t.table_number AS UNSIGNED), t.table_number")->fetchAll();
+    } catch (Throwable $e) {
+        $fallback = [];
+        for ($n = 1; $n <= 40; $n++) {
+            $fallback[] = ['id' => $n, 'table_number' => (string)$n, 'capacity' => 4, 'active_tickets' => 0];
+        }
+        return $fallback;
+    }
+};
+
+if ($action === 'tables') {
+    $reply([
+        'ok' => true,
+        'total_tables' => 40,
+        'tables' => $aghaEnsure40Tables($pdo),
+    ]);
+}
+
 if ($action === 'menu') {
     $reply([
         'ok' => true,
         'products' => $aghaLoadMenuProducts($pdo),
+        'tables' => $aghaEnsure40Tables($pdo),
         'synced_at' => date('Y-m-d H:i:s'),
     ]);
 }
 
 if ($action === 'bootstrap') {
-    $orders = $pdo->query("SELECT o.*,t.table_number,c.name customer_name,c.phone customer_phone,r.display_name rider_name,k.sent_at, CASE WHEN o.waiter_id IS NOT NULL AND o.waiter_id > 0 THEN 'WAITER' WHEN o.cashier_id IS NOT NULL AND o.cashier_id > 0 THEN 'POS' ELSE 'WEB' END AS derived_source FROM ilayas_orders o LEFT JOIN ilayas_tables t ON t.id=o.table_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id LEFT JOIN ilayas_riders r ON r.id=o.rider_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=o.id WHERE o.status<>'Cancelled' ORDER BY o.id DESC LIMIT 100")->fetchAll();
+    $orders = $pdo->query("SELECT o.*,t.table_number,c.name customer_name,c.phone customer_phone,r.display_name rider_name,k.sent_at, CASE WHEN o.notes LIKE '[WHATSAPP]%' THEN 'WHATSAPP' WHEN o.waiter_id IS NOT NULL AND o.waiter_id > 0 THEN 'WAITER' WHEN o.cashier_id IS NOT NULL AND o.cashier_id > 0 THEN 'POS' ELSE 'WEB' END AS derived_source FROM ilayas_orders o LEFT JOIN ilayas_tables t ON t.id=o.table_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id LEFT JOIN ilayas_riders r ON r.id=o.rider_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=o.id WHERE o.status<>'Cancelled' ORDER BY o.id DESC LIMIT 100")->fetchAll();
     if ($orders) {
         $ids = array_map(static fn($o) => (int)$o['id'], $orders);
         $marks = implode(',', array_fill(0, count($ids), '?'));
@@ -897,6 +933,7 @@ if ($action === 'bootstrap') {
     } catch (Throwable $e) {
     }
     $products = $aghaLoadMenuProducts($pdo);
+    $tables = $aghaEnsure40Tables($pdo);
     $queue = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.job_payload,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 30")->fetchAll();
 
     $reply([
@@ -906,6 +943,7 @@ if ($action === 'bootstrap') {
         'riders' => $riders,
         'staff' => $staffRows,
         'categories' => $categories,
+        'tables' => $tables,
         'products' => $products,
         'printer_queue' => $queue,
         'settings' => [
@@ -929,10 +967,12 @@ if ($action === 'create_order') {
     $customerName = trim((string)($input['customer_name'] ?? 'Walk-in')) ?: 'Walk-in';
     $phone = preg_replace('/[^0-9+]/', '', (string)($input['customer_phone'] ?? '')) ?? '';
     $address = trim((string)($input['delivery_address'] ?? ''));
+    $sourceTag = strtoupper(trim((string)($input['source'] ?? '')));
+    $isWhatsApp = ($sourceTag === 'WHATSAPP');
     $riderId = (int)($input['rider_id'] ?? 0);
     $waiterId = (int)($input['waiter_id'] ?? 0);
     $cashierId = (int)($input['cashier_id'] ?? 0);
-    if ($waiterId <= 0 && $cashierId <= 0) {
+    if (!$isWhatsApp && $waiterId <= 0 && $cashierId <= 0) {
         $cashierId = (int)$pdo->query("SELECT id FROM ilayas_admins WHERE active=1 AND role IN ('Cashier','Manager','Super Admin') ORDER BY id LIMIT 1")->fetchColumn();
     }
     $tableId = (int)($input['table_id'] ?? 0);
@@ -941,14 +981,27 @@ if ($action === 'create_order') {
         $tStmt = $pdo->prepare('SELECT id FROM ilayas_tables WHERE table_number=? LIMIT 1');
         $tStmt->execute([$tableNumber]);
         $tCol = $tStmt->fetchColumn();
-        if ($tCol !== false) $tableId = (int)$tCol;
+        if ($tCol !== false) {
+            $tableId = (int)$tCol;
+        } else {
+            try {
+                $pdo->prepare('INSERT INTO ilayas_tables (table_number, capacity) VALUES (?, 4)')->execute([$tableNumber]);
+                $tableId = (int)$pdo->lastInsertId();
+            } catch (Throwable $ignore) {
+            }
+        }
     }
     $discount = max(0.0, (float)($input['discount'] ?? 0));
     $deliveryCharge = $type === 'DELIVERY' ? max(0.0, (float)($input['delivery_charge'] ?? 0)) : 0.0;
     $paidNow = !empty($input['paid_now']);
     $items = is_array($input['items'] ?? null) ? $input['items'] : [];
-    $autoPrint = !isset($input['auto_print']) || !empty($input['auto_print']);
+    $autoPrint = $isWhatsApp ? !empty($input['auto_print']) : (!isset($input['auto_print']) || !empty($input['auto_print']));
     if (!$items) $reply(['ok' => false, 'error' => 'Order must include at least one item.'], 422);
+
+    $rawNotes = trim((string)($input['notes'] ?? ''));
+    if ($isWhatsApp && stripos($rawNotes, '[WHATSAPP]') !== 0) {
+        $rawNotes = trim('[WHATSAPP] ' . $rawNotes);
+    }
 
     $pdo->beginTransaction();
     try {
@@ -972,7 +1025,7 @@ if ($action === 'create_order') {
             $orderNumber,
             $customerId,
             $type,
-            'Confirmed',
+            $isWhatsApp ? 'Pending' : 'Confirmed',
             $subtotal,
             $discount,
             $deliveryCharge,
@@ -982,12 +1035,12 @@ if ($action === 'create_order') {
             $address ?: null,
             ($type === 'DINE_IN' && $tableId > 0) ? $tableId : null,
             $waiterId > 0 ? $waiterId : null,
-            $waiterId > 0 ? null : ($cashierId > 0 ? $cashierId : null),
+            ($isWhatsApp || $waiterId > 0) ? null : ($cashierId > 0 ? $cashierId : null),
             ($type === 'DELIVERY' && $riderId > 0) ? $riderId : null,
             ($type === 'DELIVERY' && $riderId > 0) ? 'Assigned' : null,
             $trackingToken,
             $reqToken,
-            substr(trim((string)($input['notes'] ?? '')), 0, 500),
+            substr($rawNotes, 0, 500),
         ]);
         $orderId = (int)$pdo->lastInsertId();
 
@@ -1299,6 +1352,28 @@ if ($action === 'update_status') {
     }
     $pdo->prepare('UPDATE ilayas_orders SET status=? WHERE id=?')->execute([$status, $orderId]);
     $reply(['ok' => true]);
+}
+
+if ($action === 'delete_order') {
+    $orderId = (int)($input['order_id'] ?? 0);
+    if ($orderId < 1) $reply(['ok' => false, 'error' => 'Invalid order_id.'], 422);
+    $pdo->beginTransaction();
+    try {
+        $pdo->prepare("DELETE FROM ilayas_order_item_options WHERE order_item_id IN (SELECT id FROM ilayas_order_items WHERE order_id=?)")->execute([$orderId]);
+        $pdo->prepare("DELETE FROM ilayas_order_items WHERE order_id=?")->execute([$orderId]);
+        $pdo->prepare("DELETE FROM ilayas_kitchen_orders WHERE order_id=?")->execute([$orderId]);
+        $pdo->prepare("DELETE FROM ilayas_printer_queue WHERE order_id=?")->execute([$orderId]);
+        $pdo->prepare("DELETE FROM ilayas_payments WHERE order_id=?")->execute([$orderId]);
+        $pdo->prepare("DELETE FROM ilayas_receipts WHERE order_id=?")->execute([$orderId]);
+        $pdo->prepare("DELETE FROM ilayas_order_audit WHERE order_id=?")->execute([$orderId]);
+        $pdo->prepare("DELETE FROM ilayas_rider_locations WHERE order_id=?")->execute([$orderId]);
+        $pdo->prepare("DELETE FROM ilayas_orders WHERE id=?")->execute([$orderId]);
+        $pdo->commit();
+        $reply(['ok' => true, 'deleted_id' => $orderId]);
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        $reply(['ok' => false, 'error' => 'Delete order failed: ' . $e->getMessage()], 500);
+    }
 }
 
 if ($action === 'night_close') {

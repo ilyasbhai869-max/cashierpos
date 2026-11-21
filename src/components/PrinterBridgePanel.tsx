@@ -32,9 +32,9 @@ export function PrinterBridgePanel({
   const serverOrigin = (settings.serverUrl || 'https://agha.pizza').replace(/\/+$/, '');
   const waiterIntegrationPrompt = `Build the Agha Pizza Waiter Mobile App (Android APK + Web PWA via Capacitor) connected live to ${serverOrigin}:
 1. Staff Login: POST ${serverOrigin}/admin/api/pos-auth.php with { username, password } (Waiter / Manager accounts created from POS Manager Console) -> save bridge_token (X-Printer-Token) and staff id/username.
-2. Live Menu, Deals & Manager Price Updates: GET ${serverOrigin}/admin/api/pos-desktop.php?action=menu with header X-Printer-Token to load all categories (including "Deals"), items, sizes, updated prices, and uploaded pictures. Cache menu + images offline and refresh on Pull-to-Refresh or "Refresh Menu".
-3. Submit Dine-in / Takeaway Order & Silent Print on PC 80mm Printer:
-   - POST ${serverOrigin}/admin/api/pos-desktop.php (header X-Printer-Token) with { action: "create_order", service_type: "DINE_IN", table_number, waiter_id, customer_name, notes, auto_print: true, items: [{ product_id, name, size_name, qty, unit_price, note }] }.
+2. Live Menu, Deals, 40 Tables & Manager Price Updates: GET ${serverOrigin}/admin/api/pos-desktop.php?action=menu (and ?action=tables) with header X-Printer-Token to load all categories (including "Deals"), items, sizes, updated prices, uploaded pictures, and all 40 Dine-In Tables (Table 1 to Table 40 with live Free / Occupied status). Cache menu + images offline and refresh on Pull-to-Refresh or "Refresh Menu".
+3. Submit Dine-in (40 Tables: Table 1-40) / Takeaway Order & Silent Print on PC 80mm Printer:
+   - Show a fast visual 40-Table Grid (Table 1 to Table 40) so waiters tap a table, add items/deals/notes, and submit via POST ${serverOrigin}/admin/api/pos-desktop.php (header X-Printer-Token) with { action: "create_order", service_type: "DINE_IN", table_number, waiter_id, customer_name, notes, auto_print: true, items: [{ product_id, name, size_name, qty, unit_price, note }] }.
    - Optional Reprint Button: POST ${serverOrigin}/admin/api/printer-queue.php (header X-Printer-Token) with { action: "waiter_enqueue", order_id, kind: "kot", waiter_id } (supports "kot", "receipt", or "both").
    - Live Print Status: GET ${serverOrigin}/admin/api/printer-queue.php?action=job_status&queue_id=ID -> shows queued / printing / printed.
 4. Offline Queue + Total Waiter Orders View: Save pending orders offline in localStorage and auto-sync when Wi-Fi reconnects; show waiter's shift orders & totals with Asia/Karachi PKT time.
