@@ -7,7 +7,10 @@ import {
   OrderStatus,
   PosOrder,
   PrintQueueJob,
+  ProductSize,
   RiderRecord,
+  StaffAccountRecord,
+  StaffRole,
   StaffSession,
 } from '../types/pos';
 
@@ -40,6 +43,8 @@ export interface BootstrapResponse {
   orders?: PosOrder[];
   customers?: CustomerRecord[];
   riders?: RiderRecord[];
+  staff?: StaffAccountRecord[];
+  categories?: string[];
   products?: MenuProduct[];
   printQueue?: PrintQueueJob[];
   kitchenPrinterName?: string;
@@ -417,6 +422,22 @@ export async function fetchBootstrapApi(
       }))
     : [];
 
+  const staff: StaffAccountRecord[] = Array.isArray(data.staff)
+    ? data.staff.map((s: Record<string, unknown>) => ({
+        id: Number(s.id),
+        username: String(s.username || ''),
+        displayName: String(s.display_name || s.username || ''),
+        role: (String(s.role || 'Cashier') as StaffRole),
+        phone: s.phone ? String(s.phone) : '',
+        active: Number(s.active ?? 1) === 1,
+        riderId: s.rider_id ? Number(s.rider_id) : null,
+      }))
+    : [];
+
+  const categories: string[] | undefined = Array.isArray(data.categories)
+    ? (data.categories as Record<string, unknown>[]).map((c) => String(c.name || '')).filter(Boolean)
+    : undefined;
+
   const products = mapApiProducts(data.products, serverUrl, bust);
 
   const printQueue: PrintQueueJob[] | undefined = Array.isArray(data.printer_queue)
@@ -457,6 +478,8 @@ export async function fetchBootstrapApi(
     orders,
     customers,
     riders,
+    staff,
+    categories,
     products,
     printQueue,
     kitchenPrinterName: String(settingsObj.kitchen_printer_name || ''),
@@ -607,4 +630,152 @@ export async function remoteNightCloseApi(
     signal: AbortSignal.timeout(7000),
   });
   return res.json();
+}
+
+export async function remoteCreateStaffApi(
+  serverUrl: string,
+  token: string,
+  payload: {
+    username: string;
+    password: string;
+    role: 'Cashier' | 'Rider' | 'Waiter' | 'Manager';
+    displayName?: string;
+    phone?: string;
+  }
+): Promise<{ ok: boolean; staff?: StaffAccountRecord; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Saved locally (offline mode)' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify({
+        action: 'create_staff',
+        username: payload.username,
+        password: payload.password,
+        role: payload.role,
+        display_name: payload.displayName || payload.username,
+        phone: payload.phone || '',
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    if (!res.ok || !data.ok) return { ok: false, error: String(data.error || 'Could not create staff') };
+    const s = (data.staff as Record<string, unknown>) || {};
+    return {
+      ok: true,
+      staff: {
+        id: Number(s.id || Date.now()),
+        username: String(s.username || payload.username),
+        displayName: String(s.display_name || payload.displayName || payload.username),
+        role: String(s.role || payload.role) as StaffRole,
+        phone: String(s.phone || payload.phone || ''),
+        active: Number(s.active ?? 1) === 1,
+        riderId: s.rider_id ? Number(s.rider_id) : null,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error creating staff' };
+  }
+}
+
+export async function remoteToggleStaffApi(
+  serverUrl: string,
+  token: string,
+  staffId: number
+): Promise<{ ok: boolean; active?: boolean; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify({ action: 'toggle_staff', staff_id: staffId }),
+      signal: AbortSignal.timeout(6000),
+    });
+    const { data } = await safeParseJsonResponse(res);
+    if (!data || !data.ok) return { ok: false, error: String(data?.error || 'Toggle failed') };
+    return { ok: true, active: Number(data.active ?? 1) === 1 };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+  }
+}
+
+export async function remoteUploadProductImageApi(
+  serverUrl: string,
+  token: string,
+  name: string,
+  imageBase64: string
+): Promise<{ ok: boolean; imagePath?: string; imageUrl?: string; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode — kept local preview image' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify({
+        action: 'upload_product_image',
+        name,
+        image_base64: imageBase64,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    if (!res.ok || !data.ok) return { ok: false, error: String(data.error || 'Upload failed') };
+    return {
+      ok: true,
+      imagePath: String(data.image_path || ''),
+      imageUrl: String(data.image_url || ''),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error uploading image' };
+  }
+}
+
+export async function remoteSaveProductApi(
+  serverUrl: string,
+  token: string,
+  payload: {
+    productId?: number;
+    name: string;
+    category: string;
+    description?: string;
+    basePrice: number;
+    isPizza: boolean;
+    image?: string;
+    sizes?: ProductSize[];
+  }
+): Promise<{ ok: boolean; productId?: number; products?: MenuProduct[]; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Saved locally (offline mode)' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify({
+        action: 'save_product',
+        product_id: payload.productId || 0,
+        name: payload.name,
+        category: payload.category,
+        description: payload.description || '',
+        base_price: payload.basePrice,
+        is_pizza: payload.isPizza ? 1 : 0,
+        image: payload.image || '',
+        sizes: payload.sizes || [],
+      }),
+      signal: AbortSignal.timeout(9000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    if (!res.ok || !data.ok) return { ok: false, error: String(data.error || 'Could not save item') };
+    return {
+      ok: true,
+      productId: Number(data.product_id || payload.productId || 0),
+      products: mapApiProducts(data.products, serverUrl, String(Date.now())),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error saving product' };
+  }
 }

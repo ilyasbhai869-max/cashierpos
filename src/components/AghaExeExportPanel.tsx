@@ -262,31 +262,50 @@ export function AghaExeExportPanel({ settings }: AghaExeExportPanelProps) {
         </div>
 
         {latestRun && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 px-3.5 py-2.5 text-xs">
-            <div className="flex items-center gap-2 text-slate-700 dark:text-zinc-300">
-              {latestRun.conclusion === 'success' ? (
-                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" strokeWidth={1.75} />
-              ) : (
-                <RefreshCw className="h-4 w-4 text-amber-600 shrink-0" strokeWidth={1.75} />
-              )}
-              <span>
-                Latest Windows Cloud Build:{' '}
-                <strong className="font-mono">
-                  {latestRun.conclusion || latestRun.status}
-                </strong>
-                {latestRun.updatedAt
-                  ? ` · ${new Date(latestRun.updatedAt).toLocaleString()}`
-                  : ''}
-              </span>
+          <div className="space-y-2 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-950 px-3.5 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-slate-700 dark:text-zinc-300">
+                {latestRun.conclusion === 'success' ? (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" strokeWidth={1.75} />
+                ) : latestRun.conclusion === 'failure' ? (
+                  <XCircle className="h-4 w-4 text-red-600 shrink-0" strokeWidth={1.75} />
+                ) : (
+                  <RefreshCw className="h-4 w-4 text-amber-600 shrink-0" strokeWidth={1.75} />
+                )}
+                <span>
+                  Latest Windows Cloud Build:{' '}
+                  <strong className="font-mono">
+                    {latestRun.conclusion || latestRun.status}
+                  </strong>
+                  {latestRun.updatedAt
+                    ? ` · ${new Date(latestRun.updatedAt).toLocaleString()}`
+                    : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-3">
+                <a
+                  href={`https://github.com/${repoSlug}/actions`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-medium text-slate-700 dark:text-zinc-300 hover:underline"
+                >
+                  Actions Artifacts
+                </a>
+                <a
+                  href={latestRun.htmlUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-medium text-[#c8172c] hover:underline"
+                >
+                  View Build Log
+                </a>
+              </div>
             </div>
-            <a
-              href={latestRun.htmlUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-medium text-[#c8172c] hover:underline"
-            >
-              View Build Log
-            </a>
+            {latestRun.conclusion === 'failure' && (
+              <div className="text-[11px] text-amber-800 dark:text-amber-300 border-t border-slate-200/70 dark:border-zinc-800 pt-2">
+                Push the latest project files to update <span className="font-mono">.github/workflows/build-windows-exe.yml</span> &amp; <span className="font-mono">electron-builder.json</span> (fixed <span className="font-mono">cache: npm</span> &amp; <span className="font-mono">winCodeSign</span> errors). Also confirm Repo Settings -&gt; Actions -&gt; General -&gt; <strong>Read and write permissions</strong> is enabled.
+              </div>
+            )}
           </div>
         )}
 
@@ -355,7 +374,7 @@ export function AghaExeExportPanel({ settings }: AghaExeExportPanelProps) {
           <ol className="space-y-3 text-sm text-slate-600 dark:text-zinc-400">
             <li>
               <strong className="text-slate-900 dark:text-zinc-100">1. Push to GitHub:</strong>{' '}
-              AI Studio ke top-right se <strong>Save / Push to GitHub</strong> karein. Project me{' '}
+              Top-right toolbar se <strong>Save / Push to GitHub</strong> karein. Project me{' '}
               <span className="font-mono text-xs">.github/workflows/build-windows-exe.yml</span> aur{' '}
               <span className="font-mono text-xs">electron/</span> already ready hain.
             </li>
@@ -390,7 +409,7 @@ export function AghaExeExportPanel({ settings }: AghaExeExportPanelProps) {
               Manual GitHub Upload Pack &amp; Workflow YAML
             </h2>
             <p className="text-sm text-slate-600 dark:text-zinc-400">
-              Agar aap AI Studio se seedha push nahi kar rahe aur naye GitHub repo me files manually upload karna chahte hain, to ye clean ZIP upload karein (GitHub cloud khud <span className="font-mono text-xs">.exe</span> bana dega).
+              Agar aap direct push nahi kar rahe aur naye GitHub repo me files manually upload karna chahte hain, to ye clean ZIP upload karein (GitHub cloud khud <span className="font-mono text-xs">.exe</span> bana dega).
             </p>
           </div>
 

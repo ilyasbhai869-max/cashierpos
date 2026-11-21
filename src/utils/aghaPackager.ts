@@ -288,8 +288,8 @@ try {
         $aghaSend(['ok' => false, 'error' => 'Invalid username or password.'], 401);
     }
 
-    if (!in_array((string)$admin['role'], ['Cashier', 'Manager', 'Super Admin', 'Waiter'], true)) {
-        $aghaSend(['ok' => false, 'error' => 'This account does not have POS counter access.'], 403);
+    if (!in_array((string)$admin['role'], ['Cashier', 'Manager', 'Super Admin', 'Waiter', 'Rider'], true)) {
+        $aghaSend(['ok' => false, 'error' => 'This account does not have POS or App access.'], 403);
     }
 
     $bridgeToken = $readSetting('cashier_printer_bridge_token');
@@ -299,12 +299,21 @@ try {
             ->execute([$bridgeToken]);
     }
 
+    $riderId = null;
+    if ((string)$admin['role'] === 'Rider') {
+        $rStmt = $pdo->prepare('SELECT id FROM ilayas_riders WHERE admin_id=? LIMIT 1');
+        $rStmt->execute([(int)$admin['id']]);
+        $rCol = $rStmt->fetchColumn();
+        if ($rCol !== false) $riderId = (int)$rCol;
+    }
+
     $aghaSend([
         'ok' => true,
         'user' => [
             'id' => (int)$admin['id'],
             'username' => (string)$admin['username'],
             'role' => (string)$admin['role'],
+            'rider_id' => $riderId,
         ],
         'bridge_token' => $bridgeToken,
         'kitchen_printer_name' => $readSetting('kitchen_printer_name'),
@@ -856,7 +865,7 @@ if ($action === 'menu') {
 }
 
 if ($action === 'bootstrap') {
-    $orders = $pdo->query("SELECT o.*,t.table_number,c.name customer_name,c.phone customer_phone,r.display_name rider_name,k.sent_at FROM ilayas_orders o LEFT JOIN ilayas_tables t ON t.id=o.table_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id LEFT JOIN ilayas_riders r ON r.id=o.rider_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=o.id WHERE o.status<>'Cancelled' ORDER BY o.id DESC LIMIT 80")->fetchAll();
+    $orders = $pdo->query("SELECT o.*,t.table_number,c.name customer_name,c.phone customer_phone,r.display_name rider_name,k.sent_at, CASE WHEN o.waiter_id IS NOT NULL AND o.waiter_id > 0 THEN 'WAITER' WHEN o.cashier_id IS NOT NULL AND o.cashier_id > 0 THEN 'POS' ELSE 'WEB' END AS derived_source FROM ilayas_orders o LEFT JOIN ilayas_tables t ON t.id=o.table_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id LEFT JOIN ilayas_riders r ON r.id=o.rider_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=o.id WHERE o.status<>'Cancelled' ORDER BY o.id DESC LIMIT 100")->fetchAll();
     if ($orders) {
         $ids = array_map(static fn($o) => (int)$o['id'], $orders);
         $marks = implode(',', array_fill(0, count($ids), '?'));
@@ -868,12 +877,25 @@ if ($action === 'bootstrap') {
         }
         foreach ($orders as &$ord) {
             $ord['items'] = $byOrder[(int)$ord['id']] ?? [];
+            if (empty($ord['source'])) {
+                $ord['source'] = $ord['derived_source'] ?? 'WEB';
+            }
         }
         unset($ord);
     }
 
     $customers = $pdo->query("SELECT c.id,c.name,c.phone,COUNT(DISTINCT o.id) total_orders,MAX(o.created_at) last_order_at,(SELECT recent.delivery_address FROM ilayas_orders recent WHERE recent.customer_id=c.id AND recent.order_type='DELIVERY' AND recent.delivery_address IS NOT NULL AND recent.delivery_address<>'' ORDER BY recent.created_at DESC LIMIT 1) last_address FROM ilayas_customers c LEFT JOIN ilayas_orders o ON o.customer_id=c.id GROUP BY c.id ORDER BY last_order_at DESC LIMIT 200")->fetchAll();
     $riders = $pdo->query("SELECT r.id,r.display_name AS name,r.active FROM ilayas_riders r JOIN ilayas_admins a ON a.id=r.admin_id WHERE r.active=1 AND a.active=1 ORDER BY r.display_name")->fetchAll();
+    $staffRows = [];
+    try {
+        $staffRows = $pdo->query("SELECT a.id,a.username,a.role,a.active,r.id AS rider_id,r.display_name FROM ilayas_admins a LEFT JOIN ilayas_riders r ON r.admin_id=a.id ORDER BY a.id DESC LIMIT 100")->fetchAll();
+    } catch (Throwable $e) {
+    }
+    $categories = [];
+    try {
+        $categories = $pdo->query("SELECT id,name,slug FROM ilayas_categories WHERE active=1 ORDER BY sort_order,name")->fetchAll();
+    } catch (Throwable $e) {
+    }
     $products = $aghaLoadMenuProducts($pdo);
     $queue = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.job_payload,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 30")->fetchAll();
 
@@ -882,6 +904,8 @@ if ($action === 'bootstrap') {
         'orders' => $orders,
         'customers' => $customers,
         'riders' => $riders,
+        'staff' => $staffRows,
+        'categories' => $categories,
         'products' => $products,
         'printer_queue' => $queue,
         'settings' => [
@@ -906,6 +930,19 @@ if ($action === 'create_order') {
     $phone = preg_replace('/[^0-9+]/', '', (string)($input['customer_phone'] ?? '')) ?? '';
     $address = trim((string)($input['delivery_address'] ?? ''));
     $riderId = (int)($input['rider_id'] ?? 0);
+    $waiterId = (int)($input['waiter_id'] ?? 0);
+    $cashierId = (int)($input['cashier_id'] ?? 0);
+    if ($waiterId <= 0 && $cashierId <= 0) {
+        $cashierId = (int)$pdo->query("SELECT id FROM ilayas_admins WHERE active=1 AND role IN ('Cashier','Manager','Super Admin') ORDER BY id LIMIT 1")->fetchColumn();
+    }
+    $tableId = (int)($input['table_id'] ?? 0);
+    $tableNumber = trim((string)($input['table_number'] ?? ''));
+    if ($tableId <= 0 && $tableNumber !== '' && $type === 'DINE_IN') {
+        $tStmt = $pdo->prepare('SELECT id FROM ilayas_tables WHERE table_number=? LIMIT 1');
+        $tStmt->execute([$tableNumber]);
+        $tCol = $tStmt->fetchColumn();
+        if ($tCol !== false) $tableId = (int)$tCol;
+    }
     $discount = max(0.0, (float)($input['discount'] ?? 0));
     $deliveryCharge = $type === 'DELIVERY' ? max(0.0, (float)($input['delivery_charge'] ?? 0)) : 0.0;
     $paidNow = !empty($input['paid_now']);
@@ -930,7 +967,7 @@ if ($action === 'create_order') {
         $trackingToken = bin2hex(random_bytes(32));
         $reqToken = bin2hex(random_bytes(32));
 
-        $ins = $pdo->prepare("INSERT INTO ilayas_orders(order_number,customer_id,order_type,status,subtotal,discount,delivery_charge,grand_total,payment_method,payment_status,delivery_address,rider_id,rider_status,tracking_token,pos_request_token,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        $ins = $pdo->prepare("INSERT INTO ilayas_orders(order_number,customer_id,order_type,status,subtotal,discount,delivery_charge,grand_total,payment_method,payment_status,delivery_address,table_id,waiter_id,cashier_id,rider_id,rider_status,tracking_token,pos_request_token,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         $ins->execute([
             $orderNumber,
             $customerId,
@@ -943,6 +980,9 @@ if ($action === 'create_order') {
             $paidNow ? 'Cash' : ($type === 'DELIVERY' ? 'COD' : 'At counter'),
             $paidNow ? 'Paid' : 'Unpaid',
             $address ?: null,
+            ($type === 'DINE_IN' && $tableId > 0) ? $tableId : null,
+            $waiterId > 0 ? $waiterId : null,
+            $waiterId > 0 ? null : ($cashierId > 0 ? $cashierId : null),
             ($type === 'DELIVERY' && $riderId > 0) ? $riderId : null,
             ($type === 'DELIVERY' && $riderId > 0) ? 'Assigned' : null,
             $trackingToken,
@@ -975,13 +1015,264 @@ if ($action === 'create_order') {
         $pdo->commit();
 
         if ($autoPrint && function_exists('agha_enqueue_order_print_jobs')) {
-            agha_enqueue_order_print_jobs($pdo, $orderId, 'both', 0);
+            agha_enqueue_order_print_jobs($pdo, $orderId, 'both', $waiterId > 0 ? $waiterId : $cashierId);
         }
         $reply(['ok' => true, 'order_id' => $orderId, 'order_number' => $orderNumber]);
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
         $reply(['ok' => false, 'error' => $e->getMessage()], 500);
     }
+}
+
+// Manager: Create Staff Account (Cashier, Rider, Waiter, Manager)
+if ($action === 'create_staff') {
+    $username = trim((string)($input['username'] ?? ''));
+    $password = (string)($input['password'] ?? '');
+    $role = trim((string)($input['role'] ?? 'Cashier'));
+    $displayName = trim((string)($input['display_name'] ?? $username));
+    $phone = preg_replace('/[^0-9+\- ]/', '', (string)($input['phone'] ?? '')) ?? '';
+
+    if ($username === '' || strlen($password) < 4) {
+        $reply(['ok' => false, 'error' => 'Enter a valid username and password (min 4 characters).'], 422);
+    }
+    if (!in_array($role, ['Cashier', 'Rider', 'Waiter', 'Manager'], true)) {
+        $reply(['ok' => false, 'error' => 'Invalid staff role.'], 422);
+    }
+
+    $chk = $pdo->prepare('SELECT id FROM ilayas_admins WHERE LOWER(TRIM(username))=LOWER(?) LIMIT 1');
+    $chk->execute([$username]);
+    if ($chk->fetchColumn()) {
+        $reply(['ok' => false, 'error' => 'Username already exists. Choose another username.'], 409);
+    }
+
+    $hash = password_hash($password, PASSWORD_BCRYPT);
+    $pdo->beginTransaction();
+    try {
+        $hasForceCol = false;
+        try {
+            $hasForceCol = (bool)$pdo->query("SHOW COLUMNS FROM ilayas_admins LIKE 'force_password_change'")->fetch();
+        } catch (Throwable $ignored) {}
+
+        if ($hasForceCol) {
+            $pdo->prepare('INSERT INTO ilayas_admins(username,password_hash,role,active,force_password_change) VALUES(?,?,?,1,0)')
+                ->execute([$username, $hash, $role]);
+        } else {
+            $pdo->prepare('INSERT INTO ilayas_admins(username,password_hash,role,active) VALUES(?,?,?,1)')
+                ->execute([$username, $hash, $role]);
+        }
+        $adminId = (int)$pdo->lastInsertId();
+
+        $riderId = null;
+        if ($role === 'Rider') {
+            $riderLabel = $displayName !== '' ? $displayName : $username;
+            $hasPhoneCol = false;
+            try {
+                $hasPhoneCol = (bool)$pdo->query("SHOW COLUMNS FROM ilayas_riders LIKE 'phone'")->fetch();
+            } catch (Throwable $ignored) {}
+            if ($hasPhoneCol) {
+                $pdo->prepare('INSERT INTO ilayas_riders(admin_id,display_name,phone,active) VALUES(?,?,?,1)')
+                    ->execute([$adminId, $riderLabel, $phone]);
+            } else {
+                $pdo->prepare('INSERT INTO ilayas_riders(admin_id,display_name,active) VALUES(?,?,1)')
+                    ->execute([$adminId, $phone !== '' ? ($riderLabel . ' (' . $phone . ')') : $riderLabel]);
+            }
+            $riderId = (int)$pdo->lastInsertId();
+        }
+
+        $pdo->commit();
+        $reply([
+            'ok' => true,
+            'staff' => [
+                'id' => $adminId,
+                'username' => $username,
+                'display_name' => $displayName ?: $username,
+                'role' => $role,
+                'phone' => $phone,
+                'active' => 1,
+                'rider_id' => $riderId,
+            ],
+        ]);
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        $reply(['ok' => false, 'error' => 'Could not create staff: ' . $e->getMessage()], 500);
+    }
+}
+
+if ($action === 'toggle_staff') {
+    $staffId = (int)($input['staff_id'] ?? 0);
+    if ($staffId < 1) $reply(['ok' => false, 'error' => 'Invalid staff_id.'], 422);
+    $cur = $pdo->prepare('SELECT active FROM ilayas_admins WHERE id=?');
+    $cur->execute([$staffId]);
+    $val = $cur->fetchColumn();
+    if ($val === false) $reply(['ok' => false, 'error' => 'Staff member not found.'], 404);
+    $next = ((int)$val === 1) ? 0 : 1;
+    $pdo->prepare('UPDATE ilayas_admins SET active=? WHERE id=?')->execute([$next, $staffId]);
+    $pdo->prepare('UPDATE ilayas_riders SET active=? WHERE admin_id=?')->execute([$next, $staffId]);
+    $reply(['ok' => true, 'active' => $next]);
+}
+
+// Manager: Upload Product / Deal Image
+if ($action === 'upload_product_image') {
+    $root = dirname(__DIR__, 2);
+    $relDir = 'main/assets/images/products';
+    $absDir = $root . '/' . $relDir;
+    if (!is_dir($absDir)) {
+        @mkdir($absDir, 0755, true);
+    }
+    if (!is_dir($absDir) || !is_writable($absDir)) {
+        $relDir = 'uploads/menu';
+        $absDir = $root . '/' . $relDir;
+        if (!is_dir($absDir)) @mkdir($absDir, 0755, true);
+    }
+
+    $ext = 'webp';
+    $rawBytes = '';
+    if (!empty($_FILES['image']['tmp_name']) && is_uploaded_file($_FILES['image']['tmp_name'])) {
+        $origName = (string)($_FILES['image']['name'] ?? 'item.jpg');
+        $parsedExt = strtolower(pathinfo($origName, PATHINFO_EXTENSION));
+        if (in_array($parsedExt, ['jpg', 'jpeg', 'png', 'webp', 'gif'], true)) {
+            $ext = $parsedExt;
+        }
+        $rawBytes = (string)file_get_contents($_FILES['image']['tmp_name']);
+    } else {
+        $b64 = (string)($input['image_base64'] ?? '');
+        if (preg_match('#^data:image/(png|jpeg|jpg|webp|gif);base64,(.+)$#is', $b64, $m)) {
+            $ext = strtolower($m[1]) === 'jpeg' ? 'jpg' : strtolower($m[1]);
+            $decoded = base64_decode($m[2], true);
+            if (is_string($decoded)) $rawBytes = $decoded;
+        }
+    }
+
+    if ($rawBytes === '') {
+        $reply(['ok' => false, 'error' => 'No valid image payload received.'], 422);
+    }
+
+    $safeSlug = preg_replace('/[^a-z0-9\-]+/', '-', strtolower(trim((string)($input['name'] ?? 'product')))) ?: 'product';
+    $fileName = trim($safeSlug, '-') . '-' . date('YmdHis') . '-' . substr(bin2hex(random_bytes(3)), 0, 6) . '.' . $ext;
+    $targetFile = $absDir . '/' . $fileName;
+    if (@file_put_contents($targetFile, $rawBytes) === false) {
+        $reply(['ok' => false, 'error' => 'Could not save uploaded image file on server.'], 500);
+    }
+    $relPath = $relDir . '/' . $fileName;
+    $fullUrl = $aghaDetectOrigin() . '/' . ltrim($relPath, '/');
+    $reply(['ok' => true, 'image_path' => $relPath, 'image_url' => $fullUrl]);
+}
+
+// Manager: Edit Price / Picture / Description OR Create New Deal
+if ($action === 'save_product') {
+    $productId = (int)($input['product_id'] ?? 0);
+    $name = trim((string)($input['name'] ?? ''));
+    $categoryName = trim((string)($input['category'] ?? 'Deals')) ?: 'Deals';
+    $description = trim((string)($input['description'] ?? ''));
+    $basePrice = max(0.0, (float)($input['base_price'] ?? 0));
+    $isPizza = !empty($input['is_pizza']) ? 1 : 0;
+    $imagePath = trim((string)($input['image'] ?? ''));
+    $sizes = is_array($input['sizes'] ?? null) ? $input['sizes'] : [];
+
+    if ($name === '') {
+        $reply(['ok' => false, 'error' => 'Product or deal name is required.'], 422);
+    }
+
+    $pdo->beginTransaction();
+    try {
+        $catSlug = preg_replace('/[^a-z0-9\-]+/', '-', strtolower($categoryName)) ?: 'deals';
+        $cStmt = $pdo->prepare('SELECT id FROM ilayas_categories WHERE LOWER(TRIM(name))=LOWER(?) OR slug=? LIMIT 1');
+        $cStmt->execute([$categoryName, $catSlug]);
+        $catId = $cStmt->fetchColumn();
+        if ($catId === false) {
+            $pdo->prepare('INSERT INTO ilayas_categories(name,slug,sort_order,active) VALUES(?,?,99,1)')
+                ->execute([$categoryName, trim($catSlug, '-')]);
+            $catId = (int)$pdo->lastInsertId();
+        } else {
+            $catId = (int)$catId;
+        }
+
+        if ($productId > 0) {
+            if ($imagePath !== '') {
+                $pdo->prepare('UPDATE ilayas_products SET name=?,category_id=?,description=?,base_price=?,is_pizza=?,image=?,active=1 WHERE id=?')
+                    ->execute([$name, $catId, $description, $basePrice, $isPizza, $imagePath, $productId]);
+            } else {
+                $pdo->prepare('UPDATE ilayas_products SET name=?,category_id=?,description=?,base_price=?,is_pizza=?,active=1 WHERE id=?')
+                    ->execute([$name, $catId, $description, $basePrice, $isPizza, $productId]);
+            }
+        } else {
+            $pdo->prepare('INSERT INTO ilayas_products(category_id,name,description,base_price,is_pizza,image,active,sort_order) VALUES(?,?,?,?,?,?,1,10)')
+                ->execute([$catId, $name, $description, $basePrice, $isPizza, $imagePath ?: null]);
+            $productId = (int)$pdo->lastInsertId();
+        }
+
+        if ($sizes) {
+            $pdo->prepare('DELETE FROM ilayas_product_sizes WHERE product_id=?')->execute([$productId]);
+            $sIns = $pdo->prepare('INSERT INTO ilayas_product_sizes(product_id,size_name,price) VALUES(?,?,?)');
+            foreach ($sizes as $sz) {
+                $sName = trim((string)($sz['sizeName'] ?? $sz['size_name'] ?? ''));
+                $sPrice = max(0.0, (float)($sz['price'] ?? 0));
+                if ($sName !== '' && $sPrice > 0) {
+                    $sIns->execute([$productId, $sName, $sPrice]);
+                }
+            }
+        }
+
+        $pdo->commit();
+        $reply([
+            'ok' => true,
+            'product_id' => $productId,
+            'products' => $aghaLoadMenuProducts($pdo),
+        ]);
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        $reply(['ok' => false, 'error' => 'Could not save product/deal: ' . $e->getMessage()], 500);
+    }
+}
+
+// Rider App Endpoints
+if ($action === 'rider_orders') {
+    $riderId = (int)($_GET['rider_id'] ?? $input['rider_id'] ?? 0);
+    $adminId = (int)($_GET['admin_id'] ?? $input['admin_id'] ?? 0);
+    if ($riderId <= 0 && $adminId > 0) {
+        $rQ = $pdo->prepare('SELECT id FROM ilayas_riders WHERE admin_id=? LIMIT 1');
+        $rQ->execute([$adminId]);
+        $riderId = (int)$rQ->fetchColumn();
+    }
+    if ($riderId > 0) {
+        $st = $pdo->prepare("SELECT o.*,c.name customer_name,c.phone customer_phone FROM ilayas_orders o LEFT JOIN ilayas_customers c ON c.id=o.customer_id WHERE o.order_type='DELIVERY' AND o.rider_id=? AND o.status<>'Cancelled' ORDER BY o.id DESC LIMIT 40");
+        $st->execute([$riderId]);
+        $rows = $st->fetchAll();
+    } else {
+        $rows = $pdo->query("SELECT o.*,c.name customer_name,c.phone customer_phone FROM ilayas_orders o LEFT JOIN ilayas_customers c ON c.id=o.customer_id WHERE o.order_type='DELIVERY' AND o.status<>'Cancelled' ORDER BY o.id DESC LIMIT 40")->fetchAll();
+    }
+    $reply(['ok' => true, 'rider_id' => $riderId, 'orders' => $rows]);
+}
+
+if ($action === 'rider_update_status') {
+    $orderId = (int)($input['order_id'] ?? 0);
+    $status = (string)($input['status'] ?? '');
+    $riderStatus = (string)($input['rider_status'] ?? $status);
+    $collectedCash = !empty($input['collected_cash']);
+    if ($orderId < 1 || !in_array($status, ['Confirmed', 'Out for Delivery', 'Delivered'], true)) {
+        $reply(['ok' => false, 'error' => 'Invalid rider status update.'], 422);
+    }
+    if ($collectedCash) {
+        $pdo->prepare("UPDATE ilayas_orders SET status=?,rider_status=?,payment_status='Paid',payment_method='Cash' WHERE id=?")
+            ->execute([$status, $riderStatus, $orderId]);
+    } else {
+        $pdo->prepare('UPDATE ilayas_orders SET status=?,rider_status=? WHERE id=?')
+            ->execute([$status, $riderStatus, $orderId]);
+    }
+    $reply(['ok' => true]);
+}
+
+if ($action === 'rider_location') {
+    $riderId = (int)($input['rider_id'] ?? 0);
+    $orderId = (int)($input['order_id'] ?? 0);
+    $lat = (float)($input['latitude'] ?? 0);
+    $lng = (float)($input['longitude'] ?? 0);
+    if ($riderId < 1 || $orderId < 1 || abs($lat) > 90 || abs($lng) > 180) {
+        $reply(['ok' => false, 'error' => 'Invalid rider GPS coordinates.'], 422);
+    }
+    $pdo->prepare('INSERT INTO ilayas_rider_locations(rider_id,order_id,latitude,longitude) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE latitude=VALUES(latitude),longitude=VALUES(longitude),recorded_at=CURRENT_TIMESTAMP')
+        ->execute([$riderId, $orderId, $lat, $lng]);
+    $reply(['ok' => true]);
 }
 
 if ($action === 'assign_rider') {
@@ -1398,7 +1689,6 @@ export function getGithubExeWorkflowYml(): string {
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
 
 permissions:
   contents: write
@@ -1407,6 +1697,9 @@ jobs:
   build-exe:
     name: Build Agha-POS Windows .EXE
     runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      ELECTRON_BUILDER_ALLOW_UNRESOLVED_DEPENDENCIES: 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -1415,36 +1708,47 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '20'
-          cache: 'npm'
 
-      - name: Install dependencies
-        run: npm install --no-audit --no-fund
+      - name: Install project dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
-      - name: Build Agha POS Web & Desktop App
-        run: npm run build
-
-      - name: Package Windows Installer & Portable .EXE
+      - name: Build Agha POS Web & Desktop Bundle
         run: |
-          npm install --no-save --no-audit --no-fund electron@33.2.0 electron-builder@25.1.8
-          npx electron-builder --win nsis portable --config electron-builder.json
+          npm run build
+          if (!(Test-Path "dist/index.html")) {
+            Write-Error "dist/index.html was not generated by vite build"
+            exit 1
+          }
+
+      - name: Install Electron & Windows Packager
+        run: |
+          npm install --no-save --no-package-lock --legacy-peer-deps --no-audit --no-fund electron@33.2.0 electron-builder@25.1.8 rcedit@4.0.0
+
+      - name: Build Windows Installer & Portable .EXE
+        run: |
+          npx electron-builder --win nsis portable --config electron-builder.json --publish never
+          Get-ChildItem -Path release -Filter *.exe
 
       - name: Upload .EXE Build Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Agha-POS-Windows-EXE
+          if-no-files-found: error
           path: |
             release/Agha-POS-Setup.exe
             release/Agha-POS-Portable.exe
 
       - name: Publish Direct .EXE Download Release
+        id: release_step
+        continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: Agha POS Windows Desktop (.EXE)
           body: |
-            Direct Windows builds for Agha POS (agha.pizza):
-            - Agha-POS-Portable.exe (Run directly without installer)
-            - Agha-POS-Setup.exe (Full Windows Installer)
+            Direct Windows builds for **Agha POS (agha.pizza)**:
+            - **Agha-POS-Portable.exe** — Double-click and run immediately (no installation required)
+            - **Agha-POS-Setup.exe** — Full Windows installer with Desktop & Start Menu shortcut
           draft: false
           prerelease: false
           make_latest: true
@@ -1680,10 +1984,13 @@ export async function downloadAghaExeZip(settings: PrinterBridgeSettings): Promi
       build: {
         appId: 'com.aghapizza.pos',
         productName: 'Agha POS',
+        npmRebuild: false,
+        buildDependenciesFromSource: false,
         directories: { output: 'release' },
-        files: ['main.js', 'preload.js', 'app/**/*', 'assets/**/*'],
+        files: ['main.js', 'preload.js', 'app/**/*', 'assets/**/*', '!node_modules/**/*'],
         win: {
           ...(hasIco ? { icon: 'assets/icon.ico' } : {}),
+          signAndEditExecutable: false,
           target: [
             { target: 'nsis', arch: ['x64'] },
             { target: 'portable', arch: ['x64'] },
@@ -1691,6 +1998,7 @@ export async function downloadAghaExeZip(settings: PrinterBridgeSettings): Promi
         },
         nsis: {
           artifactName: 'Agha-POS-Setup.exe',
+          ...(hasIco ? { installerIcon: 'assets/icon.ico', uninstallerIcon: 'assets/icon.ico' } : {}),
           oneClick: false,
           allowToChangeInstallationDirectory: true,
           createDesktopShortcut: true,
@@ -1723,7 +2031,6 @@ contextBridge.exposeInMainWorld('aghaDesktop', {
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
 
 permissions:
   contents: write
@@ -1731,20 +2038,25 @@ permissions:
 jobs:
   build-windows-exe:
     runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      ELECTRON_BUILDER_ALLOW_UNRESOLVED_DEPENDENCIES: 'true'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - run: npm install --no-audit --no-fund
-      - run: npm run build:exe
+      - run: npm install --legacy-peer-deps --no-audit --no-fund
+      - run: npx electron-builder --win nsis portable --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: Agha-POS-Windows-EXE
+          if-no-files-found: error
           path: |
             release/Agha-POS-Setup.exe
             release/Agha-POS-Portable.exe
       - uses: softprops/action-gh-release@v2
+        continue-on-error: true
         with:
           tag_name: latest
           name: Agha POS Windows Desktop (.EXE)
@@ -1760,7 +2072,7 @@ jobs:
 ==================================================
 
 1. DIRECT .EXE BUILD VIA GITHUB (RECOMMENDED — NO .BAT NEEDED):
-   - Create a GitHub repository and upload this project (or push directly from AI Studio).
+   - Create a GitHub repository and upload this project (or push directly from your workspace).
    - GitHub Actions (.github/workflows/build-windows-exe.yml) automatically builds:
      * Agha-POS-Setup.exe     (Windows Installer)
      * Agha-POS-Portable.exe  (Run directly without installing)

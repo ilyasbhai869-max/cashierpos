@@ -1,11 +1,14 @@
 {
-  "name": "react-example",
+  "name": "agha-pos-desktop",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Agha POS Desktop & Silent 80mm Thermal Printer Bridge for agha.pizza",
+  "author": "Agha Pizza & Food Centre",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
+    "build:exe": "electron-builder --win nsis portable --config electron-builder.json",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"

@@ -8,10 +8,23 @@ export type PosTab =
   | 'bills'
   | 'delivery'
   | 'customers'
+  | 'manager'
   | 'printer'
   | 'night-close'
   | 'php'
   | 'export';
+
+export type StaffRole = 'Super Admin' | 'Manager' | 'Cashier' | 'Waiter' | 'Rider';
+
+export interface StaffAccountRecord {
+  id: number;
+  username: string;
+  displayName?: string;
+  role: StaffRole;
+  phone?: string;
+  active: boolean;
+  riderId?: number | null;
+}
 
 export interface StaffSession {
   id: number;

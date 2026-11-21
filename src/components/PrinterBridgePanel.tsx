@@ -26,26 +26,39 @@ export function PrinterBridgePanel({
   );
   const [syncBusy, setSyncBusy] = useState(false);
   const [testPrinting, setTestPrinting] = useState(false);
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [copiedPrompt, setCopiedPrompt] = useState<'waiter' | 'rider' | null>(null);
   const [syncMessage, setSyncMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   const serverOrigin = (settings.serverUrl || 'https://agha.pizza').replace(/\/+$/, '');
-  const waiterIntegrationPrompt = `Build the Agha Pizza Waiter Mobile App connected live to ${serverOrigin}:
-1. Staff Login: POST ${serverOrigin}/admin/api/pos-auth.php with { username, password } -> save the returned bridge_token (X-Printer-Token) and staff info.
-2. Menu & Products: GET ${serverOrigin}/admin/api/pos-desktop.php?action=menu with header X-Printer-Token to load categories, items, sizes, and product images once (cache locally with Refresh button).
-3. Create Waiter Table Order & Auto-Print KOT + Bill on Cashier PC Printer:
-   - Step A: POST ${serverOrigin}/admin/api/pos-desktop.php (header X-Printer-Token) with { action: "create_order", service_type: "DINE_IN", table_number, customer_name, waiter_id, notes, auto_print: true, items: [...] } -> returns { ok: true, order_id, order_number }.
-   - Step B (Optional manual reprint button): POST ${serverOrigin}/admin/api/printer-queue.php (header X-Printer-Token) with JSON { action: "waiter_enqueue", order_id, kind: "kot", waiter_id } (use kind: "kot", "receipt", or "both").
-   - Step C (Live Print Status): GET ${serverOrigin}/admin/api/printer-queue.php?action=job_status&queue_id=ID (header X-Printer-Token) returns status: queued -> printing -> printed.
-4. Keep offline order queue in localStorage so waiters can take table orders offline and auto-sync when Wi-Fi returns.`;
+  const waiterIntegrationPrompt = `Build the Agha Pizza Waiter Mobile App (Android APK + Web PWA via Capacitor) connected live to ${serverOrigin}:
+1. Staff Login: POST ${serverOrigin}/admin/api/pos-auth.php with { username, password } (Waiter / Manager accounts created from POS Manager Console) -> save bridge_token (X-Printer-Token) and staff id/username.
+2. Live Menu, Deals & Manager Price Updates: GET ${serverOrigin}/admin/api/pos-desktop.php?action=menu with header X-Printer-Token to load all categories (including "Deals"), items, sizes, updated prices, and uploaded pictures. Cache menu + images offline and refresh on Pull-to-Refresh or "Refresh Menu".
+3. Submit Dine-in / Takeaway Order & Silent Print on PC 80mm Printer:
+   - POST ${serverOrigin}/admin/api/pos-desktop.php (header X-Printer-Token) with { action: "create_order", service_type: "DINE_IN", table_number, waiter_id, customer_name, notes, auto_print: true, items: [{ product_id, name, size_name, qty, unit_price, note }] }.
+   - Optional Reprint Button: POST ${serverOrigin}/admin/api/printer-queue.php (header X-Printer-Token) with { action: "waiter_enqueue", order_id, kind: "kot", waiter_id } (supports "kot", "receipt", or "both").
+   - Live Print Status: GET ${serverOrigin}/admin/api/printer-queue.php?action=job_status&queue_id=ID -> shows queued / printing / printed.
+4. Offline Queue + Total Waiter Orders View: Save pending orders offline in localStorage and auto-sync when Wi-Fi reconnects; show waiter's shift orders & totals with Asia/Karachi PKT time.
+5. Android APK Export: Configure Capacitor (@capacitor/android, appId "com.aghapizza.waiter", appName "Agha Waiter") + GitHub Actions workflow (.github/workflows/build-android-apk.yml) using Java 17 + Gradle assembleDebug to output direct downloadable Agha-Waiter.apk.`;
 
-  const handleCopyWaiterPrompt = async () => {
+  const riderAppPrompt = `Build the Agha Pizza Rider Delivery App (Android APK + Mobile PWA via Capacitor) connected live to ${serverOrigin}:
+1. Rider Login: POST ${serverOrigin}/admin/api/pos-auth.php with { username, password } (Rider account created in Manager Console) -> save user.rider_id, user.id, and bridge_token (X-Printer-Token).
+2. Assigned Deliveries Queue: GET ${serverOrigin}/admin/api/pos-desktop.php?action=rider_orders&rider_id=RIDER_ID with header X-Printer-Token (auto-poll every 10s + pull-to-refresh). Show customer name, clickable tel: phone button, delivery address, items, and COD Cash Due (Rs.).
+3. Delivery Status & COD Cash Collection: POST ${serverOrigin}/admin/api/pos-desktop.php (header X-Printer-Token) with:
+   - Start Delivery: { action: "rider_update_status", order_id, status: "Out for Delivery", rider_status: "Out for Delivery" }
+   - Complete + Mark Cash Collected: { action: "rider_update_status", order_id, status: "Delivered", rider_status: "Delivered", collected_cash: true }
+4. Live Rider GPS Tracking (when Out for Delivery): Watch navigator.geolocation and POST every 12s to ${serverOrigin}/admin/api/pos-desktop.php with { action: "rider_location", rider_id, order_id, latitude, longitude }.
+5. Shift Summary: Show Rider's Delivered Count + Total Cash Collected today in Asia/Karachi PKT time, plus offline status cache.
+6. Android APK Export: Configure Capacitor (@capacitor/android, appId "com.aghapizza.rider", appName "Agha Rider") + GitHub Actions workflow (.github/workflows/build-android-apk.yml) using Java 17 + Gradle assembleDebug to build direct downloadable Agha-Rider.apk.`;
+
+  const handleCopyPrompt = async (type: 'waiter' | 'rider') => {
     try {
-      await navigator.clipboard.writeText(waiterIntegrationPrompt);
-      setCopiedPrompt(true);
-      setTimeout(() => setCopiedPrompt(false), 2500);
+      await navigator.clipboard.writeText(
+        type === 'waiter' ? waiterIntegrationPrompt : riderAppPrompt
+      );
+      setCopiedPrompt(type);
+      setTimeout(() => setCopiedPrompt(null), 2500);
     } catch {
-      setCopiedPrompt(false);
+      setCopiedPrompt(null);
     }
   };
 
@@ -384,41 +397,55 @@ export function PrinterBridgePanel({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-3">
           <div>
             <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
-              Waiter Mobile App Printer Setup
+              Waiter &amp; Rider Mobile App Prompts (Android APK + Live Sync)
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
-              Waiter phone connects to <span className="font-mono">agha.pizza</span> API and sends KOT/Bills through the server queue to this PC Windows printer (no Bluetooth/USB needed on phone).
+              Copy these ready prompts to build the Waiter APK (with Deals/Price sync + PC auto-print) and Rider Delivery APK (with GPS + COD collection).
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleCopyWaiterPrompt()}
-            className="btn-success btn-md"
-          >
-            {copiedPrompt ? (
-              <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
-            ) : (
-              <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
-            )}
-            <span>{copiedPrompt ? 'Copied Waiter Prompt' : 'Copy Prompt for Waiter App'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleCopyPrompt('waiter')}
+              className="btn-success btn-md"
+            >
+              {copiedPrompt === 'waiter' ? (
+                <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+              ) : (
+                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+              )}
+              <span>{copiedPrompt === 'waiter' ? 'Copied Waiter APK Prompt' : 'Copy Waiter App + APK Prompt'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCopyPrompt('rider')}
+              className="btn-dark btn-md"
+            >
+              {copiedPrompt === 'rider' ? (
+                <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+              ) : (
+                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+              )}
+              <span>{copiedPrompt === 'rider' ? 'Copied Rider APK Prompt' : 'Copy Rider App + APK Prompt'}</span>
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3 text-xs">
           <div className="surface-subtle p-3.5 space-y-1">
             <div className="font-semibold text-slate-900 dark:text-zinc-100">
-              1. Waiter Order Submit
+              1. Waiter Order &amp; Deals Sync
             </div>
             <p className="text-slate-600 dark:text-zinc-400 leading-relaxed">
-              Waiter app submits order to <span className="font-mono">pos-desktop.php</span> or <span className="font-mono">printer-queue.php?action=waiter_enqueue</span> with <span className="font-mono">X-Printer-Token</span>.
+              Waiter APK loads Deals, updated prices, and uploaded pictures from <span className="font-mono">pos-desktop.php?action=menu</span> and submits table KOTs straight to this PC printer.
             </p>
           </div>
           <div className="surface-subtle p-3.5 space-y-1">
             <div className="font-semibold text-slate-900 dark:text-zinc-100">
-              2. MySQL Print Queue
+              2. Rider Delivery &amp; Cash App
             </div>
             <p className="text-slate-600 dark:text-zinc-400 leading-relaxed">
-              PHP builds 80mm KOT + Bill lines in <span className="font-mono">ilayas_printer_queue</span> using PKT Karachi time and your saved Windows printer name.
+              Rider logs in using credentials created in <strong>Manager Console</strong>, views assigned deliveries, sends GPS via <span className="font-mono">rider_location</span>, and marks COD cash collected.
             </p>
           </div>
           <div className="surface-subtle p-3.5 space-y-1">

@@ -156,8 +156,8 @@ try {
         $aghaSend(['ok' => false, 'error' => 'Invalid username or password.'], 401);
     }
 
-    if (!in_array((string)$admin['role'], ['Cashier', 'Manager', 'Super Admin', 'Waiter'], true)) {
-        $aghaSend(['ok' => false, 'error' => 'This account does not have POS counter access.'], 403);
+    if (!in_array((string)$admin['role'], ['Cashier', 'Manager', 'Super Admin', 'Waiter', 'Rider'], true)) {
+        $aghaSend(['ok' => false, 'error' => 'This account does not have POS or App access.'], 403);
     }
 
     $bridgeToken = $readSetting('cashier_printer_bridge_token');
@@ -167,12 +167,21 @@ try {
             ->execute([$bridgeToken]);
     }
 
+    $riderId = null;
+    if ((string)$admin['role'] === 'Rider') {
+        $rStmt = $pdo->prepare('SELECT id FROM ilayas_riders WHERE admin_id=? LIMIT 1');
+        $rStmt->execute([(int)$admin['id']]);
+        $rCol = $rStmt->fetchColumn();
+        if ($rCol !== false) $riderId = (int)$rCol;
+    }
+
     $aghaSend([
         'ok' => true,
         'user' => [
             'id' => (int)$admin['id'],
             'username' => (string)$admin['username'],
             'role' => (string)$admin['role'],
+            'rider_id' => $riderId,
         ],
         'bridge_token' => $bridgeToken,
         'kitchen_printer_name' => $readSetting('kitchen_printer_name'),

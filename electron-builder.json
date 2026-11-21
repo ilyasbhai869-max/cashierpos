@@ -2,8 +2,12 @@
   "appId": "com.aghapizza.pos",
   "productName": "Agha POS",
   "electronVersion": "33.2.0",
+  "npmRebuild": false,
+  "buildDependenciesFromSource": false,
+  "afterPack": "electron/after-pack.cjs",
   "extraMetadata": {
-    "main": "electron/main.cjs"
+    "main": "electron/main.cjs",
+    "version": "1.0.0"
   },
   "directories": {
     "output": "release"
@@ -11,10 +15,12 @@
   "files": [
     "dist/**/*",
     "electron/**/*",
-    "package.json"
+    "package.json",
+    "!node_modules/**/*"
   ],
   "win": {
     "icon": "electron/icon.ico",
+    "signAndEditExecutable": false,
     "target": [
       {
         "target": "nsis",
@@ -28,6 +34,8 @@
   },
   "nsis": {
     "artifactName": "Agha-POS-Setup.exe",
+    "installerIcon": "electron/icon.ico",
+    "uninstallerIcon": "electron/icon.ico",
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
     "createDesktopShortcut": true,
