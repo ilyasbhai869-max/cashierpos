@@ -133,6 +133,8 @@ export interface PrinterBridgeSettings {
   bridgeToken: string;
   kitchenPrinterName: string;
   cashierPrinterName: string;
+  kitchenPrinters?: string[];
+  receiptPrinters?: string[];
   paperWidthMm: 80 | 58;
   pollIntervalSec: number;
   autoPrintEnabled: boolean;
@@ -145,7 +147,7 @@ export interface PrinterBridgeSettings {
 declare global {
   interface Window {
     aghaDesktop?: {
-      getPrinters: () => Promise<{ name: string; isDefault?: boolean }[]>;
+      getPrinters: () => Promise<{ name: string; displayName?: string; isDefault?: boolean; status?: number }[]>;
       printTicket: (job: {
         kind: 'kot' | 'receipt';
         printer_name?: string;

@@ -86,6 +86,13 @@
   font-variant-numeric: tabular-nums;
 }
 
+.thermal-ticket-font {
+  font-family: 'Segoe UI', Tahoma, Arial, Helvetica, sans-serif !important;
+  letter-spacing: 0 !important;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: geometricPrecision;
+}
+
 @media print {
   @page {
     size: 80mm auto;
@@ -112,6 +119,6 @@
     border: none !important;
     border-radius: 0 !important;
     box-shadow: none !important;
-    padding: 3.5mm 4mm 5mm !important;
+    padding: 3mm 3.5mm 5mm !important;
   }
 }

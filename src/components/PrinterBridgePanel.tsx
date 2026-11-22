@@ -1,7 +1,19 @@
-import { useEffect, useState } from 'react';
-import { Check, CloudUpload, Copy, Printer, RefreshCw, Smartphone } from 'lucide-react';
-import { PrintQueueJob, PrinterBridgeSettings } from '../types/pos';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  ChefHat,
+  CloudUpload,
+  Plus,
+  Printer,
+  Receipt,
+  RefreshCw,
+  Smartphone,
+  X,
+} from 'lucide-react';
+import { PosOrder, PrintQueueJob, PrinterBridgeSettings } from '../types/pos';
 import { syncPrintersToServerApi } from '../utils/aghaApiClient';
+import { buildThermalTicketHtml } from '../utils/thermalPrintHtml';
+import { formatKarachiBillStamp } from '../utils/karachiTime';
 
 interface PrinterBridgePanelProps {
   settings: PrinterBridgeSettings;
@@ -11,6 +23,56 @@ interface PrinterBridgePanelProps {
   onReprintJob: (job: PrintQueueJob) => void;
 }
 
+const LOCAL_PRINTER_ROUTES_KEY = 'agha_pos_printer_routes_v1';
+
+interface LocalPrinterRoutes {
+  kitchenPrinters: string[];
+  receiptPrinters: string[];
+}
+
+function readLocalPrinterRoutes(fallback: PrinterBridgeSettings): LocalPrinterRoutes {
+  try {
+    const raw = localStorage.getItem(LOCAL_PRINTER_ROUTES_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LocalPrinterRoutes>;
+      return {
+        kitchenPrinters: Array.isArray(parsed.kitchenPrinters)
+          ? parsed.kitchenPrinters.filter((s): s is string => typeof s === 'string' && Boolean(s.trim()))
+          : [],
+        receiptPrinters: Array.isArray(parsed.receiptPrinters)
+          ? parsed.receiptPrinters.filter((s): s is string => typeof s === 'string' && Boolean(s.trim()))
+          : [],
+      };
+    }
+  } catch {
+    // fallback below
+  }
+  const cleanName = (n?: string) => {
+    const t = (n || '').trim();
+    if (!t || t === 'XP-80C Kitchen' || t === 'XP-80C Counter') return '';
+    return t;
+  };
+  const k = fallback.kitchenPrinters?.length
+    ? fallback.kitchenPrinters
+    : cleanName(fallback.kitchenPrinterName)
+    ? [cleanName(fallback.kitchenPrinterName)]
+    : [];
+  const r = fallback.receiptPrinters?.length
+    ? fallback.receiptPrinters
+    : cleanName(fallback.cashierPrinterName)
+    ? [cleanName(fallback.cashierPrinterName)]
+    : [];
+  return { kitchenPrinters: k, receiptPrinters: r };
+}
+
+function persistLocalPrinterRoutes(routes: LocalPrinterRoutes) {
+  try {
+    localStorage.setItem(LOCAL_PRINTER_ROUTES_KEY, JSON.stringify(routes));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function PrinterBridgePanel({
   settings,
   queue,
@@ -18,59 +80,78 @@ export function PrinterBridgePanel({
   onSimulateMobileOrder,
   onReprintJob,
 }: PrinterBridgePanelProps) {
-  const [detectedPrinters, setDetectedPrinters] = useState<{ name: string; isDefault: boolean }[]>([]);
+  const [activePrinters, setActivePrinters] = useState<{ name: string; isDefault: boolean }[]>([]);
+  const [detecting, setDetecting] = useState(false);
   const [bridgeStatus, setBridgeStatus] = useState<string>(
     typeof window !== 'undefined' && window.aghaDesktop
-      ? 'Desktop .EXE Printer Bridge Active (Silent 80mm printing ready).'
-      : 'Run Agha POS .EXE on Windows PC for silent auto-printing (web preview syncs to server queue).'
+      ? 'Desktop .EXE Active · Scanning active Windows printers...'
+      : 'Local printer routing saved in browser storage (run Agha POS .EXE on Windows to list active USB/LAN printers).'
   );
+  const [routes, setRoutes] = useState<LocalPrinterRoutes>(() => readLocalPrinterRoutes(settings));
+  const [manualKitchenName, setManualKitchenName] = useState('');
+  const [manualReceiptName, setManualReceiptName] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
-  const [testPrinting, setTestPrinting] = useState(false);
-  const [copiedPrompt, setCopiedPrompt] = useState<'waiter' | 'rider' | null>(null);
+  const [testPrintingKind, setTestPrintingKind] = useState<'kot' | 'receipt' | null>(null);
   const [syncMessage, setSyncMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const serverOrigin = (settings.serverUrl || 'https://agha.pizza').replace(/\/+$/, '');
-  const waiterIntegrationPrompt = `Build the Agha Pizza Waiter Mobile App (Android APK + Web PWA via Capacitor) connected live to ${serverOrigin}:
-1. Staff Login: POST ${serverOrigin}/admin/api/pos-auth.php with { username, password } (Waiter / Manager accounts created from POS Manager Console) -> save bridge_token (X-Printer-Token) and staff id/username.
-2. Live Menu, Deals, 40 Tables & Manager Price Updates: GET ${serverOrigin}/admin/api/pos-desktop.php?action=menu (and ?action=tables) with header X-Printer-Token to load all categories (including "Deals"), items, sizes, updated prices, uploaded pictures, and all 40 Dine-In Tables (Table 1 to Table 40 with live Free / Occupied status). Cache menu + images offline and refresh on Pull-to-Refresh or "Refresh Menu".
-3. Submit Dine-in (40 Tables: Table 1-40) / Takeaway Order & Silent Print on PC 80mm Printer:
-   - Show a fast visual 40-Table Grid (Table 1 to Table 40) so waiters tap a table, add items/deals/notes, and submit via POST ${serverOrigin}/admin/api/pos-desktop.php (header X-Printer-Token) with { action: "create_order", service_type: "DINE_IN", table_number, waiter_id, customer_name, notes, auto_print: true, items: [{ product_id, name, size_name, qty, unit_price, note }] }.
-   - Optional Reprint Button: POST ${serverOrigin}/admin/api/printer-queue.php (header X-Printer-Token) with { action: "waiter_enqueue", order_id, kind: "kot", waiter_id } (supports "kot", "receipt", or "both").
-   - Live Print Status: GET ${serverOrigin}/admin/api/printer-queue.php?action=job_status&queue_id=ID -> shows queued / printing / printed.
-4. Offline Queue + Total Waiter Orders View: Save pending orders offline in localStorage and auto-sync when Wi-Fi reconnects; show waiter's shift orders & totals with Asia/Karachi PKT time.
-5. Android APK Export: Configure Capacitor (@capacitor/android, appId "com.aghapizza.waiter", appName "Agha Waiter") + GitHub Actions workflow (.github/workflows/build-android-apk.yml) using Java 17 + Gradle assembleDebug to output direct downloadable Agha-Waiter.apk.`;
-
-  const riderAppPrompt = `Build the Agha Pizza Rider Delivery App (Android APK + Mobile PWA via Capacitor) connected live to ${serverOrigin}:
-1. Rider Login: POST ${serverOrigin}/admin/api/pos-auth.php with { username, password } (Rider account created in Manager Console) -> save user.rider_id, user.id, and bridge_token (X-Printer-Token).
-2. Assigned Deliveries Queue: GET ${serverOrigin}/admin/api/pos-desktop.php?action=rider_orders&rider_id=RIDER_ID with header X-Printer-Token (auto-poll every 10s + pull-to-refresh). Show customer name, clickable tel: phone button, delivery address, items, and COD Cash Due (Rs.).
-3. Delivery Status & COD Cash Collection: POST ${serverOrigin}/admin/api/pos-desktop.php (header X-Printer-Token) with:
-   - Start Delivery: { action: "rider_update_status", order_id, status: "Out for Delivery", rider_status: "Out for Delivery" }
-   - Complete + Mark Cash Collected: { action: "rider_update_status", order_id, status: "Delivered", rider_status: "Delivered", collected_cash: true }
-4. Live Rider GPS Tracking (when Out for Delivery): Watch navigator.geolocation and POST every 12s to ${serverOrigin}/admin/api/pos-desktop.php with { action: "rider_location", rider_id, order_id, latitude, longitude }.
-5. Shift Summary: Show Rider's Delivered Count + Total Cash Collected today in Asia/Karachi PKT time, plus offline status cache.
-6. Android APK Export: Configure Capacitor (@capacitor/android, appId "com.aghapizza.rider", appName "Agha Rider") + GitHub Actions workflow (.github/workflows/build-android-apk.yml) using Java 17 + Gradle assembleDebug to build direct downloadable Agha-Rider.apk.`;
-
-  const handleCopyPrompt = async (type: 'waiter' | 'rider') => {
-    try {
-      await navigator.clipboard.writeText(
-        type === 'waiter' ? waiterIntegrationPrompt : riderAppPrompt
-      );
-      setCopiedPrompt(type);
-      setTimeout(() => setCopiedPrompt(null), 2500);
-    } catch {
-      setCopiedPrompt(null);
+  const commitRoutes = (next: LocalPrinterRoutes) => {
+    const deduped: LocalPrinterRoutes = {
+      kitchenPrinters: Array.from(new Set(next.kitchenPrinters.map((s) => s.trim()).filter(Boolean))),
+      receiptPrinters: Array.from(new Set(next.receiptPrinters.map((s) => s.trim()).filter(Boolean))),
+    };
+    setRoutes(deduped);
+    persistLocalPrinterRoutes(deduped);
+    onUpdateSettings({
+      kitchenPrinters: deduped.kitchenPrinters,
+      receiptPrinters: deduped.receiptPrinters,
+      kitchenPrinterName: deduped.kitchenPrinters[0] || '',
+      cashierPrinterName: deduped.receiptPrinters[0] || '',
+    });
+    if (window.aghaDesktop?.saveConfig) {
+      void window.aghaDesktop.saveConfig({
+        kitchenPrinters: deduped.kitchenPrinters,
+        receiptPrinters: deduped.receiptPrinters,
+        kitchenPrinterName: deduped.kitchenPrinters[0] || '',
+        cashierPrinterName: deduped.receiptPrinters[0] || '',
+      });
     }
   };
 
-  const handleCheckLocalPrinters = async () => {
-    setBridgeStatus('Checking Windows printers...');
+  // Show ONLY active detected Windows printers (plus any already-selected local active printer name)
+  const activePrinterNames = useMemo(() => {
+    const seen = new Set<string>();
+    const list: { name: string; isDefault: boolean }[] = [];
+    for (const p of activePrinters) {
+      if (p.name && !seen.has(p.name)) {
+        seen.add(p.name);
+        list.push(p);
+      }
+    }
+    for (const saved of [...routes.kitchenPrinters, ...routes.receiptPrinters]) {
+      if (saved && !seen.has(saved)) {
+        seen.add(saved);
+        list.push({ name: saved, isDefault: false });
+      }
+    }
+    return list;
+  }, [activePrinters, routes.kitchenPrinters, routes.receiptPrinters]);
+
+  const handleScanActivePrinters = async () => {
+    setDetecting(true);
+    setBridgeStatus('Checking active Windows printers...');
     try {
       if (window.aghaDesktop?.getPrinters) {
         const list = await window.aghaDesktop.getPrinters();
-        setDetectedPrinters(
-          list.map((p) => ({ name: p.name, isDefault: Boolean(p.isDefault) }))
+        const mapped = list.map((p) => ({
+          name: p.name,
+          isDefault: Boolean(p.isDefault),
+        }));
+        setActivePrinters(mapped);
+        setBridgeStatus(
+          mapped.length > 0
+            ? `${mapped.length} active printer(s) detected on this PC.`
+            : 'No active physical printers detected. Turn on your USB/LAN printer and click Detect Active Printers.'
         );
-        setBridgeStatus(`Connected (.EXE)! Found ${list.length} Windows printer(s).`);
         return;
       }
       const res = await fetch('http://127.0.0.1:38471/printers', {
@@ -79,84 +160,158 @@ export function PrinterBridgePanel({
       if (!res.ok) throw new Error('Bridge offline');
       const data = await res.json();
       if (Array.isArray(data.printers)) {
-        setDetectedPrinters(data.printers);
-        setBridgeStatus(`Connected! Found ${data.printers.length} printer(s) on this Windows PC.`);
+        setActivePrinters(data.printers);
+        setBridgeStatus(`${data.printers.length} active printer(s) detected on this PC.`);
       }
     } catch {
       setBridgeStatus(
-        'Local PC printer helper not detected in browser. Open Agha-POS-Portable.exe on your Windows PC to auto-print silently.'
+        'Open Agha POS .EXE on Windows to auto-detect active USB/LAN printers, or add your exact active Windows printer name below.'
       );
+    } finally {
+      setDetecting(false);
     }
   };
 
   useEffect(() => {
-    if (window.aghaDesktop?.getPrinters) {
-      void handleCheckLocalPrinters();
-    }
+    void handleScanActivePrinters();
   }, []);
 
-  const handleTestWindowsPrint = async () => {
-    setTestPrinting(true);
+  const toggleRolePrinter = (role: 'kot' | 'receipt', printerName: string) => {
+    const key = role === 'kot' ? 'kitchenPrinters' : 'receiptPrinters';
+    const current = routes[key];
+    const exists = current.includes(printerName);
+    const updated = exists
+      ? current.filter((n) => n !== printerName)
+      : [...current, printerName];
+    commitRoutes({ ...routes, [key]: updated });
+  };
+
+  const addRolePrinter = (role: 'kot' | 'receipt', printerName: string) => {
+    const clean = printerName.trim();
+    if (!clean) return;
+    const key = role === 'kot' ? 'kitchenPrinters' : 'receiptPrinters';
+    if (!routes[key].includes(clean)) {
+      commitRoutes({ ...routes, [key]: [...routes[key], clean] });
+    }
+  };
+
+  const handleTestWindowsPrint = async (kind: 'kot' | 'receipt') => {
+    setTestPrintingKind(kind);
     setSyncMessage(null);
+    const targets = kind === 'kot' ? routes.kitchenPrinters : routes.receiptPrinters;
+
+    const sampleOrder: PosOrder = {
+      id: 0,
+      orderNumber: '30319',
+      serviceType: 'DINE_IN',
+      source: 'POS',
+      status: 'Confirmed',
+      paymentStatus: 'Paid',
+      paymentMethod: 'Cash',
+      tableNumber: '10',
+      customerName: 'WALK-IN',
+      customerPhone: '',
+      waiterName: 'Waiter',
+      riderId: null,
+      riderName: null,
+      riderStatus: null,
+      items: [
+        {
+          name: 'CHICKEN LASAGNAE',
+          category: 'PASTA',
+          qty: 1,
+          unitPrice: 599,
+          lineTotal: 599,
+        },
+        {
+          name: 'MINERAL WATER',
+          category: 'BEVERAGES',
+          sizeName: 'SMALL',
+          qty: 2,
+          unitPrice: 70,
+          lineTotal: 140,
+        },
+      ],
+      subtotal: 739,
+      discount: 0,
+      deliveryCharge: 0,
+      grandTotal: 739,
+      kotSent: true,
+      kotPrintCount: 1,
+      receiptPrintCount: 1,
+      createdAt: formatKarachiBillStamp(),
+    };
+
     try {
       if (window.aghaDesktop?.printTicket) {
-        const res = await window.aghaDesktop.printTicket({
-          kind: 'receipt',
-          printer_name: settings.cashierPrinterName || undefined,
-          paper_width_mm: settings.paperWidthMm,
-          lines: [
-            { text: settings.restaurantName, bold: true, size: 13 },
-            { text: 'PRINTER TEST · 80MM THERMAL', bold: true, size: 11 },
-            { text: '--------------------------------' },
-            { text: `Printer: ${settings.cashierPrinterName || 'Windows Default'}` },
-            { text: 'Online Web + App Auto-Print: READY', bold: true },
-            { text: '--------------------------------' },
-          ],
+        const html = buildThermalTicketHtml(sampleOrder, kind, settings, {
+          cashierName: 'CASHIER',
+          logoDataUrl: '__AGHA_LOGO__',
+          paperWidthMm: settings.paperWidthMm,
         });
+        const listToPrint = targets.length > 0 ? targets : [''];
+        const failed: string[] = [];
+        for (const pName of listToPrint) {
+          const res = await window.aghaDesktop.printTicket({
+            kind,
+            printer_name: pName || undefined,
+            paper_width_mm: settings.paperWidthMm,
+            lines: [
+              { text: settings.restaurantName, bold: true, size: 13 },
+              { text: `TEST ${kind.toUpperCase()} · ${settings.paperWidthMm}MM`, bold: true, size: 11 },
+            ],
+            html,
+          });
+          if (!res.ok) failed.push(`${pName || 'Default'}: ${res.error || 'failed'}`);
+        }
         setSyncMessage({
-          ok: res.ok,
-          text: res.ok
-            ? `Test slip sent silently to ${settings.cashierPrinterName || 'default Windows printer'}!`
-            : `Print failed: ${res.error || 'Check Windows printer status'}`,
+          ok: failed.length === 0,
+          text:
+            failed.length === 0
+              ? `Test ${kind.toUpperCase()} sent silently to: ${targets.length ? targets.join(', ') : 'Windows Default'}`
+              : `Print error (${failed.join(' | ')})`,
         });
       } else {
         window.print();
         setSyncMessage({
           ok: true,
-          text: 'Opened browser print dialog (inside Windows .EXE this prints silently without popup).',
+          text: `Browser print opened for ${kind.toUpperCase()} (in Windows .EXE this prints silently on: ${targets.length ? targets.join(', ') : 'Default'}).`,
         });
       }
     } finally {
-      setTestPrinting(false);
+      setTestPrintingKind(null);
     }
   };
 
   const handleSyncPrintersToServer = async () => {
     setSyncBusy(true);
     setSyncMessage(null);
+    const primaryKitchen = routes.kitchenPrinters[0] || '';
+    const primaryReceipt = routes.receiptPrinters[0] || '';
     try {
       if (window.aghaDesktop?.saveConfig) {
         await window.aghaDesktop.saveConfig({
           serverUrl: settings.serverUrl,
           bridgeToken: settings.bridgeToken,
-          kitchenPrinterName: settings.kitchenPrinterName,
-          cashierPrinterName: settings.cashierPrinterName,
+          kitchenPrinters: routes.kitchenPrinters,
+          receiptPrinters: routes.receiptPrinters,
+          kitchenPrinterName: primaryKitchen,
+          cashierPrinterName: primaryReceipt,
+          paperWidthMm: settings.paperWidthMm,
           autoPrintEnabled: settings.autoPrintEnabled,
         });
       }
       const res = await syncPrintersToServerApi(
         settings.serverUrl,
         settings.bridgeToken,
-        settings.kitchenPrinterName,
-        settings.cashierPrinterName,
+        primaryKitchen,
+        primaryReceipt,
         settings.autoPrintEnabled
       );
       if (res.ok) {
         setSyncMessage({
           ok: true,
-          text:
-            res.message ||
-            'Saved to agha.pizza! Website, Mobile App, and Desktop POS now all print to this PC printer.',
+          text: `Synced! Active KOT: ${routes.kitchenPrinters.join(', ') || 'None'} | Active Bill: ${routes.receiptPrinters.join(', ') || 'None'}.`,
         });
       } else {
         setSyncMessage({
@@ -167,22 +322,29 @@ export function PrinterBridgePanel({
     } catch {
       setSyncMessage({
         ok: false,
-        text: 'Network error reaching agha.pizza/admin/api/printer-sync.php. Upload the updated PHP API file first.',
+        text: 'Local printer selection saved! Could not reach agha.pizza/admin/api/printer-sync.php right now.',
       });
     } finally {
       setSyncBusy(false);
     }
   };
 
+  const availableForKot = activePrinterNames.filter(
+    (p) => !routes.kitchenPrinters.includes(p.name)
+  );
+  const availableForReceipt = activePrinterNames.filter(
+    (p) => !routes.receiptPrinters.includes(p.name)
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-zinc-800 pb-5">
         <div>
           <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-zinc-50">
-            PC Printer Hub (Waiter App + Web + POS)
+            PC Printers (Local KOT &amp; Bill Routing)
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
-            Connect your Windows printer once here and sync to <span className="font-mono text-xs">agha.pizza</span>. Waiter Mobile App, Website, and Desktop POS all auto-print silently on this PC printer.
+            Manage one or multiple active printers locally for <strong>Kitchen KOT</strong> and <strong>Customer Bill / Receipt</strong>. Saved automatically on this PC.
           </p>
         </div>
 
@@ -192,7 +354,7 @@ export function PrinterBridgePanel({
           className="btn-primary btn-md"
         >
           <Smartphone className="h-[15px] w-[15px]" strokeWidth={1.75} />
-          <span>Test Waiter / Mobile Print</span>
+          <span>Test Online Order Print</span>
         </button>
       </div>
 
@@ -210,21 +372,313 @@ export function PrinterBridgePanel({
 
       <section className="surface-card p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-3">
-          <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
-            Unified Printer Configuration
-          </h2>
-          <button
-            type="button"
-            onClick={() =>
-              onUpdateSettings({ autoPrintEnabled: !settings.autoPrintEnabled })
-            }
-            className={settings.autoPrintEnabled ? 'btn-success btn-sm' : 'btn-secondary btn-sm'}
-          >
-            {settings.autoPrintEnabled ? 'Auto-Print Active' : 'Auto-Print Paused'}
-          </button>
+          <div>
+            <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
+              Active Printers on This PC
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
+              {bridgeStatus}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Paper Width"
+              value={settings.paperWidthMm}
+              onChange={(e) =>
+                onUpdateSettings({ paperWidthMm: Number(e.target.value) === 58 ? 58 : 80 })
+              }
+              className="input-clean w-auto py-1.5 text-xs font-mono"
+            >
+              <option value={80}>80mm Paper</option>
+              <option value={58}>58mm Paper</option>
+            </select>
+            <button
+              type="button"
+              disabled={detecting}
+              onClick={handleScanActivePrinters}
+              className="btn-secondary btn-sm"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${detecting ? 'animate-spin' : ''}`}
+                strokeWidth={1.75}
+              />
+              <span>{detecting ? 'Scanning...' : 'Detect Active Printers'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSettings({ autoPrintEnabled: !settings.autoPrintEnabled })
+              }
+              className={settings.autoPrintEnabled ? 'btn-success btn-sm' : 'btn-secondary btn-sm'}
+            >
+              {settings.autoPrintEnabled ? 'Auto-Print Active' : 'Auto-Print Paused'}
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        {/* Two Independent Multi-Select Printer Cards: Kitchen KOT & Customer Bill */}
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          {/* 1. KITCHEN KOT PRINTERS */}
+          <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 p-4 space-y-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-amber-600 text-white">
+                  <ChefHat className="h-4 w-4" strokeWidth={1.75} />
+                </span>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                    Kitchen KOT Printer(s)
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                    Only active KOT printers selected below
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={testPrintingKind !== null}
+                onClick={() => void handleTestWindowsPrint('kot')}
+                className="btn-secondary btn-sm"
+              >
+                <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>{testPrintingKind === 'kot' ? 'Printing...' : 'Test KOT'}</span>
+              </button>
+            </div>
+
+            {/* Active Selected KOT Printer Names */}
+            <div className="min-h-[38px] rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2 flex flex-wrap items-center gap-1.5">
+              {routes.kitchenPrinters.length === 0 ? (
+                <span className="px-1 text-xs text-slate-400 dark:text-zinc-500">
+                  No active KOT printer selected
+                </span>
+              ) : (
+                routes.kitchenPrinters.map((name) => (
+                  <span
+                    key={name}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-2 py-1 font-mono text-xs font-semibold text-emerald-900 dark:text-emerald-200"
+                  >
+                    <Check className="h-3 w-3 text-emerald-600 shrink-0" strokeWidth={2.2} />
+                    <span>{name}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${name} from KOT printers`}
+                      onClick={() => toggleRolePrinter('kot', name)}
+                      className="text-emerald-700 hover:text-red-600 dark:text-emerald-300 cursor-pointer"
+                    >
+                      <X className="h-3 w-3" strokeWidth={2} />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+
+            {/* Dropdown of ONLY Active Unassigned Printers */}
+            {availableForKot.length > 0 && (
+              <select
+                aria-label="Add active KOT printer"
+                value=""
+                onChange={(e) => {
+                  if (e.target.value) addRolePrinter('kot', e.target.value);
+                }}
+                className="input-clean font-mono text-xs"
+              >
+                <option value="">+ Select Active KOT Printer...</option>
+                {availableForKot.map((p) => (
+                  <option key={p.name} value={p.name}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {/* Multi-select checkboxes for detected active printers */}
+            {activePrinterNames.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                {activePrinterNames.map((p) => {
+                  const checked = routes.kitchenPrinters.includes(p.name);
+                  return (
+                    <label
+                      key={p.name}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs cursor-pointer hover:border-slate-300 dark:hover:border-zinc-700"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleRolePrinter('kot', p.name)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600"
+                        />
+                        <span className="font-mono font-medium text-slate-800 dark:text-zinc-200 truncate">
+                          {p.name}
+                        </span>
+                      </span>
+                      {checked && (
+                        <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
+                          Active
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Manual add active Windows printer name */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!manualKitchenName.trim()) return;
+                addRolePrinter('kot', manualKitchenName);
+                setManualKitchenName('');
+              }}
+              className="flex items-center gap-1.5 pt-1"
+            >
+              <input
+                type="text"
+                value={manualKitchenName}
+                onChange={(e) => setManualKitchenName(e.target.value)}
+                placeholder="Type exact active KOT printer name..."
+                className="input-clean font-mono text-xs py-1.5"
+              />
+              <button type="submit" className="btn-secondary btn-sm shrink-0">
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>Add</span>
+              </button>
+            </form>
+          </div>
+
+          {/* 2. CUSTOMER BILL / RECEIPT PRINTERS */}
+          <div className="rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 p-4 space-y-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#c8172c] text-white">
+                  <Receipt className="h-4 w-4" strokeWidth={1.75} />
+                </span>
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                    Customer Bill / Receipt Printer(s)
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                    Only active Bill printers selected below
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={testPrintingKind !== null}
+                onClick={() => void handleTestWindowsPrint('receipt')}
+                className="btn-secondary btn-sm"
+              >
+                <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>{testPrintingKind === 'receipt' ? 'Printing...' : 'Test Bill'}</span>
+              </button>
+            </div>
+
+            {/* Active Selected Bill Printer Names */}
+            <div className="min-h-[38px] rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2 flex flex-wrap items-center gap-1.5">
+              {routes.receiptPrinters.length === 0 ? (
+                <span className="px-1 text-xs text-slate-400 dark:text-zinc-500">
+                  No active Bill printer selected
+                </span>
+              ) : (
+                routes.receiptPrinters.map((name) => (
+                  <span
+                    key={name}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 px-2 py-1 font-mono text-xs font-semibold text-[#b31225] dark:text-red-300"
+                  >
+                    <Check className="h-3 w-3 text-[#c8172c] shrink-0" strokeWidth={2.2} />
+                    <span>{name}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${name} from Bill printers`}
+                      onClick={() => toggleRolePrinter('receipt', name)}
+                      className="text-red-700 hover:text-red-900 dark:text-red-300 cursor-pointer"
+                    >
+                      <X className="h-3 w-3" strokeWidth={2} />
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+
+            {/* Dropdown of ONLY Active Unassigned Printers */}
+            {availableForReceipt.length > 0 && (
+              <select
+                aria-label="Add active Bill printer"
+                value=""
+                onChange={(e) => {
+                  if (e.target.value) addRolePrinter('receipt', e.target.value);
+                }}
+                className="input-clean font-mono text-xs"
+              >
+                <option value="">+ Select Active Bill Printer...</option>
+                {availableForReceipt.map((p) => (
+                  <option key={p.name} value={p.name}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {/* Multi-select checkboxes for detected active printers */}
+            {activePrinterNames.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                {activePrinterNames.map((p) => {
+                  const checked = routes.receiptPrinters.includes(p.name);
+                  return (
+                    <label
+                      key={p.name}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs cursor-pointer hover:border-slate-300 dark:hover:border-zinc-700"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleRolePrinter('receipt', p.name)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-[#c8172c]"
+                        />
+                        <span className="font-mono font-medium text-slate-800 dark:text-zinc-200 truncate">
+                          {p.name}
+                        </span>
+                      </span>
+                      {checked && (
+                        <span className="text-[10px] font-semibold text-[#c8172c] dark:text-red-400 shrink-0">
+                          Active
+                        </span>
+                      )}
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Manual add active Windows printer name */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!manualReceiptName.trim()) return;
+                addRolePrinter('receipt', manualReceiptName);
+                setManualReceiptName('');
+              }}
+              className="flex items-center gap-1.5 pt-1"
+            >
+              <input
+                type="text"
+                value={manualReceiptName}
+                onChange={(e) => setManualReceiptName(e.target.value)}
+                placeholder="Type exact active Bill printer name..."
+                className="input-clean font-mono text-xs py-1.5"
+              />
+              <button type="submit" className="btn-secondary btn-sm shrink-0">
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>Add</span>
+              </button>
+            </form>
+          </div>
+        </div>
+
+        {/* Server Connection Fields */}
+        <div className="grid grid-cols-1 gap-4 border-t border-slate-100 dark:border-zinc-800 pt-4 sm:grid-cols-2">
           <div>
             <label className="block text-xs font-medium text-slate-600 dark:text-zinc-400 mb-1">
               PHP Server Domain
@@ -249,97 +703,30 @@ export function PrinterBridgePanel({
               className="input-clean font-mono text-xs"
             />
           </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-zinc-400 mb-1">
-              Kitchen KOT Printer (Shared Windows Name)
-            </label>
-            <input
-              type="text"
-              value={settings.kitchenPrinterName}
-              onChange={(e) => onUpdateSettings({ kitchenPrinterName: e.target.value })}
-              className="input-clean font-mono text-xs"
-            />
-          </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-zinc-400 mb-1">
-              Cashier Bill Printer (Shared Windows Name)
-            </label>
-            <input
-              type="text"
-              value={settings.cashierPrinterName}
-              onChange={(e) => onUpdateSettings({ cashierPrinterName: e.target.value })}
-              className="input-clean font-mono text-xs"
-            />
-          </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 dark:border-zinc-800 pt-4">
-          <div className="text-xs text-slate-500 dark:text-zinc-400">{bridgeStatus}</div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={handleCheckLocalPrinters}
-              className="btn-secondary btn-md"
-            >
-              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>Detect PC Printers</span>
-            </button>
-            <button
-              type="button"
-              disabled={testPrinting}
-              onClick={handleTestWindowsPrint}
-              className="btn-secondary btn-md"
-            >
-              <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>{testPrinting ? 'Printing...' : 'Test Print'}</span>
-            </button>
-            <button
-              type="button"
-              disabled={syncBusy}
-              onClick={handleSyncPrintersToServer}
-              className="btn-primary btn-md"
-            >
-              <CloudUpload className="h-4 w-4" strokeWidth={1.75} />
-              <span>
-                {syncBusy
-                  ? 'Syncing to agha.pizza...'
-                  : 'Save & Sync Printer to agha.pizza'}
-              </span>
-            </button>
-          </div>
+        {/* Save & Sync Button */}
+        <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-100 dark:border-zinc-800 pt-4">
+          <button
+            type="button"
+            disabled={syncBusy}
+            onClick={handleSyncPrintersToServer}
+            className="btn-primary btn-md"
+          >
+            <CloudUpload className="h-4 w-4" strokeWidth={1.75} />
+            <span>
+              {syncBusy
+                ? 'Syncing Active Printers...'
+                : 'Sync Primary KOT & Bill Printers to agha.pizza'}
+            </span>
+          </button>
         </div>
-
-        {detectedPrinters.length > 0 && (
-          <div className="space-y-2 border-t border-slate-100 dark:border-zinc-800 pt-3">
-            <div className="text-xs font-medium text-slate-600 dark:text-zinc-400">
-              Click a detected Windows printer to assign it to both Kitchen &amp; Cashier:
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {detectedPrinters.map((p) => (
-                <button
-                  key={p.name}
-                  type="button"
-                  onClick={() =>
-                    onUpdateSettings({
-                      cashierPrinterName: p.name,
-                      kitchenPrinterName: p.name,
-                    })
-                  }
-                  className="btn-secondary btn-sm font-mono"
-                >
-                  <Check className="h-3 w-3 text-emerald-600" strokeWidth={1.75} />
-                  <span>{p.name}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
       </section>
 
       <section className="surface-card p-6">
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
-            Unified Auto-Print Queue Log
+            Auto-Print Queue Log
           </h2>
           <span className="font-mono text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
             {queue.length} jobs
@@ -352,7 +739,7 @@ export function PrinterBridgePanel({
                 <th className="py-2 pr-3">Order</th>
                 <th className="py-2 pr-3">Type</th>
                 <th className="py-2 pr-3">Source</th>
-                <th className="py-2 pr-3">Target Printer</th>
+                <th className="py-2 pr-3">Active Printer</th>
                 <th className="py-2 pr-3">Status</th>
                 <th className="py-2 text-right">Action</th>
               </tr>
@@ -389,73 +776,15 @@ export function PrinterBridgePanel({
                   </td>
                 </tr>
               ))}
+              {queue.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-500 dark:text-zinc-400">
+                    No print jobs in queue yet.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
-        </div>
-      </section>
-      <section className="surface-card p-6 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-3">
-          <div>
-            <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
-              Waiter &amp; Rider Mobile App Prompts (Android APK + Live Sync)
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
-              Copy these ready prompts to build the Waiter APK (with Deals/Price sync + PC auto-print) and Rider Delivery APK (with GPS + COD collection).
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void handleCopyPrompt('waiter')}
-              className="btn-success btn-md"
-            >
-              {copiedPrompt === 'waiter' ? (
-                <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
-              ) : (
-                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
-              )}
-              <span>{copiedPrompt === 'waiter' ? 'Copied Waiter APK Prompt' : 'Copy Waiter App + APK Prompt'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleCopyPrompt('rider')}
-              className="btn-dark btn-md"
-            >
-              {copiedPrompt === 'rider' ? (
-                <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
-              ) : (
-                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
-              )}
-              <span>{copiedPrompt === 'rider' ? 'Copied Rider APK Prompt' : 'Copy Rider App + APK Prompt'}</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3 text-xs">
-          <div className="surface-subtle p-3.5 space-y-1">
-            <div className="font-semibold text-slate-900 dark:text-zinc-100">
-              1. Waiter Order &amp; Deals Sync
-            </div>
-            <p className="text-slate-600 dark:text-zinc-400 leading-relaxed">
-              Waiter APK loads Deals, updated prices, and uploaded pictures from <span className="font-mono">pos-desktop.php?action=menu</span> and submits table KOTs straight to this PC printer.
-            </p>
-          </div>
-          <div className="surface-subtle p-3.5 space-y-1">
-            <div className="font-semibold text-slate-900 dark:text-zinc-100">
-              2. Rider Delivery &amp; Cash App
-            </div>
-            <p className="text-slate-600 dark:text-zinc-400 leading-relaxed">
-              Rider logs in using credentials created in <strong>Manager Console</strong>, views assigned deliveries, sends GPS via <span className="font-mono">rider_location</span>, and marks COD cash collected.
-            </p>
-          </div>
-          <div className="surface-subtle p-3.5 space-y-1">
-            <div className="font-semibold text-slate-900 dark:text-zinc-100">
-              3. Silent PC .EXE Print
-            </div>
-            <p className="text-slate-600 dark:text-zinc-400 leading-relaxed">
-              Agha POS <span className="font-mono">.EXE</span> polls every 2 seconds, claims queued jobs, prints silently on the 80mm USB/LAN printer, and marks status <span className="font-mono">printed</span>.
-            </p>
-          </div>
         </div>
       </section>
     </div>

@@ -9,10 +9,24 @@ let bridgeConfig = {
   bridgeToken: '',
   kitchenPrinterName: '',
   cashierPrinterName: '',
+  kitchenPrinters: [],
+  receiptPrinters: [],
   paperWidthMm: 80,
   pollIntervalSec: 2,
   autoPrintEnabled: true
 };
+
+function filterActivePrinters(printers) {
+  const virtualPattern = /(microsoft print to pdf|microsoft xps|onenote|fax|send to onenote)/i;
+  const active = (printers || []).filter((p) => {
+    const name = String(p.name || '');
+    if (!name || virtualPattern.test(name)) return false;
+    // On Windows/CUPS, status 0 = idle/ready; exclude explicit offline/error flags (bit 0x00000080 / 0x00000002 / status === 5)
+    if (typeof p.status === 'number' && (p.status === 5 || (p.status & 0x80) !== 0)) return false;
+    return true;
+  });
+  return active.length > 0 ? active : (printers || []).filter((p) => !virtualPattern.test(String(p.name || '')));
+}
 
 const configPath = path.join(app.getPath('userData'), 'agha-pos-bridge.json');
 try {
@@ -41,12 +55,18 @@ function startLocalPrinterServer() {
     }
 
     if (req.url === '/printers' && req.method === 'GET') {
-      const printers = mainWindow ? await mainWindow.webContents.getPrintersAsync() : [];
+      const rawPrinters = mainWindow ? await mainWindow.webContents.getPrintersAsync() : [];
+      const printers = filterActivePrinters(rawPrinters);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           ok: true,
-          printers: printers.map((p) => ({ name: p.name, isDefault: p.isDefault }))
+          printers: printers.map((p) => ({
+            name: p.name,
+            displayName: p.displayName || p.name,
+            isDefault: Boolean(p.isDefault),
+            status: p.status
+          }))
         })
       );
       return;
@@ -119,10 +139,9 @@ async function printThermalLinesSilent(job) {
   }
 
   await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
-  const targetPrinter =
-    job.printer_name ||
-    (job.kind === 'kot' ? bridgeConfig.kitchenPrinterName : bridgeConfig.cashierPrinterName) ||
-    '';
+  const localRolePrinter =
+    job.kind === 'kot' ? bridgeConfig.kitchenPrinterName : bridgeConfig.cashierPrinterName;
+  const targetPrinter = localRolePrinter || job.printer_name || '';
 
   return new Promise((resolve) => {
     win.webContents.print(
@@ -134,7 +153,7 @@ async function printThermalLinesSilent(job) {
       },
       (success, failureReason) => {
         win.close();
-        resolve({ ok: success, error: failureReason || '' });
+        resolve({ ok: success, error: failureReason || '', printerUsed: targetPrinter });
       }
     );
   });
@@ -153,19 +172,36 @@ async function pollPhpPrinterQueue() {
     const data = await res.json();
     if (!data.ok || !data.job) return;
 
-    const result = await printThermalLinesSilent({
-      kind: data.job.kind,
-      printer_name: data.job.printer_name,
-      paper_width_mm: data.job.paper_width_mm,
-      lines: data.job.job?.lines || []
-    });
+    const roleList =
+      data.job.kind === 'kot'
+        ? Array.isArray(bridgeConfig.kitchenPrinters) && bridgeConfig.kitchenPrinters.length > 0
+          ? bridgeConfig.kitchenPrinters
+          : bridgeConfig.kitchenPrinterName
+          ? [bridgeConfig.kitchenPrinterName]
+          : []
+        : Array.isArray(bridgeConfig.receiptPrinters) && bridgeConfig.receiptPrinters.length > 0
+        ? bridgeConfig.receiptPrinters
+        : bridgeConfig.cashierPrinterName
+        ? [bridgeConfig.cashierPrinterName]
+        : [];
+
+    const targets = roleList.length > 0 ? roleList : [data.job.printer_name || ''];
+    let lastResult = { ok: false, error: '', printerUsed: targets[0] || '' };
+    for (const printerName of targets) {
+      lastResult = await printThermalLinesSilent({
+        kind: data.job.kind,
+        printer_name: printerName,
+        paper_width_mm: data.job.paper_width_mm,
+        lines: data.job.job?.lines || []
+      });
+    }
 
     const completeBody = new URLSearchParams({
       action: 'complete',
       job_id: String(data.job.id),
-      result: result.ok ? 'printed' : 'failed',
-      printer_name: data.job.printer_name || bridgeConfig.cashierPrinterName || '',
-      error: result.error || ''
+      result: lastResult.ok ? 'printed' : 'failed',
+      printer_name: targets.filter(Boolean).join(', ') || lastResult.printerUsed || '',
+      error: lastResult.error || ''
     });
     await fetch(endpoint, {
       method: 'POST',
@@ -196,7 +232,13 @@ function createWindow() {
 
 ipcMain.handle('agha:getPrinters', async () => {
   if (!mainWindow) return [];
-  return mainWindow.webContents.getPrintersAsync();
+  const raw = await mainWindow.webContents.getPrintersAsync();
+  return filterActivePrinters(raw).map((p) => ({
+    name: p.name,
+    displayName: p.displayName || p.name,
+    isDefault: Boolean(p.isDefault),
+    status: p.status
+  }));
 });
 ipcMain.handle('agha:printTicket', async (_ev, job) => printThermalLinesSilent(job));
 ipcMain.handle('agha:getConfig', () => bridgeConfig);

@@ -350,7 +350,7 @@ export async function fetchBootstrapApi(
     method: 'GET',
     cache: 'no-store',
     headers: buildHeaders(token),
-    signal: AbortSignal.timeout(7000),
+    signal: AbortSignal.timeout(15000),
   });
   const { data, rawText } = await safeParseJsonResponse(res);
   if (!data) {
@@ -518,7 +518,7 @@ export async function syncPrintersToServerApi(
       cashier_printer_name: cashierPrinterName,
       auto_print_enabled: autoPrintEnabled ? '1' : '0',
     }),
-    signal: AbortSignal.timeout(7000),
+    signal: AbortSignal.timeout(15000),
   });
   const data = await res.json();
   if (!res.ok || !data.ok) {
@@ -636,20 +636,37 @@ export async function remoteNightCloseApi(
 ): Promise<{ ok: boolean; affected?: number; error?: string }> {
   if (!token.trim()) return { ok: false, error: 'Offline mode' };
   const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: buildHeaders(token),
-    body: JSON.stringify({ action: 'night_close', mode }),
-    signal: AbortSignal.timeout(10000),
-  });
-  const { data, rawText } = await safeParseJsonResponse(res);
-  if (!data) {
-    return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: buildHeaders(token),
+        body: JSON.stringify({ action: 'night_close', mode }),
+        signal: AbortSignal.timeout(45000),
+      });
+      const { data, rawText } = await safeParseJsonResponse(res);
+      if (!data) {
+        return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+      }
+      return {
+        ok: Boolean(res.ok && data.ok),
+        affected: typeof data.affected === 'number' ? data.affected : Number(data.affected || 0),
+        error: data.error ? String(data.error) : undefined,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 800));
+      }
+    }
   }
+  const msg = lastErr instanceof Error ? lastErr.message : 'Request timed out';
   return {
-    ok: Boolean(res.ok && data.ok),
-    affected: typeof data.affected === 'number' ? data.affected : Number(data.affected || 0),
-    error: data.error ? String(data.error) : undefined,
+    ok: false,
+    error: `${msg}. Upload the latest fast pos-desktop.php to /admin/api/pos-desktop.php on agha.pizza so full history delete completes in < 1 second.`,
   };
 }
 
@@ -660,19 +677,35 @@ export async function remoteDeleteOrderApi(
 ): Promise<{ ok: boolean; error?: string }> {
   if (!token.trim()) return { ok: false, error: 'Offline mode' };
   const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: buildHeaders(token),
-    body: JSON.stringify({ action: 'delete_order', order_id: orderId }),
-    signal: AbortSignal.timeout(8000),
-  });
-  const { data, rawText } = await safeParseJsonResponse(res);
-  if (!data) {
-    return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: buildHeaders(token),
+        body: JSON.stringify({ action: 'delete_order', order_id: orderId }),
+        signal: AbortSignal.timeout(25000),
+      });
+      const { data, rawText } = await safeParseJsonResponse(res);
+      if (!data) {
+        return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+      }
+      return {
+        ok: Boolean(res.ok && data.ok),
+        error: data.error ? String(data.error) : undefined,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 600));
+      }
+    }
   }
   return {
-    ok: Boolean(res.ok && data.ok),
-    error: data.error ? String(data.error) : undefined,
+    ok: false,
+    error: lastErr instanceof Error ? lastErr.message : 'Delete request timed out',
   };
 }
 

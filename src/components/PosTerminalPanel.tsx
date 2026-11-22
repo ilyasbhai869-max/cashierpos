@@ -367,11 +367,13 @@ export function PosTerminalPanel({
       riderStatus: riderObj ? 'Assigned' : null,
       items: cart.map((i) => ({
         name: i.name,
+        category: menu.find((m) => m.id === i.productId)?.category || 'ITEMS',
         sizeName: i.sizeName,
         qty: i.qty,
         unitPrice: i.unitPrice,
         lineTotal: i.unitPrice * i.qty,
         options: i.extraTopping ? 'Extra Cheese' : undefined,
+        note: i.note,
       })),
       subtotal,
       discount: safeDiscount,

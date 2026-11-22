@@ -165,17 +165,27 @@ function buildTicketLines(
     lines.push({ text: `Persons        0`, bold: true });
     lines.push({ text: `Service Type   ${svcKot}`, bold: true });
     lines.push({ text: '..........................................' });
-    lines.push({ text: 'Item Name                              Qty', bold: true });
-    lines.push({ text: '------------------------------------------' });
+
+    const grouped = new Map<string, PosOrder['items']>();
     for (const item of order.items) {
-      const label = `${item.name}${item.sizeName ? ` (${item.sizeName})` : ''}`.toUpperCase();
-      lines.push({
-        text: `${label}   x ${Number(item.qty || 1).toFixed(2)}`,
-        bold: true,
-        size: 11,
-      });
-      if (item.note || item.options) {
-        lines.push({ text: `  NOTE: ${[item.options, item.note].filter(Boolean).join(' · ')}`, bold: true });
+      const cat = (item.category || 'ITEMS').toUpperCase();
+      if (!grouped.has(cat)) grouped.set(cat, []);
+      grouped.get(cat)!.push(item);
+    }
+    for (const [cat, items] of grouped.entries()) {
+      lines.push({ text: `--- ${cat} ---`, bold: true, size: 11 });
+      lines.push({ text: 'Item Name                              Qty', bold: true });
+      lines.push({ text: '------------------------------------------' });
+      for (const item of items) {
+        const label = `${item.name}${item.sizeName ? ` (${item.sizeName})` : ''}`.toUpperCase();
+        lines.push({
+          text: `${label}   x ${Number(item.qty || 1).toFixed(2)}`,
+          bold: true,
+          size: 11,
+        });
+        if (item.note || item.options) {
+          lines.push({ text: `  NOTE: ${[item.options, item.note].filter(Boolean).join(' · ')}`, bold: true });
+        }
       }
     }
     if (order.notes) {
@@ -271,9 +281,39 @@ export default function App() {
   const [printQueue, setPrintQueue] = useState<PrintQueueJob[]>(() =>
     readPersisted('agha_pos_queue_v1', INITIAL_PRINT_QUEUE)
   );
-  const [bridgeSettings, setBridgeSettings] = useState<PrinterBridgeSettings>(() =>
-    readPersisted('agha_pos_bridge_v1', DEFAULT_BRIDGE_SETTINGS)
-  );
+  const [bridgeSettings, setBridgeSettings] = useState<PrinterBridgeSettings>(() => {
+    const saved = readPersisted('agha_pos_bridge_v1', DEFAULT_BRIDGE_SETTINGS);
+    const routes = readPersisted<{ kitchenPrinters?: string[]; receiptPrinters?: string[] }>(
+      'agha_pos_printer_routes_v1',
+      {}
+    );
+    const stripFake = (n?: string) => {
+      const t = (n || '').trim();
+      return t === 'XP-80C Kitchen' || t === 'XP-80C Counter' ? '' : t;
+    };
+    const kList = Array.isArray(routes.kitchenPrinters)
+      ? routes.kitchenPrinters.filter(Boolean)
+      : Array.isArray(saved.kitchenPrinters)
+      ? saved.kitchenPrinters.filter(Boolean)
+      : stripFake(saved.kitchenPrinterName)
+      ? [stripFake(saved.kitchenPrinterName)]
+      : [];
+    const rList = Array.isArray(routes.receiptPrinters)
+      ? routes.receiptPrinters.filter(Boolean)
+      : Array.isArray(saved.receiptPrinters)
+      ? saved.receiptPrinters.filter(Boolean)
+      : stripFake(saved.cashierPrinterName)
+      ? [stripFake(saved.cashierPrinterName)]
+      : [];
+    return {
+      ...DEFAULT_BRIDGE_SETTINGS,
+      ...saved,
+      kitchenPrinters: kList,
+      receiptPrinters: rList,
+      kitchenPrinterName: kList[0] || '',
+      cashierPrinterName: rList[0] || '',
+    };
+  });
   const [prefillCustomer, setPrefillCustomer] = useState<CustomerRecord | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [menuRefreshing, setMenuRefreshing] = useState(false);
@@ -292,6 +332,7 @@ export default function App() {
   const deletedOrderIdsRef = useRef<Set<number>>(
     new Set(readPersisted<number[]>('agha_pos_deleted_ids_v1', []))
   );
+  const mutatingOrdersRef = useRef(false);
   const seenOrderIdsRef = useRef<Set<number>>(new Set(orders.map((o) => o.id)));
   const hasBaselineSyncRef = useRef(false);
   const menuDownloadedRef = useRef<boolean>(readPersisted('agha_pos_menu_downloaded_v1', false));
@@ -378,12 +419,14 @@ export default function App() {
 
   // Sync printer configuration with Electron Desktop (.EXE) background poller
   useEffect(() => {
-    if (window.aghaDesktop && bridgeSettings.bridgeToken) {
+    if (window.aghaDesktop) {
       void window.aghaDesktop.saveConfig({
         serverUrl: bridgeSettings.serverUrl,
         bridgeToken: bridgeSettings.bridgeToken,
         kitchenPrinterName: bridgeSettings.kitchenPrinterName,
         cashierPrinterName: bridgeSettings.cashierPrinterName,
+        kitchenPrinters: bridgeSettings.kitchenPrinters || [],
+        receiptPrinters: bridgeSettings.receiptPrinters || [],
         paperWidthMm: bridgeSettings.paperWidthMm,
         pollIntervalSec: bridgeSettings.pollIntervalSec,
         autoPrintEnabled: bridgeSettings.autoPrintEnabled,
@@ -394,6 +437,8 @@ export default function App() {
     bridgeSettings.bridgeToken,
     bridgeSettings.kitchenPrinterName,
     bridgeSettings.cashierPrinterName,
+    bridgeSettings.kitchenPrinters,
+    bridgeSettings.receiptPrinters,
     bridgeSettings.paperWidthMm,
     bridgeSettings.pollIntervalSec,
     bridgeSettings.autoPrintEnabled,
@@ -503,6 +548,7 @@ export default function App() {
 
   const syncFromServer = useCallback(
     async (serverUrlOverride?: string, tokenOverride?: string) => {
+      if (mutatingOrdersRef.current) return;
       const targetUrl = serverUrlOverride || bridgeSettings.serverUrl;
       const targetToken = tokenOverride || bridgeSettings.bridgeToken;
       if (!targetUrl || !targetToken || !navigator.onLine) return;
@@ -512,10 +558,21 @@ export default function App() {
         const res = await fetchBootstrapApi(targetUrl, targetToken);
         if (res.ok) {
           setIsOnline(true);
+          const activeMenuList =
+            res.products && res.products.length > 0 ? res.products : menu;
           if (res.orders) {
-            const visibleRemoteOrders = res.orders.filter(
-              (o) => !deletedOrderIdsRef.current.has(o.id)
-            );
+            const visibleRemoteOrders = res.orders
+              .filter((o) => !deletedOrderIdsRef.current.has(o.id))
+              .map((o) => ({
+                ...o,
+                items: o.items.map((it) => {
+                  if (it.category && it.category.toUpperCase() !== 'ITEMS') return it;
+                  const match = activeMenuList.find(
+                    (m) => m.name.trim().toLowerCase() === it.name.trim().toLowerCase()
+                  );
+                  return match ? { ...it, category: match.category } : it;
+                }),
+              }));
             if (hasBaselineSyncRef.current) {
               const incomingOnline = visibleRemoteOrders.filter(
                 (o) =>
@@ -560,12 +617,22 @@ export default function App() {
             } catch {}
           }
           if (res.printQueue) setPrintQueue(res.printQueue);
+          // Only adopt server printer names if no local printers have been chosen on this PC
           if (res.kitchenPrinterName || res.cashierPrinterName) {
-            setBridgeSettings((prev) => ({
-              ...prev,
-              kitchenPrinterName: res.kitchenPrinterName || prev.kitchenPrinterName,
-              cashierPrinterName: res.cashierPrinterName || prev.cashierPrinterName,
-            }));
+            setBridgeSettings((prev) => {
+              const hasLocalK = (prev.kitchenPrinters && prev.kitchenPrinters.length > 0) || Boolean(prev.kitchenPrinterName);
+              const hasLocalR = (prev.receiptPrinters && prev.receiptPrinters.length > 0) || Boolean(prev.cashierPrinterName);
+              if (hasLocalK && hasLocalR) return prev;
+              const nextK = hasLocalK ? prev.kitchenPrinters || [prev.kitchenPrinterName] : (res.kitchenPrinterName ? [res.kitchenPrinterName] : []);
+              const nextR = hasLocalR ? prev.receiptPrinters || [prev.cashierPrinterName] : (res.cashierPrinterName ? [res.cashierPrinterName] : []);
+              return {
+                ...prev,
+                kitchenPrinters: nextK,
+                receiptPrinters: nextR,
+                kitchenPrinterName: nextK[0] || '',
+                cashierPrinterName: nextR[0] || '',
+              };
+            });
           }
           setLastMenuSync(
             new Date().toLocaleTimeString('en-PK', {
@@ -639,13 +706,34 @@ export default function App() {
 
   const enqueuePrintJob = (order: PosOrder, kind: 'kot' | 'receipt') => {
     const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
-    const targetPrinter =
+    const enrichedOrder: PosOrder = {
+      ...order,
+      items: order.items.map((it) => {
+        if (it.category && it.category.toUpperCase() !== 'ITEMS') return it;
+        const found = menu.find(
+          (m) => m.name.trim().toLowerCase() === it.name.trim().toLowerCase()
+        );
+        return found ? { ...it, category: found.category } : it;
+      }),
+    };
+
+    const rolePrinters =
       kind === 'kot'
-        ? bridgeSettings.kitchenPrinterName || 'Default Kitchen Printer'
-        : bridgeSettings.cashierPrinterName || 'Default Cashier Printer';
+        ? bridgeSettings.kitchenPrinters?.length
+          ? bridgeSettings.kitchenPrinters
+          : bridgeSettings.kitchenPrinterName
+          ? [bridgeSettings.kitchenPrinterName]
+          : []
+        : bridgeSettings.receiptPrinters?.length
+        ? bridgeSettings.receiptPrinters
+        : bridgeSettings.cashierPrinterName
+        ? [bridgeSettings.cashierPrinterName]
+        : [];
+
+    const targetLabel = rolePrinters.length > 0 ? rolePrinters.join(', ') : 'Windows Default';
     const cashier = session?.username || 'CASHIER';
-    const lines = buildTicketLines(order, kind, bridgeSettings, cashier);
-    const html = buildThermalTicketHtml(order, kind, bridgeSettings, {
+    const lines = buildTicketLines(enrichedOrder, kind, bridgeSettings, cashier);
+    const html = buildThermalTicketHtml(enrichedOrder, kind, bridgeSettings, {
       cashierName: cashier,
       logoDataUrl: '__AGHA_LOGO__',
       paperWidthMm: bridgeSettings.paperWidthMm,
@@ -653,11 +741,11 @@ export default function App() {
 
     const job: PrintQueueJob = {
       id: Date.now() + Math.floor(Math.random() * 1000),
-      orderId: order.id,
-      orderNumber: order.orderNumber,
+      orderId: enrichedOrder.id,
+      orderNumber: enrichedOrder.orderNumber,
       kind,
-      source: order.source,
-      printerName: targetPrinter,
+      source: enrichedOrder.source,
+      printerName: targetLabel,
       status: bridgeSettings.autoPrintEnabled ? 'printed' : 'queued',
       lines,
       createdAt: now,
@@ -665,18 +753,18 @@ export default function App() {
     };
     setPrintQueue((prev) => [job, ...prev].slice(0, 50));
 
-    // If running inside Agha POS .EXE, print directly & silently on the Windows printer
+    // If running inside Agha POS .EXE, print directly & silently on EVERY active printer assigned to this role
     if (window.aghaDesktop?.printTicket) {
-      void window.aghaDesktop.printTicket({
-        kind,
-        printer_name:
-          kind === 'kot'
-            ? bridgeSettings.kitchenPrinterName
-            : bridgeSettings.cashierPrinterName,
-        paper_width_mm: bridgeSettings.paperWidthMm,
-        lines,
-        html,
-      });
+      const dispatchTargets = rolePrinters.length > 0 ? rolePrinters : [''];
+      for (const pName of dispatchTargets) {
+        void window.aghaDesktop.printTicket({
+          kind,
+          printer_name: pName || undefined,
+          paper_width_mm: bridgeSettings.paperWidthMm,
+          lines,
+          html,
+        });
+      }
     }
   };
 
@@ -929,6 +1017,7 @@ export default function App() {
     });
 
     if (bridgeSettings.serverUrl && bridgeSettings.bridgeToken && navigator.onLine) {
+      mutatingOrdersRef.current = true;
       try {
         const res = await remoteDeleteOrderApi(
           bridgeSettings.serverUrl,
@@ -954,6 +1043,8 @@ export default function App() {
             err instanceof Error ? err.message : 'network error'
           }).`,
         };
+      } finally {
+        mutatingOrdersRef.current = false;
       }
     }
     return { ok: true, message: 'Order permanently deleted from POS history.' };
@@ -967,6 +1058,7 @@ export default function App() {
     setPendingSyncQueue([]);
 
     if (bridgeSettings.serverUrl && bridgeSettings.bridgeToken && navigator.onLine) {
+      mutatingOrdersRef.current = true;
       try {
         const res = await remoteNightCloseApi(
           bridgeSettings.serverUrl,
@@ -994,6 +1086,8 @@ export default function App() {
             err instanceof Error ? err.message : 'network error'
           }).`,
         };
+      } finally {
+        mutatingOrdersRef.current = false;
       }
     }
     return {
@@ -1030,12 +1124,13 @@ export default function App() {
       items: [
         {
           name: 'Chicken Fajita Pizza',
+          category: 'Pizza',
           sizeName: 'Medium',
           qty: 1,
           unitPrice: 1050,
           lineTotal: 1050,
         },
-        { name: 'Koyla Special Chai', qty: 2, unitPrice: 120, lineTotal: 240 },
+        { name: 'Koyla Special Chai', category: 'Koyla Special Tea', qty: 2, unitPrice: 120, lineTotal: 240 },
       ],
       subtotal: 1290,
       discount: 0,
@@ -1355,9 +1450,22 @@ export default function App() {
                 <div className="font-display text-[13px] font-semibold text-slate-900 dark:text-zinc-100 truncate">
                   {session.username} · {session.role}
                 </div>
-                <div className="mt-0.5 text-[11.5px] text-slate-500 dark:text-zinc-400 truncate">
-                  {bridgeSettings.cashierPrinterName}
-                </div>
+                {(bridgeSettings.kitchenPrinters?.length || bridgeSettings.kitchenPrinterName) && (
+                  <div className="mt-0.5 text-[11px] text-slate-500 dark:text-zinc-400 truncate">
+                    KOT:{' '}
+                    {bridgeSettings.kitchenPrinters?.length
+                      ? bridgeSettings.kitchenPrinters.join(', ')
+                      : bridgeSettings.kitchenPrinterName}
+                  </div>
+                )}
+                {(bridgeSettings.receiptPrinters?.length || bridgeSettings.cashierPrinterName) && (
+                  <div className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
+                    Bill:{' '}
+                    {bridgeSettings.receiptPrinters?.length
+                      ? bridgeSettings.receiptPrinters.join(', ')
+                      : bridgeSettings.cashierPrinterName}
+                  </div>
+                )}
               </div>
 
               <button

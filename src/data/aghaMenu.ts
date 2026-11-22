@@ -211,8 +211,8 @@ export const INITIAL_ORDERS: PosOrder[] = [
     riderName: null,
     riderStatus: null,
     items: [
-      { name: 'Agha Special Pizza', sizeName: 'Large', qty: 1, unitPrice: 1550, lineTotal: 1550 },
-      { name: 'Cold Drink 1.5L', qty: 1, unitPrice: 240, lineTotal: 240 },
+      { name: 'Agha Special Pizza', category: 'Pizza', sizeName: 'Large', qty: 1, unitPrice: 1550, lineTotal: 1550 },
+      { name: 'Cold Drink 1.5L', category: 'Beverages', qty: 1, unitPrice: 240, lineTotal: 240 },
     ],
     subtotal: 1790,
     discount: 0,
@@ -236,8 +236,8 @@ export const INITIAL_ORDERS: PosOrder[] = [
     customerName: 'Table 3 Guests',
     customerPhone: '',
     items: [
-      { name: 'Zinger Burger', qty: 2, unitPrice: 450, lineTotal: 900 },
-      { name: 'Loaded Fries (Large)', qty: 1, unitPrice: 550, lineTotal: 550 },
+      { name: 'Zinger Burger', category: 'Sandwich & Burger', qty: 2, unitPrice: 450, lineTotal: 900 },
+      { name: 'Loaded Fries (Large)', category: 'Appetizers', qty: 1, unitPrice: 550, lineTotal: 550 },
     ],
     subtotal: 1450,
     discount: 0,
@@ -250,39 +250,20 @@ export const INITIAL_ORDERS: PosOrder[] = [
   },
 ];
 
-export const INITIAL_PRINT_QUEUE: PrintQueueJob[] = [
-  {
-    id: 501,
-    orderId: 101,
-    orderNumber: 'AGH-001',
-    kind: 'kot',
-    source: 'MOBILE_APP',
-    printerName: 'XP-80C Kitchen',
-    status: 'printed',
-    lines: [
-      { text: 'AGHA PIZZA & FOOD CENTRE', bold: true, size: 13 },
-      { text: 'KITCHEN ORDER TICKET', bold: true, size: 11 },
-      { text: '--------------------------------', bold: false },
-      { text: 'ORDER: AGH-001 · MOBILE APP', bold: true, size: 12 },
-      { text: 'DELIVERY · Bilal Ahmed', bold: true },
-      { text: '1 x Agha Special Pizza (Large)', bold: true, size: 11 },
-      { text: '1 x Cold Drink 1.5L', bold: true, size: 11 },
-    ],
-    createdAt: '2026-11-17 22:45:04',
-    completedAt: '2026-11-17 22:45:06',
-  },
-];
+export const INITIAL_PRINT_QUEUE: PrintQueueJob[] = [];
 
 export const DEFAULT_BRIDGE_SETTINGS: PrinterBridgeSettings = {
   serverUrl: 'https://agha.pizza',
   bridgeToken: '',
-  kitchenPrinterName: 'XP-80C Kitchen',
-  cashierPrinterName: 'XP-80C Counter',
+  kitchenPrinterName: '',
+  cashierPrinterName: '',
+  kitchenPrinters: [],
+  receiptPrinters: [],
   paperWidthMm: 80,
   pollIntervalSec: 2,
   autoPrintEnabled: true,
   restaurantName: 'AGHA PIZZA & FOOD CENTRE',
-  restaurantAddress: 'Main RCD Road, Hub Chowki, Balochistan',
-  restaurantPhone: '0318-0233348',
+  restaurantAddress: 'Main RCD Road, Near Lucky Medical, Hub',
+  restaurantPhone: '085-3371312 / 085-3371313',
   nightClearPassword: '',
 };
