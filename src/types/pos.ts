@@ -92,8 +92,10 @@ export interface PosOrder {
   riderId?: number | null;
   riderName?: string | null;
   riderStatus?: 'Assigned' | 'Accepted' | 'Out for Delivery' | 'Delivered' | null;
+  waiterName?: string | null;
   items: {
     name: string;
+    category?: string;
     sizeName?: string;
     qty: number;
     unitPrice: number;
@@ -148,6 +150,7 @@ declare global {
         kind: 'kot' | 'receipt';
         printer_name?: string;
         paper_width_mm?: number;
+        html?: string;
         lines: { text: string; bold?: boolean; size?: number }[];
       }) => Promise<{ ok: boolean; error?: string }>;
       getConfig: () => Promise<Partial<PrinterBridgeSettings>>;

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Check, Eye, Printer, Receipt, Search, Truck } from 'lucide-react';
+import { Check, Eye, Printer, Receipt, Search, Trash2, Truck } from 'lucide-react';
 import { OrderServiceType, PosOrder, RiderRecord } from '../types/pos';
 
 interface OrdersDispatchPanelProps {
@@ -10,6 +10,7 @@ interface OrdersDispatchPanelProps {
   onPreviewBill: (order: PosOrder) => void;
   onTakePayment: (orderId: number) => void;
   onUpdateStatus: (orderId: number, status: PosOrder['status']) => void;
+  onDeleteOrder?: (orderId: number) => Promise<{ ok: boolean; message: string } | void> | void;
   onOpenBills: () => void;
 }
 
@@ -21,10 +22,14 @@ export function OrdersDispatchPanel({
   onPreviewBill,
   onTakePayment,
   onUpdateStatus,
+  onDeleteOrder,
   onOpenBills,
 }: OrdersDispatchPanelProps) {
   const [filter, setFilter] = useState<'ALL' | 'ONLINE' | 'WAITER' | OrderServiceType>('ALL');
   const [search, setSearch] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const visibleOrders = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -76,6 +81,25 @@ export function OrdersDispatchPanel({
           <span>Open Bill &amp; Receipt Page</span>
         </button>
       </div>
+
+      {deleteNotice && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs font-medium ${
+            deleteNotice.ok
+              ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
+              : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
+          }`}
+        >
+          <span>{deleteNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setDeleteNotice(null)}
+            className="text-[11px] underline cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 surface-card p-5">
         <div>
@@ -312,6 +336,48 @@ export function OrdersDispatchPanel({
                   >
                     Mark Delivered
                   </button>
+                )}
+
+                {onDeleteOrder && (
+                  confirmDeleteId === order.id ? (
+                    <div className="inline-flex items-center gap-1.5 ml-auto">
+                      <button
+                        type="button"
+                        disabled={deletingId === order.id}
+                        onClick={async () => {
+                          setDeletingId(order.id);
+                          try {
+                            const res = await onDeleteOrder(order.id);
+                            setConfirmDeleteId(null);
+                            if (res && typeof res === 'object' && 'message' in res) {
+                              setDeleteNotice({ ok: res.ok, text: `${order.orderNumber}: ${res.message}` });
+                            }
+                          } finally {
+                            setDeletingId(null);
+                          }
+                        }}
+                        className="btn-primary btn-sm"
+                      >
+                        {deletingId === order.id ? 'Deleting...' : 'Confirm Delete'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="btn-secondary btn-sm"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteId(order.id)}
+                      className="btn-danger-outline btn-sm ml-auto"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>Delete</span>
+                    </button>
+                  )
                 )}
               </div>
             </article>

@@ -220,11 +220,11 @@ if ($action === 'menu') {
 }
 
 if ($action === 'bootstrap') {
-    $orders = $pdo->query("SELECT o.*,t.table_number,c.name customer_name,c.phone customer_phone,r.display_name rider_name,k.sent_at, CASE WHEN o.notes LIKE '[WHATSAPP]%' THEN 'WHATSAPP' WHEN o.waiter_id IS NOT NULL AND o.waiter_id > 0 THEN 'WAITER' WHEN o.cashier_id IS NOT NULL AND o.cashier_id > 0 THEN 'POS' ELSE 'WEB' END AS derived_source FROM ilayas_orders o LEFT JOIN ilayas_tables t ON t.id=o.table_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id LEFT JOIN ilayas_riders r ON r.id=o.rider_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=o.id WHERE o.status<>'Cancelled' ORDER BY o.id DESC LIMIT 100")->fetchAll();
+    $orders = $pdo->query("SELECT o.*,t.table_number,c.name customer_name,c.phone customer_phone,w.username waiter_name,r.display_name rider_name,k.sent_at, CASE WHEN o.notes LIKE '[WHATSAPP]%' THEN 'WHATSAPP' WHEN o.waiter_id IS NOT NULL AND o.waiter_id > 0 THEN 'WAITER' WHEN o.cashier_id IS NOT NULL AND o.cashier_id > 0 THEN 'POS' ELSE 'WEB' END AS derived_source FROM ilayas_orders o LEFT JOIN ilayas_tables t ON t.id=o.table_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id LEFT JOIN ilayas_admins w ON w.id=o.waiter_id LEFT JOIN ilayas_riders r ON r.id=o.rider_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=o.id WHERE o.status<>'Cancelled' ORDER BY o.id DESC LIMIT 100")->fetchAll();
     if ($orders) {
         $ids = array_map(static fn($o) => (int)$o['id'], $orders);
         $marks = implode(',', array_fill(0, count($ids), '?'));
-        $itemStmt = $pdo->prepare("SELECT order_id,item_name,size_name,quantity,unit_price,line_total,notes FROM ilayas_order_items WHERE order_id IN ($marks) ORDER BY id");
+        $itemStmt = $pdo->prepare("SELECT i.order_id,i.item_name,i.size_name,i.quantity,i.unit_price,i.line_total,i.notes,COALESCE(cat.name,'ITEMS') AS category_name FROM ilayas_order_items i LEFT JOIN ilayas_products p ON p.id=i.product_id LEFT JOIN ilayas_categories cat ON cat.id=p.category_id WHERE i.order_id IN ($marks) ORDER BY i.id");
         $itemStmt->execute($ids);
         $byOrder = [];
         foreach ($itemStmt->fetchAll() as $it) {
@@ -678,50 +678,76 @@ if ($action === 'delete_order') {
     if ($orderId < 1) $reply(['ok' => false, 'error' => 'Invalid order_id.'], 422);
     $pdo->beginTransaction();
     try {
-        $pdo->prepare("DELETE FROM ilayas_order_item_options WHERE order_item_id IN (SELECT id FROM ilayas_order_items WHERE order_id=?)")->execute([$orderId]);
-        $pdo->prepare("DELETE FROM ilayas_order_items WHERE order_id=?")->execute([$orderId]);
-        $pdo->prepare("DELETE FROM ilayas_kitchen_orders WHERE order_id=?")->execute([$orderId]);
-        $pdo->prepare("DELETE FROM ilayas_printer_queue WHERE order_id=?")->execute([$orderId]);
-        $pdo->prepare("DELETE FROM ilayas_payments WHERE order_id=?")->execute([$orderId]);
-        $pdo->prepare("DELETE FROM ilayas_receipts WHERE order_id=?")->execute([$orderId]);
-        $pdo->prepare("DELETE FROM ilayas_order_audit WHERE order_id=?")->execute([$orderId]);
-        $pdo->prepare("DELETE FROM ilayas_rider_locations WHERE order_id=?")->execute([$orderId]);
-        $pdo->prepare("DELETE FROM ilayas_orders WHERE id=?")->execute([$orderId]);
+        try { $pdo->exec('SET FOREIGN_KEY_CHECKS=0'); } catch (Throwable $ignore) {}
+        $safeChildSqls = [
+            "DELETE FROM ilayas_order_item_options WHERE order_item_id IN (SELECT id FROM ilayas_order_items WHERE order_id=?)",
+            "DELETE FROM ilayas_order_items WHERE order_id=?",
+            "DELETE FROM ilayas_kitchen_orders WHERE order_id=?",
+            "DELETE FROM ilayas_printer_queue WHERE order_id=?",
+            "DELETE FROM ilayas_payments WHERE order_id=?",
+            "DELETE FROM ilayas_receipts WHERE order_id=?",
+            "DELETE FROM ilayas_order_audit WHERE order_id=?",
+            "DELETE FROM ilayas_rider_locations WHERE order_id=?",
+        ];
+        foreach ($safeChildSqls as $sql) {
+            try {
+                $pdo->prepare($sql)->execute([$orderId]);
+            } catch (Throwable $ignore) {
+            }
+        }
+        $del = $pdo->prepare("DELETE FROM ilayas_orders WHERE id=?");
+        $del->execute([$orderId]);
+        $affected = $del->rowCount();
+        try { $pdo->exec('SET FOREIGN_KEY_CHECKS=1'); } catch (Throwable $ignore) {}
         $pdo->commit();
-        $reply(['ok' => true, 'deleted_id' => $orderId]);
+        $reply(['ok' => true, 'deleted_id' => $orderId, 'affected' => $affected]);
     } catch (Throwable $e) {
+        try { $pdo->exec('SET FOREIGN_KEY_CHECKS=1'); } catch (Throwable $ignore) {}
         if ($pdo->inTransaction()) $pdo->rollBack();
         $reply(['ok' => false, 'error' => 'Delete order failed: ' . $e->getMessage()], 500);
     }
 }
 
 if ($action === 'night_close') {
-    // Cleanly clears today's orders & print queue at night close while keeping customers, menu, and riders intact
-    $mode = (string)($input['mode'] ?? 'delete_today');
+    // Permanently deletes order history & print queue while keeping Customers, Menu, Riders, Tables & Staff 100% intact
+    $mode = (string)($input['mode'] ?? 'delete_all');
     $pdo->beginTransaction();
     try {
+        try { $pdo->exec('SET FOREIGN_KEY_CHECKS=0'); } catch (Throwable $ignore) {}
         if ($mode === 'delete_today') {
             $ids = $pdo->query("SELECT id FROM ilayas_orders WHERE DATE(created_at)=CURRENT_DATE")->fetchAll(PDO::FETCH_COLUMN);
-            if ($ids) {
-                $marks = implode(',', array_fill(0, count($ids), '?'));
-                $pdo->prepare("DELETE FROM ilayas_order_item_options WHERE order_item_id IN (SELECT id FROM ilayas_order_items WHERE order_id IN ($marks))")->execute($ids);
-                $pdo->prepare("DELETE FROM ilayas_order_items WHERE order_id IN ($marks)")->execute($ids);
-                $pdo->prepare("DELETE FROM ilayas_kitchen_orders WHERE order_id IN ($marks)")->execute($ids);
-                $pdo->prepare("DELETE FROM ilayas_printer_queue WHERE order_id IN ($marks)")->execute($ids);
-                $pdo->prepare("DELETE FROM ilayas_payments WHERE order_id IN ($marks)")->execute($ids);
-                $pdo->prepare("DELETE FROM ilayas_receipts WHERE order_id IN ($marks)")->execute($ids);
-                $pdo->prepare("DELETE FROM ilayas_order_audit WHERE order_id IN ($marks)")->execute($ids);
-                $pdo->prepare("DELETE FROM ilayas_rider_locations WHERE order_id IN ($marks)")->execute($ids);
-                $pdo->prepare("DELETE FROM ilayas_orders WHERE id IN ($marks)")->execute($ids);
-            }
-            $deletedCount = count($ids);
         } else {
-            $stmt = $pdo->exec("UPDATE ilayas_payments SET report_hidden_at=NOW() WHERE report_hidden_at IS NULL AND DATE(created_at)=CURRENT_DATE");
-            $deletedCount = (int)$stmt;
+            $ids = $pdo->query("SELECT id FROM ilayas_orders")->fetchAll(PDO::FETCH_COLUMN);
         }
+        if ($ids) {
+            $marks = implode(',', array_fill(0, count($ids), '?'));
+            $safeBatchSqls = [
+                "DELETE FROM ilayas_order_item_options WHERE order_item_id IN (SELECT id FROM ilayas_order_items WHERE order_id IN ($marks))",
+                "DELETE FROM ilayas_order_items WHERE order_id IN ($marks)",
+                "DELETE FROM ilayas_kitchen_orders WHERE order_id IN ($marks)",
+                "DELETE FROM ilayas_printer_queue WHERE order_id IN ($marks)",
+                "DELETE FROM ilayas_payments WHERE order_id IN ($marks)",
+                "DELETE FROM ilayas_receipts WHERE order_id IN ($marks)",
+                "DELETE FROM ilayas_order_audit WHERE order_id IN ($marks)",
+                "DELETE FROM ilayas_rider_locations WHERE order_id IN ($marks)",
+            ];
+            foreach ($safeBatchSqls as $sql) {
+                try {
+                    $pdo->prepare($sql)->execute($ids);
+                } catch (Throwable $ignore) {
+                }
+            }
+            $pdo->prepare("DELETE FROM ilayas_orders WHERE id IN ($marks)")->execute($ids);
+        }
+        if ($mode !== 'delete_today') {
+            try { $pdo->exec("DELETE FROM ilayas_printer_queue"); } catch (Throwable $ignore) {}
+        }
+        $deletedCount = count($ids);
+        try { $pdo->exec('SET FOREIGN_KEY_CHECKS=1'); } catch (Throwable $ignore) {}
         $pdo->commit();
-        $reply(['ok' => true, 'affected' => $deletedCount]);
+        $reply(['ok' => true, 'affected' => $deletedCount, 'mode' => $mode]);
     } catch (Throwable $e) {
+        try { $pdo->exec('SET FOREIGN_KEY_CHECKS=1'); } catch (Throwable $ignore) {}
         if ($pdo->inTransaction()) $pdo->rollBack();
         $reply(['ok' => false, 'error' => 'Night close failed: ' . $e->getMessage()], 500);
     }

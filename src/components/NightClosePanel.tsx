@@ -12,8 +12,8 @@ import { PosOrder } from '../types/pos';
 
 interface NightClosePanelProps {
   orders: PosOrder[];
-  onDeleteOrder: (orderId: number) => Promise<void> | void;
-  onNightClearOrders: () => Promise<void> | void;
+  onDeleteOrder: (orderId: number) => Promise<{ ok: boolean; message: string } | void> | void;
+  onNightClearOrders: () => Promise<{ ok: boolean; message: string } | void> | void;
 }
 
 export function NightClosePanel({
@@ -26,7 +26,7 @@ export function NightClosePanel({
   const [search, setSearch] = useState('');
   const [busy, setBusy] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
-  const [doneMsg, setDoneMsg] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const paidOrders = orders.filter((o) => o.paymentStatus === 'Paid');
   const paidSales = paidOrders.reduce((s, o) => s + o.grandTotal, 0);
@@ -63,9 +63,16 @@ export function NightClosePanel({
   const handleDeleteSingle = async (order: PosOrder) => {
     setDeletingId(order.id);
     try {
-      await onDeleteOrder(order.id);
+      const res = await onDeleteOrder(order.id);
       setConfirmDeleteId(null);
-      setDoneMsg(`Deleted order ${order.orderNumber} (Rs. ${order.grandTotal.toLocaleString()}) from report.`);
+      if (res && typeof res === 'object' && 'message' in res) {
+        setNotice({ ok: res.ok, text: `${order.orderNumber}: ${res.message}` });
+      } else {
+        setNotice({
+          ok: true,
+          text: `Permanently deleted order ${order.orderNumber} (Rs. ${order.grandTotal.toLocaleString()}).`,
+        });
+      }
     } finally {
       setDeletingId(null);
     }
@@ -74,11 +81,16 @@ export function NightClosePanel({
   const handleConfirmClear = async () => {
     setBusy(true);
     try {
-      await onNightClearOrders();
+      const res = await onNightClearOrders();
       setConfirmOpen(false);
-      setDoneMsg(
-        'Shift report cleared! All tonight’s orders & print queue were deleted cleanly. Saved Customers, Menu, and Riders remain intact.'
-      );
+      if (res && typeof res === 'object' && 'message' in res) {
+        setNotice({ ok: res.ok, text: res.message });
+      } else {
+        setNotice({
+          ok: true,
+          text: 'All order history & print queue permanently deleted! Saved Customers, Menu, and Riders remain intact.',
+        });
+      }
     } finally {
       setBusy(false);
     }
@@ -117,10 +129,20 @@ export function NightClosePanel({
         </div>
       </div>
 
-      {doneMsg && (
-        <div className="flex items-start gap-3 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-200">
-          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
-          <span>{doneMsg}</span>
+      {notice && (
+        <div
+          className={`flex items-start gap-3 rounded-xl border px-4 py-3 text-sm ${
+            notice.ok
+              ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-900 dark:text-emerald-200'
+              : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-950 dark:text-amber-200'
+          }`}
+        >
+          {notice.ok ? (
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
+          ) : (
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
+          )}
+          <span>{notice.text}</span>
         </div>
       )}
 
@@ -129,7 +151,7 @@ export function NightClosePanel({
           <div className="flex items-center gap-2.5 text-sm font-medium text-red-900 dark:text-red-200">
             <ShieldAlert className="h-4 w-4 shrink-0" strokeWidth={1.75} />
             <span>
-              Delete all {orders.length} orders (Rs. {grossSales.toLocaleString()}) from tonight&apos;s shift report?
+              Permanently delete ALL {orders.length} orders (Rs. {grossSales.toLocaleString()}) from POS &amp; agha.pizza history? This cannot be undone.
             </span>
           </div>
           <div className="flex items-center gap-2.5">
@@ -147,7 +169,7 @@ export function NightClosePanel({
               onClick={handleConfirmClear}
               className="btn-primary btn-md"
             >
-              {busy ? 'Deleting Orders...' : 'Yes, Delete Tonight’s Orders'}
+              {busy ? 'Deleting Permanently...' : 'Yes, Delete Permanently'}
             </button>
           </div>
         </div>
@@ -359,7 +381,7 @@ export function NightClosePanel({
           className="btn-danger-outline btn-lg"
         >
           <Trash2 className="h-4 w-4" strokeWidth={1.75} />
-          <span>Night Close · Delete All Today&apos;s Orders</span>
+          <span>Delete All Order History Permanently</span>
         </button>
       </section>
     </div>

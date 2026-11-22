@@ -390,9 +390,11 @@ export async function fetchBootstrapApi(
         riderId: o.rider_id ? Number(o.rider_id) : null,
         riderName: o.rider_name ? String(o.rider_name) : null,
         riderStatus: (o.rider_status as PosOrder['riderStatus']) || null,
+        waiterName: o.waiter_name ? String(o.waiter_name) : null,
         items: Array.isArray(o.items)
           ? (o.items as Record<string, unknown>[]).map((it) => ({
               name: String(it.item_name || it.name || 'Item'),
+              category: it.category_name ? String(it.category_name) : undefined,
               sizeName: it.size_name ? String(it.size_name) : undefined,
               qty: Number(it.quantity || it.qty || 1),
               unitPrice: Number(it.unit_price || 0),
@@ -629,17 +631,26 @@ export async function remoteUpdateStatusApi(
 
 export async function remoteNightCloseApi(
   serverUrl: string,
-  token: string
+  token: string,
+  mode: 'delete_all' | 'delete_today' = 'delete_all'
 ): Promise<{ ok: boolean; affected?: number; error?: string }> {
   if (!token.trim()) return { ok: false, error: 'Offline mode' };
   const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: buildHeaders(token),
-    body: JSON.stringify({ action: 'night_close', mode: 'delete_today' }),
-    signal: AbortSignal.timeout(7000),
+    body: JSON.stringify({ action: 'night_close', mode }),
+    signal: AbortSignal.timeout(10000),
   });
-  return res.json();
+  const { data, rawText } = await safeParseJsonResponse(res);
+  if (!data) {
+    return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+  }
+  return {
+    ok: Boolean(res.ok && data.ok),
+    affected: typeof data.affected === 'number' ? data.affected : Number(data.affected || 0),
+    error: data.error ? String(data.error) : undefined,
+  };
 }
 
 export async function remoteDeleteOrderApi(
@@ -653,9 +664,16 @@ export async function remoteDeleteOrderApi(
     method: 'POST',
     headers: buildHeaders(token),
     body: JSON.stringify({ action: 'delete_order', order_id: orderId }),
-    signal: AbortSignal.timeout(6000),
+    signal: AbortSignal.timeout(8000),
   });
-  return res.json();
+  const { data, rawText } = await safeParseJsonResponse(res);
+  if (!data) {
+    return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+  }
+  return {
+    ok: Boolean(res.ok && data.ok),
+    error: data.error ? String(data.error) : undefined,
+  };
 }
 
 export async function remoteCreateStaffApi(

@@ -62,52 +62,61 @@ async function printThermalLinesSilent(job) {
   const win = new BrowserWindow({
     show: false,
     width: 340,
-    height: 700,
+    height: 760,
     webPreferences: { offscreen: true }
   });
 
+  let logoDataUrl = '';
   const logoCandidates = [
     path.join(__dirname, '..', 'dist', 'assets', 'aistudio', 'agha-logo_58c90fc3.webp'),
     path.join(__dirname, 'icon.png')
   ];
-  let logoTag = '';
   for (const candidate of logoCandidates) {
     if (fs.existsSync(candidate)) {
       const ext = candidate.endsWith('.png') ? 'png' : 'webp';
       const b64 = fs.readFileSync(candidate).toString('base64');
-      logoTag =
-        '<img src="data:image/' +
-        ext +
-        ';base64,' +
-        b64 +
-        '" style="width:76px;height:76px;object-fit:contain;display:block;margin:0 auto 6px;" />';
+      logoDataUrl = 'data:image/' + ext + ';base64,' + b64;
       break;
     }
   }
 
-  const linesHtml = (job.lines || [])
-    .map((l) => {
-      const sz = l.size || 11;
-      const fw = l.bold ? '700' : '400';
-      return (
-        '<div style="font-size:' +
-        sz +
-        'px;font-weight:' +
-        fw +
-        ';margin:2px 0;white-space:pre-wrap;">' +
-        String(l.text || '').replace(/</g, '&lt;') +
-        '</div>'
-      );
-    })
-    .join('');
+  let html = '';
+  if (job.html && typeof job.html === 'string') {
+    html = logoDataUrl
+      ? job.html.replace(/__AGHA_LOGO__/g, logoDataUrl)
+      : job.html.replace(/<img[^>]*__AGHA_LOGO__[^>]*>/g, '');
+  } else {
+    const showLogo = job.kind !== 'kot' && logoDataUrl;
+    const logoTag = showLogo
+      ? '<img src="' +
+        logoDataUrl +
+        '" style="width:78px;height:78px;object-fit:contain;display:block;margin:0 auto 4px;" />'
+      : '';
 
-  const html =
-    '<!doctype html><html><body style="margin:0;padding:4mm;width:' +
-    (job.paper_width_mm || 80) +
-    'mm;font-family:Consolas,monospace;color:#000;background:#fff;">' +
-    logoTag +
-    linesHtml +
-    '</body></html>';
+    const linesHtml = (job.lines || [])
+      .map((l) => {
+        const sz = l.size || 11;
+        const fw = l.bold ? '700' : '400';
+        return (
+          '<div style="font-size:' +
+          sz +
+          'px;font-weight:' +
+          fw +
+          ';line-height:1.28;margin:1px 0;white-space:pre;">' +
+          String(l.text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;') +
+          '</div>'
+        );
+      })
+      .join('');
+
+    html =
+      '<!doctype html><html><body style="margin:0;padding:3.5mm 3mm 5mm;width:' +
+      (job.paper_width_mm || 80) +
+      'mm;font-family:Consolas,Courier New,monospace;color:#000;background:#fff;">' +
+      logoTag +
+      linesHtml +
+      '</body></html>';
+  }
 
   await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
   const targetPrinter =

@@ -54,6 +54,34 @@ export function formatKarachiOrderTime(raw?: string): string {
   return `${raw} PKT`;
 }
 
+export function formatKarachiReceiptStamp(raw?: string): string {
+  const now = new Date();
+  if (raw) {
+    const clean = raw.trim().replace('T', ' ');
+    const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2}))?/);
+    if (m) {
+      const [, y, mo, d, hhStr, mm, ss = '00'] = m;
+      const h24 = Number(hhStr);
+      const suffix = h24 >= 12 ? 'PM' : 'AM';
+      const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+      return `${d}/${mo}/${y} ${h12}:${mm}:${ss}${suffix}`;
+    }
+  }
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: KARACHI_TZ,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+  }).formatToParts(now);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+  const dayPeriod = get('dayPeriod').toUpperCase().replace(/\s+/g, '');
+  return `${get('day')}/${get('month')}/${get('year')} ${get('hour')}:${get('minute')}:${get('second')}${dayPeriod}`;
+}
+
 export function useKarachiClock() {
   const [now, setNow] = useState<Date>(() => new Date());
 

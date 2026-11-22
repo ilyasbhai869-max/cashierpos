@@ -1,26 +1,33 @@
 import { useMemo, useState } from 'react';
-import { Check, Eye, Printer, Receipt, Search } from 'lucide-react';
+import { Check, Eye, Printer, Receipt, Search, Trash2 } from 'lucide-react';
 import { PosOrder, PrinterBridgeSettings } from '../types/pos';
 import { ThermalBillCard } from './ThermalBillCard';
 
 interface BillsReceiptsPanelProps {
   orders: PosOrder[];
   settings: PrinterBridgeSettings;
+  cashierName?: string;
   onPrintOrder: (order: PosOrder, kind: 'kot' | 'receipt') => void;
   onTakePayment: (orderId: number) => void;
   onPreviewBill: (order: PosOrder) => void;
+  onDeleteOrder?: (orderId: number) => Promise<{ ok: boolean; message: string } | void> | void;
 }
 
 export function BillsReceiptsPanel({
   orders,
   settings,
+  cashierName,
   onPrintOrder,
   onTakePayment,
   onPreviewBill,
+  onDeleteOrder,
 }: BillsReceiptsPanelProps) {
   const [filter, setFilter] = useState<'ALL' | 'Paid' | 'Unpaid'>('ALL');
   const [search, setSearch] = useState('');
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(orders[0]?.id || null);
+  const [previewKind, setPreviewKind] = useState<'receipt' | 'kot'>('receipt');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
 
   const visibleBills = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -40,9 +47,11 @@ export function BillsReceiptsPanel({
 
   const handleBrowserPrint = () => {
     if (activeBill) {
-      onPrintOrder(activeBill, 'receipt');
+      onPrintOrder(activeBill, previewKind);
     }
-    window.print();
+    if (!window.aghaDesktop?.printTicket) {
+      window.print();
+    }
   };
 
   return (
@@ -198,6 +207,39 @@ export function BillsReceiptsPanel({
                                 <span>Pay</span>
                               </button>
                             )}
+                            {onDeleteOrder && (
+                              confirmDeleteId === bill.id ? (
+                                <button
+                                  type="button"
+                                  disabled={deletingId === bill.id}
+                                  onClick={async (e) => {
+                                    e.stopPropagation();
+                                    setDeletingId(bill.id);
+                                    try {
+                                      await onDeleteOrder(bill.id);
+                                      setConfirmDeleteId(null);
+                                    } finally {
+                                      setDeletingId(null);
+                                    }
+                                  }}
+                                  className="btn-primary btn-sm"
+                                >
+                                  {deletingId === bill.id ? '...' : 'Sure?'}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  title="Delete permanently"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmDeleteId(bill.id);
+                                  }}
+                                  className="btn-danger-outline btn-sm px-2"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                </button>
+                              )
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -213,9 +255,30 @@ export function BillsReceiptsPanel({
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-zinc-800 pb-3">
             <div className="flex items-center gap-2">
               <Receipt className="h-4 w-4 text-[#c8172c]" strokeWidth={1.75} />
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                80mm Customer Bill
-              </h2>
+              <div className="flex items-center rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900 p-0.5 text-[11px] font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setPreviewKind('receipt')}
+                  className={`rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                    previewKind === 'receipt'
+                      ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs'
+                      : 'text-slate-500 dark:text-zinc-400'
+                  }`}
+                >
+                  Receipt
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewKind('kot')}
+                  className={`rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                    previewKind === 'kot'
+                      ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs'
+                      : 'text-slate-500 dark:text-zinc-400'
+                  }`}
+                >
+                  KOT
+                </button>
+              </div>
             </div>
             <div className="flex items-center gap-1.5">
               <button
@@ -225,7 +288,7 @@ export function BillsReceiptsPanel({
                 className="btn-success btn-sm"
               >
                 <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>Preview Bill</span>
+                <span>Zoom</span>
               </button>
               <button
                 type="button"
@@ -234,14 +297,19 @@ export function BillsReceiptsPanel({
                 className="btn-primary btn-sm"
               >
                 <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>Print</span>
+                <span>Print {previewKind === 'kot' ? 'KOT' : 'Bill'}</span>
               </button>
             </div>
           </div>
 
           {activeBill ? (
             <div className="rounded-xl bg-slate-100/70 dark:bg-zinc-950/70 p-3">
-              <ThermalBillCard order={activeBill} settings={settings} />
+              <ThermalBillCard
+                order={activeBill}
+                settings={settings}
+                kind={previewKind}
+                cashierName={cashierName}
+              />
             </div>
           ) : (
             <div className="py-10 text-center text-xs text-slate-500">

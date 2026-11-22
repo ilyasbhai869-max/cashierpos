@@ -60,8 +60,9 @@ import { BillPreviewModal } from './components/BillPreviewModal';
 import { OnlineOrderToast, OnlineToastEntry } from './components/OnlineOrderToast';
 import {
   formatKarachiBillStamp,
-  formatKarachiOrderTime,
+  formatKarachiReceiptStamp,
 } from './utils/karachiTime';
+import { buildThermalTicketHtml } from './utils/thermalPrintHtml';
 import {
   OfflineSyncItem,
   readOfflineSyncQueue,
@@ -130,66 +131,113 @@ function readPersisted<T>(key: string, fallback: T): T {
 function buildTicketLines(
   order: PosOrder,
   kind: 'kot' | 'receipt',
-  settings: PrinterBridgeSettings
+  settings: PrinterBridgeSettings,
+  cashierName = 'CASHIER'
 ): { text: string; bold?: boolean; size?: number }[] {
-  const serviceLabel =
+  const tableLabel = order.tableNumber ? `Table ${order.tableNumber}` : 'Table 1';
+  const svcKot =
     order.serviceType === 'DINE_IN'
-      ? `DINE-IN${order.tableNumber ? ` · TABLE ${order.tableNumber}` : ''}`
+      ? 'DINE-IN'
       : order.serviceType === 'PICKUP'
       ? 'TAKEAWAY'
       : 'DELIVERY';
+  const svcRec =
+    order.serviceType === 'DINE_IN'
+      ? `Dine-In ${tableLabel}`
+      : order.serviceType === 'PICKUP'
+      ? 'Takeaway'
+      : 'Delivery';
+  const stamp = formatKarachiReceiptStamp(order.createdAt);
+  const nowStamp = formatKarachiReceiptStamp();
 
-  const lines: { text: string; bold?: boolean; size?: number }[] = [
-    { text: settings.restaurantName, bold: true, size: 13 },
-  ];
-  if (kind === 'receipt') {
-    lines.push({ text: settings.restaurantAddress, size: 9 });
-    lines.push({ text: settings.restaurantPhone, size: 9 });
+  if (kind === 'kot') {
+    const lines: { text: string; bold?: boolean; size?: number }[] = [
+      { text: '================ KOT ================', bold: true, size: 13 },
+      { text: svcKot, bold: true, size: 12 },
+      { text: '------------------------------------------' },
+      { text: `Order #        ${order.orderNumber}`, bold: true },
+      { text: `Cashier        ${cashierName.toUpperCase()}`, bold: true },
+    ];
+    if (order.serviceType === 'DINE_IN') {
+      lines.push({ text: `Table #        ${tableLabel}`, bold: true });
+    }
+    lines.push({ text: `Waiter         ${order.waiterName || 'Waiter'}`, bold: true });
+    lines.push({ text: `Persons        0`, bold: true });
+    lines.push({ text: `Service Type   ${svcKot}`, bold: true });
+    lines.push({ text: '..........................................' });
+    lines.push({ text: 'Item Name                              Qty', bold: true });
+    lines.push({ text: '------------------------------------------' });
+    for (const item of order.items) {
+      const label = `${item.name}${item.sizeName ? ` (${item.sizeName})` : ''}`.toUpperCase();
+      lines.push({
+        text: `${label}   x ${Number(item.qty || 1).toFixed(2)}`,
+        bold: true,
+        size: 11,
+      });
+      if (item.note || item.options) {
+        lines.push({ text: `  NOTE: ${[item.options, item.note].filter(Boolean).join(' · ')}`, bold: true });
+      }
+    }
+    if (order.notes) {
+      lines.push({ text: `NOTE: ${order.notes}`, bold: true });
+    }
+    lines.push({ text: '==========================================' });
+    lines.push({ text: `${nowStamp}   Print Count:${Math.max(1, order.kotPrintCount || 1)}`, size: 9 });
+    return lines;
   }
-  lines.push({ text: '--------------------------------' });
+
+  const totalQty = order.items.reduce((s, it) => s + Number(it.qty || 1), 0);
+  const lines: { text: string; bold?: boolean; size?: number }[] = [
+    { text: settings.restaurantAddress || 'Main RCD Road, Near Lucky Medical, Hub', size: 9 },
+    { text: settings.restaurantPhone || '085-3371312 / 085-3371313', size: 9 },
+    { text: 'Receipt', bold: true, size: 13 },
+    { text: '------------------------------------------' },
+    { text: `Receipt #     ${order.orderNumber}`, bold: true },
+    { text: `Date:         ${stamp}` },
+    { text: `Cashier:      ${cashierName.toUpperCase()}` },
+    { text: `Waiter:       ${order.waiterName || 'Waiter'}` },
+    { text: `Service Type: ${svcRec}` },
+    { text: `Customer:     ${(order.customerName || 'WALK-IN').toUpperCase()}` },
+  ];
+  if (order.customerPhone) lines.push({ text: `Phone:        ${order.customerPhone}` });
+  if (order.serviceType === 'DELIVERY' && order.deliveryAddress) {
+    lines.push({ text: `Address:      ${order.deliveryAddress}` });
+  }
+  lines.push({ text: '------------------------------------------' });
+  lines.push({ text: 'Item Name             Qty  Price    Amount', bold: true });
+  lines.push({ text: '------------------------------------------' });
+  for (const item of order.items) {
+    const label = `${item.name}${item.sizeName ? ` (${item.sizeName})` : ''}`.toUpperCase();
+    lines.push({
+      text: `${label}  ${item.qty} x ${Math.round(item.unitPrice)} = ${Math.round(item.lineTotal)}`,
+      bold: true,
+      size: 10,
+    });
+  }
+  lines.push({ text: '------------------------------------------' });
   lines.push({
-    text: kind === 'kot' ? 'KITCHEN ORDER TICKET' : 'CUSTOMER BILL',
+    text: `Total Items ${totalQty.toFixed(2)}     ${Number(order.subtotal || order.grandTotal).toFixed(2)}`,
+    bold: true,
+  });
+  if (order.discount > 0) {
+    lines.push({ text: `Discount             -${order.discount.toFixed(2)}` });
+  }
+  if (order.deliveryCharge > 0) {
+    lines.push({ text: `Delivery              ${order.deliveryCharge.toFixed(2)}` });
+  }
+  lines.push({
+    text: `Net Total             ${order.grandTotal.toFixed(2)}`,
     bold: true,
     size: 12,
   });
-  lines.push({ text: `ORDER: ${order.orderNumber} · ${order.source}`, bold: true, size: 11 });
-  lines.push({ text: `SERVICE: ${serviceLabel}`, bold: true });
-  lines.push({ text: `TIME: ${formatKarachiOrderTime(order.createdAt)}` });
-  if (order.customerName) lines.push({ text: `CUSTOMER: ${order.customerName}`, bold: true });
-  if (order.customerPhone) lines.push({ text: `PHONE: ${order.customerPhone}` });
-  if (order.serviceType === 'DELIVERY') {
-    lines.push({ text: `ADDRESS: ${order.deliveryAddress || '—'}`, bold: true });
-    if (order.riderName) lines.push({ text: `RIDER: ${order.riderName}`, bold: true });
-  }
-  lines.push({ text: '--------------------------------' });
-  for (const item of order.items) {
-    lines.push({
-      text: `${item.qty} x ${item.name}${item.sizeName ? ` (${item.sizeName})` : ''}`,
-      bold: true,
-      size: 11,
-    });
-    if (kind === 'receipt') {
-      lines.push({ text: `   Rs. ${item.lineTotal.toLocaleString()}` });
-    }
-  }
-  if (order.notes) {
-    lines.push({ text: `NOTE: ${order.notes}`, bold: true });
-  }
-  if (kind === 'receipt') {
-    lines.push({ text: '--------------------------------' });
-    if (order.discount > 0) {
-      lines.push({ text: `DISCOUNT: -Rs. ${order.discount.toLocaleString()}` });
-    }
-    if (order.deliveryCharge > 0) {
-      lines.push({ text: `DELIVERY: Rs. ${order.deliveryCharge.toLocaleString()}` });
-    }
-    lines.push({
-      text: `NET TOTAL: Rs. ${order.grandTotal.toLocaleString()}`,
-      bold: true,
-      size: 12,
-    });
-    lines.push({ text: 'THANK YOU · AGHA PIZZA', bold: true });
-  }
+  lines.push({ text: '------------------------------------------' });
+  lines.push({ text: 'THANK YOU AND COME AGAIN', bold: true });
+  lines.push({ text: 'https://agha.pizza', size: 9 });
+  lines.push({ text: 'Agha Jan (Manager) WhatsApp: 0307-2840520', size: 9 });
+  lines.push({ text: 'WhatsApp: 0313-1030365', size: 9 });
+  lines.push({ text: '------------------------------------------' });
+  lines.push({ text: `${nowStamp}          SiyanTech`, size: 9 });
+  lines.push({ text: `Print Count: ${Math.max(1, order.receiptPrintCount || 1)}       +923098386362`, size: 9 });
   return lines;
 }
 
@@ -209,9 +257,11 @@ export default function App() {
   const [menu, setMenu] = useState<MenuProduct[]>(() =>
     readPersisted('agha_pos_menu_v1', INITIAL_MENU)
   );
-  const [orders, setOrders] = useState<PosOrder[]>(() =>
-    readPersisted('agha_pos_orders_v1', INITIAL_ORDERS)
-  );
+  const [orders, setOrders] = useState<PosOrder[]>(() => {
+    const saved = readPersisted('agha_pos_orders_v1', INITIAL_ORDERS);
+    const deletedSet = new Set(readPersisted<number[]>('agha_pos_deleted_ids_v1', []));
+    return saved.filter((o) => !deletedSet.has(o.id));
+  });
   const [customers, setCustomers] = useState<CustomerRecord[]>(() =>
     readPersisted('agha_pos_customers_v1', INITIAL_CUSTOMERS)
   );
@@ -239,11 +289,23 @@ export default function App() {
   const [pendingSyncQueue, setPendingSyncQueue] = useState<OfflineSyncItem[]>(() =>
     readOfflineSyncQueue()
   );
+  const deletedOrderIdsRef = useRef<Set<number>>(
+    new Set(readPersisted<number[]>('agha_pos_deleted_ids_v1', []))
+  );
   const seenOrderIdsRef = useRef<Set<number>>(new Set(orders.map((o) => o.id)));
   const hasBaselineSyncRef = useRef(false);
   const menuDownloadedRef = useRef<boolean>(readPersisted('agha_pos_menu_downloaded_v1', false));
   const flushingQueueRef = useRef(false);
   const logoSrc = useCachedLogo();
+
+  const rememberDeletedOrderIds = useCallback((ids: number[]) => {
+    ids.forEach((id) => deletedOrderIdsRef.current.add(id));
+    const list = Array.from(deletedOrderIdsRef.current).slice(-500);
+    deletedOrderIdsRef.current = new Set(list);
+    try {
+      localStorage.setItem('agha_pos_deleted_ids_v1', JSON.stringify(list));
+    } catch {}
+  }, []);
 
   const enqueueOfflineAction = useCallback((action: OfflineSyncItem) => {
     setPendingSyncQueue((prev) => {
@@ -451,15 +513,18 @@ export default function App() {
         if (res.ok) {
           setIsOnline(true);
           if (res.orders) {
+            const visibleRemoteOrders = res.orders.filter(
+              (o) => !deletedOrderIdsRef.current.has(o.id)
+            );
             if (hasBaselineSyncRef.current) {
-              const incomingOnline = res.orders.filter(
+              const incomingOnline = visibleRemoteOrders.filter(
                 (o) =>
                   (o.source === 'WHATSAPP' || o.source === 'WEB' || o.source === 'MOBILE_APP') &&
                   !seenOrderIdsRef.current.has(o.id)
               );
               incomingOnline.slice(0, 3).forEach((o) => pushOnlineOrderToast(o));
             }
-            res.orders.forEach((o) => seenOrderIdsRef.current.add(o.id));
+            visibleRemoteOrders.forEach((o) => seenOrderIdsRef.current.add(o.id));
             hasBaselineSyncRef.current = true;
 
             const unsyncedCreateIds = new Set(
@@ -469,11 +534,13 @@ export default function App() {
             );
             if (unsyncedCreateIds.size > 0) {
               setOrders((prev) => {
-                const pendingLocalOrders = prev.filter((o) => unsyncedCreateIds.has(o.id));
-                return [...pendingLocalOrders, ...(res.orders || [])];
+                const pendingLocalOrders = prev.filter(
+                  (o) => unsyncedCreateIds.has(o.id) && !deletedOrderIdsRef.current.has(o.id)
+                );
+                return [...pendingLocalOrders, ...visibleRemoteOrders];
               });
             } else {
-              setOrders(res.orders);
+              setOrders(visibleRemoteOrders);
             }
           }
           if (res.customers) setCustomers(res.customers);
@@ -576,7 +643,13 @@ export default function App() {
       kind === 'kot'
         ? bridgeSettings.kitchenPrinterName || 'Default Kitchen Printer'
         : bridgeSettings.cashierPrinterName || 'Default Cashier Printer';
-    const lines = buildTicketLines(order, kind, bridgeSettings);
+    const cashier = session?.username || 'CASHIER';
+    const lines = buildTicketLines(order, kind, bridgeSettings, cashier);
+    const html = buildThermalTicketHtml(order, kind, bridgeSettings, {
+      cashierName: cashier,
+      logoDataUrl: '__AGHA_LOGO__',
+      paperWidthMm: bridgeSettings.paperWidthMm,
+    });
 
     const job: PrintQueueJob = {
       id: Date.now() + Math.floor(Math.random() * 1000),
@@ -602,6 +675,7 @@ export default function App() {
             : bridgeSettings.cashierPrinterName,
         paper_width_mm: bridgeSettings.paperWidthMm,
         lines,
+        html,
       });
     }
   };
@@ -682,6 +756,7 @@ export default function App() {
       riderStatus: riderObj ? 'Assigned' : null,
       items: payload.items.map((i) => ({
         name: i.name,
+        category: menu.find((m) => m.id === i.productId)?.category || 'ITEMS',
         sizeName: i.sizeName,
         qty: i.qty,
         unitPrice: i.unitPrice,
@@ -837,28 +912,95 @@ export default function App() {
     }
   };
 
-  const handleDeleteOrder = async (orderId: number) => {
+  const handleDeleteOrder = async (
+    orderId: number
+  ): Promise<{ ok: boolean; message: string }> => {
+    rememberDeletedOrderIds([orderId]);
     setOrders((prev) => prev.filter((o) => o.id !== orderId));
     setPrintQueue((prev) => prev.filter((j) => j.orderId !== orderId));
+    setPendingSyncQueue((prev) => {
+      const next = prev.filter((item) =>
+        item.type === 'create_order'
+          ? item.localOrderId !== orderId
+          : item.orderId !== orderId
+      );
+      writeOfflineSyncQueue(next);
+      return next;
+    });
+
     if (bridgeSettings.serverUrl && bridgeSettings.bridgeToken && navigator.onLine) {
       try {
-        await remoteDeleteOrderApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, orderId);
-      } catch {
-        // Removed locally cleanly
+        const res = await remoteDeleteOrderApi(
+          bridgeSettings.serverUrl,
+          bridgeSettings.bridgeToken,
+          orderId
+        );
+        if (res.ok) {
+          return {
+            ok: true,
+            message: 'Order permanently deleted from POS & agha.pizza MySQL database.',
+          };
+        }
+        return {
+          ok: false,
+          message: `Deleted from this POS, but agha.pizza returned: ${
+            res.error || 'Upload updated pos-desktop.php to delete permanently from MySQL.'
+          }`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message: `Deleted locally, but server request failed (${
+            err instanceof Error ? err.message : 'network error'
+          }).`,
+        };
       }
     }
+    return { ok: true, message: 'Order permanently deleted from POS history.' };
   };
 
-  const handleNightClearOrders = async () => {
+  const handleNightClearOrders = async (): Promise<{ ok: boolean; message: string }> => {
+    rememberDeletedOrderIds(orders.map((o) => o.id));
     setOrders([]);
     setPrintQueue([]);
-    if (bridgeSettings.serverUrl && bridgeSettings.bridgeToken) {
+    writeOfflineSyncQueue([]);
+    setPendingSyncQueue([]);
+
+    if (bridgeSettings.serverUrl && bridgeSettings.bridgeToken && navigator.onLine) {
       try {
-        await remoteNightCloseApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken);
-      } catch {
-        // Local state cleared cleanly
+        const res = await remoteNightCloseApi(
+          bridgeSettings.serverUrl,
+          bridgeSettings.bridgeToken,
+          'delete_all'
+        );
+        if (res.ok) {
+          return {
+            ok: true,
+            message:
+              'All order history & print queue permanently deleted from POS & agha.pizza MySQL database! Saved Customers, Menu, and Riders remain intact.',
+          };
+        }
+        return {
+          ok: false,
+          message: `Cleared locally on this POS, but agha.pizza returned: ${
+            res.error ||
+            'Upload updated pos-desktop.php to agha.pizza/admin/api/pos-desktop.php so MySQL deletes all order history permanently.'
+          }`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message: `Cleared locally, but agha.pizza could not be reached (${
+            err instanceof Error ? err.message : 'network error'
+          }).`,
+        };
       }
     }
+    return {
+      ok: true,
+      message:
+        'All local order history & print queue permanently cleared! Saved Customers, Menu, and Riders remain intact.',
+    };
   };
 
   const handleSimulateMobileOrder = () => {
@@ -1294,6 +1436,7 @@ export default function App() {
               onPreviewBill={(o) => setPreviewOrder(o)}
               onTakePayment={handleTakePayment}
               onUpdateStatus={handleUpdateStatus}
+              onDeleteOrder={handleDeleteOrder}
               onOpenBills={() => setActiveTab('bills')}
             />
           )}
@@ -1302,9 +1445,11 @@ export default function App() {
             <BillsReceiptsPanel
               orders={orders}
               settings={bridgeSettings}
+              cashierName={session.username}
               onPrintOrder={handlePrintOrder}
               onTakePayment={handleTakePayment}
               onPreviewBill={(o) => setPreviewOrder(o)}
+              onDeleteOrder={handleDeleteOrder}
             />
           )}
 
@@ -1373,6 +1518,7 @@ export default function App() {
       <BillPreviewModal
         order={previewOrder}
         settings={bridgeSettings}
+        cashierName={session.username}
         onClose={() => setPreviewOrder(null)}
         onPrintKot={(order) => handlePrintOrder(order, 'kot')}
         onPrintBill={(order) => handlePrintOrder(order, 'receipt')}
