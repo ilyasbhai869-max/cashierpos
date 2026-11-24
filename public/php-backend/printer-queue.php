@@ -32,6 +32,49 @@ $action = (string)($_POST['action'] ?? $_GET['action'] ?? $jsonBody['action'] ??
 $providedToken = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? $_POST['token'] ?? $jsonBody['token'] ?? ''));
 $bridgeToken = trim((string)setting('cashier_printer_bridge_token'));
 
+// Persistent monotonic order watermark cursor in ilayas_settings (ZERO time-based expiry: old orders are never swept up, new orders never expire)
+function agha_read_print_cursor(PDO $pdo): ?int {
+    try {
+        $st = $pdo->prepare("SELECT setting_value FROM ilayas_settings WHERE setting_key='auto_print_last_order_id' LIMIT 1");
+        $st->execute();
+        $val = $st->fetchColumn();
+        if ($val === false || $val === null || trim((string)$val) === '') {
+            return null;
+        }
+        return max(0, (int)$val);
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
+function agha_write_print_cursor(PDO $pdo, int $orderId): void {
+    $safeId = max(0, $orderId);
+    try {
+        $st = $pdo->prepare(
+            "INSERT INTO ilayas_settings(setting_key, setting_value) VALUES('auto_print_last_order_id', ?)
+             ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)"
+        );
+        $st->execute([(string)$safeId]);
+    } catch (Throwable $e) {
+        try {
+            $pdo->prepare("UPDATE ilayas_settings SET setting_value=? WHERE setting_key='auto_print_last_order_id'")
+                ->execute([(string)$safeId]);
+        } catch (Throwable $ignore) {
+        }
+    }
+}
+
+function agha_get_or_init_print_cursor(PDO $pdo): int {
+    $cursor = agha_read_print_cursor($pdo);
+    if ($cursor !== null) {
+        return $cursor;
+    }
+    // First-time baseline: start from current latest order ID so ZERO historical/old orders ever auto-print
+    $latestId = (int)$pdo->query("SELECT COALESCE(MAX(id), 0) FROM ilayas_orders")->fetchColumn();
+    agha_write_print_cursor($pdo, $latestId);
+    return $latestId;
+}
+
 // 1) PC Bridge, Website & Mobile App Auto-Print Endpoints (authenticated by X-Printer-Token)
 if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $providedToken)) {
     $pdo = db();
@@ -40,17 +83,33 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
         try {
             $autoPrintOn = trim((string)(function_exists('setting') ? setting('auto_print_enabled', '1') : '1'));
             if ($autoPrintOn !== '0') {
-                $pendingOnline = $pdo->query(
-                    "SELECT o.id FROM ilayas_orders o
-                     WHERE o.status='Pending'
-                       AND o.waiter_id IS NULL
-                       AND o.cashier_id IS NULL
-                       AND o.created_at >= DATE_SUB(NOW(), INTERVAL 2 HOUR)
-                       AND NOT EXISTS (SELECT 1 FROM ilayas_printer_queue q WHERE q.order_id = o.id)
-                     ORDER BY o.id ASC LIMIT 3"
-                )->fetchAll(PDO::FETCH_COLUMN);
-                foreach ($pendingOnline as $onlineOrderId) {
-                    agha_enqueue_order_print_jobs($pdo, (int)$onlineOrderId, 'both', 0);
+                // Monotonic cursor scan: ONLY inspect orders created strictly AFTER auto_print_last_order_id (no time expiry!)
+                $cursorId = agha_get_or_init_print_cursor($pdo);
+                $stmtNew = $pdo->prepare(
+                    "SELECT o.id, o.status, o.waiter_id, o.cashier_id
+                     FROM ilayas_orders o
+                     WHERE o.id > ?
+                     ORDER BY o.id ASC
+                     LIMIT 25"
+                );
+                $stmtNew->execute([$cursorId]);
+                $newOrders = $stmtNew->fetchAll();
+                $maxSeenId = $cursorId;
+                foreach ($newOrders as $ord) {
+                    $oid = (int)$ord['id'];
+                    if ($oid > $maxSeenId) {
+                        $maxSeenId = $oid;
+                    }
+                    // Only auto-enqueue new online website/app Pending orders (POS cashier & waiter orders handle their own printing)
+                    $isOnlinePending = ((string)$ord['status'] === 'Pending')
+                        && empty($ord['waiter_id'])
+                        && empty($ord['cashier_id']);
+                    if ($isOnlinePending) {
+                        agha_enqueue_order_print_jobs($pdo, $oid, 'both', 0, '', '', false);
+                    }
+                }
+                if ($maxSeenId > $cursorId) {
+                    agha_write_print_cursor($pdo, $maxSeenId);
                 }
             }
         } catch (Throwable $ignore) {
@@ -58,8 +117,16 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
 
         $pdo->beginTransaction();
         try {
-            $pdo->exec("UPDATE ilayas_printer_queue SET status='queued',claimed_at=NULL WHERE status='printing' AND claimed_at < DATE_SUB(NOW(),INTERVAL 3 MINUTE)");
-            $query = $pdo->query("SELECT * FROM ilayas_printer_queue WHERE status='queued' ORDER BY requested_at,id LIMIT 1 FOR UPDATE");
+            // Skip queued jobs whose parent order was deleted or cancelled
+            $pdo->exec(
+                "UPDATE ilayas_printer_queue q
+                 LEFT JOIN ilayas_orders o ON o.id = q.order_id
+                 SET q.status='failed', q.error_message='Skipped: order deleted or cancelled', q.completed_at=NOW()
+                 WHERE q.status='queued' AND (o.id IS NULL OR o.status='Cancelled')"
+            );
+
+            // Strict at-most-once claim: NEVER auto-requeue 'printing' jobs back to 'queued' (prevents phantom/duplicate old-order prints)
+            $query = $pdo->query("SELECT * FROM ilayas_printer_queue WHERE status='queued' ORDER BY id ASC LIMIT 1 FOR UPDATE");
             $job = $query->fetch();
             if (!$job) {
                 $pdo->commit();
@@ -79,6 +146,7 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
                     'id' => (int)$job['id'],
                     'kind' => $job['job_kind'],
                     'order_id' => (int)$job['order_id'],
+                    'requested_at' => (string)($job['requested_at'] ?? ''),
                     'printer_name' => trim((string)$job['printer_name']) ?: $defaultPrinter,
                     'paper_width_mm' => (int)$job['paper_width_mm'],
                     'logo_base64' => (string)($job['logo_base64'] ?? ''),
@@ -92,43 +160,55 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
     }
 
     if ($action === 'complete') {
-        $jobId = filter_input(INPUT_POST, 'job_id', FILTER_VALIDATE_INT) ?: 0;
-        $result = (string)($_POST['result'] ?? 'failed');
-        $printerName = trim((string)($_POST['printer_name'] ?? ''));
-        $errorText = substr(trim((string)($_POST['error'] ?? '')), 0, 1000);
+        $jobId = (int)($_POST['job_id'] ?? $_GET['job_id'] ?? $jsonBody['job_id'] ?? 0);
+        $result = (string)($_POST['result'] ?? $jsonBody['result'] ?? 'failed');
+        $printerName = trim((string)($_POST['printer_name'] ?? $jsonBody['printer_name'] ?? ''));
+        $errorText = substr(trim((string)($_POST['error'] ?? $jsonBody['error'] ?? '')), 0, 1000);
         if (!$jobId || !in_array($result, ['printed', 'failed'], true)) {
             $reply(['ok' => false, 'error' => 'Invalid print completion.'], 422);
         }
 
         $pdo->beginTransaction();
         try {
-            $query = $pdo->prepare("SELECT q.*,k.sent_at,o.status order_status FROM ilayas_printer_queue q JOIN ilayas_orders o ON o.id=q.order_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=q.order_id WHERE q.id=? AND q.status='printing' FOR UPDATE");
+            $query = $pdo->prepare("SELECT q.*,k.sent_at,o.status order_status FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=q.order_id WHERE q.id=? FOR UPDATE");
             $query->execute([$jobId]);
             $job = $query->fetch();
-            if (!$job) throw new RuntimeException('Print job is no longer active.');
+            if (!$job) throw new RuntimeException('Print job not found.');
+
+            // Idempotent ACK: if already finalized as printed, succeed cleanly
+            if ($job['status'] === 'printed') {
+                $pdo->commit();
+                $reply(['ok' => true, 'already_printed' => true]);
+            }
 
             if ($result === 'printed') {
                 $pdo->prepare("UPDATE ilayas_printer_queue SET status='printed',printer_name=?,error_message='',completed_at=NOW() WHERE id=?")
                     ->execute([$printerName ?: $job['printer_name'], $jobId]);
-                if ($job['job_kind'] === 'kot') {
+                if ($job['job_kind'] === 'kot' && !empty($job['order_id'])) {
                     if ($job['order_status'] === 'Pending') {
                         $pdo->prepare("UPDATE ilayas_orders SET status='Confirmed' WHERE id=? AND status='Pending'")
                             ->execute([(int)$job['order_id']]);
-                        $pdo->prepare("INSERT INTO ilayas_order_audit(order_id,actor_id,event_key) VALUES(?,?,'status_Confirmed')")
-                            ->execute([(int)$job['order_id'], (int)$job['requested_by']]);
+                        try {
+                            $pdo->prepare("INSERT INTO ilayas_order_audit(order_id,actor_id,event_key) VALUES(?,?,'status_Confirmed')")
+                                ->execute([(int)$job['order_id'], (int)$job['requested_by']]);
+                        } catch (Throwable $ignore) {}
                     }
                     if (!$job['sent_at']) {
                         $pdo->prepare("UPDATE ilayas_kitchen_orders SET status='New',sent_at=NOW() WHERE order_id=?")
                             ->execute([(int)$job['order_id']]);
-                        $pdo->prepare("INSERT INTO ilayas_order_audit(order_id,actor_id,event_key,details) VALUES(?,?,'kot_sent',?)")
-                            ->execute([(int)$job['order_id'], (int)$job['requested_by'], json_encode(['printer_name' => $printerName ?: $job['printer_name'], 'remote' => true], JSON_THROW_ON_ERROR)]);
+                        try {
+                            $pdo->prepare("INSERT INTO ilayas_order_audit(order_id,actor_id,event_key,details) VALUES(?,?,'kot_sent',?)")
+                                ->execute([(int)$job['order_id'], (int)$job['requested_by'], json_encode(['printer_name' => $printerName ?: $job['printer_name'], 'remote' => true], JSON_THROW_ON_ERROR)]);
+                        } catch (Throwable $ignore) {}
                     }
                     $event = 'kot_print';
                 } else {
                     $event = 'receipt_print';
                 }
-                $pdo->prepare('INSERT INTO ilayas_order_audit(order_id,actor_id,event_key,details) VALUES(?,?,?,?)')
-                    ->execute([(int)$job['order_id'], (int)$job['requested_by'], $event, json_encode(['printer_name' => $printerName ?: $job['printer_name'], 'remote' => true], JSON_THROW_ON_ERROR)]);
+                try {
+                    $pdo->prepare('INSERT INTO ilayas_order_audit(order_id,actor_id,event_key,details) VALUES(?,?,?,?)')
+                        ->execute([(int)$job['order_id'], (int)$job['requested_by'], $event, json_encode(['printer_name' => $printerName ?: $job['printer_name'], 'remote' => true], JSON_THROW_ON_ERROR)]);
+                } catch (Throwable $ignore) {}
             } else {
                 $pdo->prepare("UPDATE ilayas_printer_queue SET status='failed',error_message=?,completed_at=NOW() WHERE id=?")
                     ->execute([$errorText ?: 'Printer rejected the job.', $jobId]);
@@ -141,16 +221,32 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
         }
     }
 
-    if ($action === 'mobile_enqueue' || $action === 'waiter_enqueue') {
+    if ($action === 'clear_pending') {
+        $stmt = $pdo->prepare("UPDATE ilayas_printer_queue SET status='failed',error_message='Cleared by cashier',completed_at=NOW() WHERE status IN ('queued','printing')");
+        $stmt->execute();
+        $cleared = $stmt->rowCount();
+        $latestId = (int)$pdo->query("SELECT COALESCE(MAX(id), 0) FROM ilayas_orders")->fetchColumn();
+        agha_write_print_cursor($pdo, $latestId);
+        $reply(['ok' => true, 'cleared' => $cleared, 'cursor_order_id' => $latestId]);
+    }
+
+    if ($action === 'sync_cursor') {
+        $latestId = (int)$pdo->query("SELECT COALESCE(MAX(id), 0) FROM ilayas_orders")->fetchColumn();
+        agha_write_print_cursor($pdo, $latestId);
+        $reply(['ok' => true, 'cursor_order_id' => $latestId]);
+    }
+
+    if ($action === 'mobile_enqueue' || $action === 'waiter_enqueue' || $action === 'reprint') {
         $orderId = (int)($_POST['order_id'] ?? $_GET['order_id'] ?? $jsonBody['order_id'] ?? 0);
         $kind = (string)($_POST['kind'] ?? $_GET['kind'] ?? $jsonBody['kind'] ?? 'both');
         $waiterName = trim((string)($_POST['waiter_name'] ?? $jsonBody['waiter_name'] ?? ''));
         $customPayloadRaw = trim((string)($_POST['custom_payload'] ?? $jsonBody['custom_payload'] ?? ''));
         $actorId = (int)($_POST['waiter_id'] ?? $jsonBody['waiter_id'] ?? 0);
+        $forceDuplicate = ($action === 'reprint') || !empty($_POST['force']) || !empty($jsonBody['force']);
         if ($orderId < 1 || !in_array($kind, ['kot', 'receipt', 'both'], true)) {
             $reply(['ok' => false, 'error' => 'Invalid order_id or print kind.'], 422);
         }
-        $queuedIds = agha_enqueue_order_print_jobs($pdo, $orderId, $kind, $actorId, $waiterName, $customPayloadRaw);
+        $queuedIds = agha_enqueue_order_print_jobs($pdo, $orderId, $kind, $actorId, $waiterName, $customPayloadRaw, $forceDuplicate);
         $reply(['ok' => true, 'queued_ids' => $queuedIds, 'queue_id' => $queuedIds[0] ?? null]);
     }
 
@@ -166,7 +262,7 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
 
     if ($action === 'list') {
         $rows = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 40")->fetchAll();
-        $reply(['ok' => true, 'jobs' => $rows]);
+        $reply(['ok' => true, 'jobs' => $rows, 'cursor_order_id' => agha_read_print_cursor($pdo)]);
     }
 
     $reply(['ok' => false, 'error' => 'Unknown printer action.'], 422);
@@ -209,7 +305,8 @@ function agha_enqueue_order_print_jobs(
     string $kind,
     int $actorId,
     string $waiterOverride = '',
-    string $customPayloadRaw = ''
+    string $customPayloadRaw = '',
+    bool $allowDuplicate = false
 ): array {
     $oStmt = $pdo->prepare(
         "SELECT o.*, t.table_number, c.name customer_name, c.phone, w.username waiter_name, rd.display_name rider_name
@@ -256,12 +353,25 @@ function agha_enqueue_order_print_jobs(
 
     $ids = [];
     $targets = $kind === 'both' ? ['kot', 'receipt'] : [$kind];
+    $dupCheck = $pdo->prepare(
+        "SELECT id FROM ilayas_printer_queue WHERE order_id=? AND job_kind=? AND status IN ('queued','printing','printed') LIMIT 1"
+    );
     $ins = $pdo->prepare(
         "INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status)
          VALUES(?,?,?,?,?,80,'queued')"
     );
 
     foreach ($targets as $t) {
+        // Idempotency guard: prevent double-enqueuing the same order + ticket kind unless explicitly forced (reprint)
+        if (!$allowDuplicate) {
+            $dupCheck->execute([$orderId, $t]);
+            $existingId = $dupCheck->fetchColumn();
+            if ($existingId !== false) {
+                $ids[] = (int)$existingId;
+                continue;
+            }
+        }
+
         $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM ilayas_printer_queue WHERE order_id=? AND job_kind=?");
         $cntStmt->execute([$orderId, $t]);
         $printCount = (int)$cntStmt->fetchColumn() + 1;

@@ -12,20 +12,16 @@ import { PosOrder } from '../types/pos';
 
 interface NightClosePanelProps {
   orders: PosOrder[];
-  onDeleteOrder: (orderId: number) => Promise<{ ok: boolean; message: string } | void> | void;
   onNightClearOrders: () => Promise<{ ok: boolean; message: string } | void> | void;
 }
 
 export function NightClosePanel({
   orders,
-  onDeleteOrder,
   onNightClearOrders,
 }: NightClosePanelProps) {
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [search, setSearch] = useState('');
   const [busy, setBusy] = useState(false);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const paidOrders = orders.filter((o) => o.paymentStatus === 'Paid');
@@ -42,9 +38,9 @@ export function NightClosePanel({
     });
     return {
       pos: sum(orders.filter((o) => o.source === 'POS')),
+      waiter: sum(orders.filter((o) => o.source === 'WAITER')),
       whatsapp: sum(orders.filter((o) => o.source === 'WHATSAPP')),
       online: sum(orders.filter((o) => o.source === 'WEB' || o.source === 'MOBILE_APP')),
-      waiter: sum(orders.filter((o) => o.source === 'WAITER')),
     };
   }, [orders]);
 
@@ -59,24 +55,6 @@ export function NightClosePanel({
         o.source.toLowerCase().includes(q)
     );
   }, [orders, search]);
-
-  const handleDeleteSingle = async (order: PosOrder) => {
-    setDeletingId(order.id);
-    try {
-      const res = await onDeleteOrder(order.id);
-      setConfirmDeleteId(null);
-      if (res && typeof res === 'object' && 'message' in res) {
-        setNotice({ ok: res.ok, text: `${order.orderNumber}: ${res.message}` });
-      } else {
-        setNotice({
-          ok: true,
-          text: `Permanently deleted order ${order.orderNumber} (Rs. ${order.grandTotal.toLocaleString()}).`,
-        });
-      }
-    } finally {
-      setDeletingId(null);
-    }
-  };
 
   const handleConfirmClear = async () => {
     setBusy(true);
@@ -104,7 +82,7 @@ export function NightClosePanel({
             Shift Report &amp; Night Close
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
-            Review shift sales, export/print Z-Report PDF, delete individual orders, or reset tonight&apos;s shift data.
+            Review complete shift sales, print Z-Report PDF, and close the shift with End-of-Night full clear.
           </p>
         </div>
 
@@ -169,7 +147,7 @@ export function NightClosePanel({
               onClick={handleConfirmClear}
               className="btn-primary btn-md"
             >
-              {busy ? 'Deleting Permanently...' : 'Yes, Delete Permanently'}
+              {busy ? 'Deleting Permanently...' : 'Yes, Delete All Orders'}
             </button>
           </div>
         </div>
@@ -206,14 +184,15 @@ export function NightClosePanel({
         <div>
           <div className="text-xs text-slate-500 dark:text-zinc-400">Channel Split</div>
           <div className="mt-1.5 space-y-0.5 text-xs font-mono text-slate-700 dark:text-zinc-300 tabular-nums">
-            <div>POS: Rs. {channels.pos.total.toLocaleString()} ({channels.pos.count})</div>
+            <div>POS Counter: Rs. {channels.pos.total.toLocaleString()} ({channels.pos.count})</div>
+            <div>Waiter App: Rs. {channels.waiter.total.toLocaleString()} ({channels.waiter.count})</div>
             <div>WhatsApp: Rs. {channels.whatsapp.total.toLocaleString()} ({channels.whatsapp.count})</div>
-            <div>Online: Rs. {channels.online.total.toLocaleString()} · Waiter: {channels.waiter.count}</div>
+            <div>Online (Web/App): Rs. {channels.online.total.toLocaleString()} ({channels.online.count})</div>
           </div>
         </div>
       </div>
 
-      {/* Orders Report Table with Individual Delete Option */}
+      {/* Read-only Shift Orders Ledger (Anti-Fraud: No Single-Order Delete in Night Close) */}
       <section className="surface-card p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-3">
           <div className="flex items-center gap-2">
@@ -223,7 +202,7 @@ export function NightClosePanel({
                 Shift Orders Ledger
               </h2>
               <p className="text-xs text-slate-500 dark:text-zinc-400">
-                Delete any test/cancelled order individually or clear the entire shift below.
+                Locked audit list for cash verification. Single-order deletion is disabled to protect shift cash integrity.
               </p>
             </div>
           </div>
@@ -252,8 +231,7 @@ export function NightClosePanel({
                 <th className="py-2 pr-3">Customer</th>
                 <th className="py-2 pr-3">Type</th>
                 <th className="py-2 pr-3">Payment</th>
-                <th className="py-2 pr-3 text-right">Amount</th>
-                <th className="py-2 text-right">Delete</th>
+                <th className="py-2 text-right">Amount</th>
               </tr>
             </thead>
             <tbody>
@@ -272,6 +250,8 @@ export function NightClosePanel({
                           ? 'font-semibold text-emerald-700 dark:text-emerald-400'
                           : order.source === 'WAITER'
                           ? 'font-semibold text-blue-700 dark:text-blue-400'
+                          : order.source === 'WEB' || order.source === 'MOBILE_APP'
+                          ? 'font-semibold text-[#c8172c] dark:text-red-400'
                           : 'text-slate-600 dark:text-zinc-400'
                       }
                     >
@@ -282,8 +262,8 @@ export function NightClosePanel({
                         : order.source === 'MOBILE_APP'
                         ? 'Mobile App'
                         : order.source === 'WAITER'
-                        ? 'Waiter'
-                        : 'POS'}
+                        ? 'Waiter App'
+                        : 'POS Counter'}
                     </span>
                   </td>
                   <td className="py-2.5 pr-3">
@@ -314,44 +294,14 @@ export function NightClosePanel({
                       {order.paymentStatus}
                     </span>
                   </td>
-                  <td className="py-2.5 pr-3 text-right font-mono font-semibold text-slate-900 dark:text-zinc-100 tabular-nums">
+                  <td className="py-2.5 text-right font-mono font-semibold text-slate-900 dark:text-zinc-100 tabular-nums">
                     Rs. {order.grandTotal.toLocaleString()}
-                  </td>
-                  <td className="py-2.5 text-right">
-                    {confirmDeleteId === order.id ? (
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={deletingId === order.id}
-                          onClick={() => void handleDeleteSingle(order)}
-                          className="btn-primary btn-sm"
-                        >
-                          {deletingId === order.id ? 'Deleting...' : 'Confirm'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          className="btn-secondary btn-sm"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(order.id)}
-                        className="btn-danger-outline btn-sm"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        <span>Delete</span>
-                      </button>
-                    )}
                   </td>
                 </tr>
               ))}
               {filteredOrders.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="py-8 text-center text-slate-500 dark:text-zinc-400">
+                  <td colSpan={6} className="py-8 text-center text-slate-500 dark:text-zinc-400">
                     No orders recorded in this shift report.
                   </td>
                 </tr>

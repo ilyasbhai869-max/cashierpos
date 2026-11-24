@@ -11,6 +11,7 @@ interface OrdersDispatchPanelProps {
   onTakePayment: (orderId: number) => void;
   onUpdateStatus: (orderId: number, status: PosOrder['status']) => void;
   onDeleteOrder?: (orderId: number) => Promise<{ ok: boolean; message: string } | void> | void;
+  onDeleteAllOrders?: () => Promise<{ ok: boolean; message: string } | void> | void;
   onOpenBills: () => void;
 }
 
@@ -23,12 +24,15 @@ export function OrdersDispatchPanel({
   onTakePayment,
   onUpdateStatus,
   onDeleteOrder,
+  onDeleteAllOrders,
   onOpenBills,
 }: OrdersDispatchPanelProps) {
-  const [filter, setFilter] = useState<'ALL' | 'ONLINE' | 'WAITER' | OrderServiceType>('ALL');
+  const [filter, setFilter] = useState<'ALL' | 'POS' | 'ONLINE' | 'WAITER' | OrderServiceType>('ALL');
   const [search, setSearch] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [deletingAll, setDeletingAll] = useState(false);
   const [deleteNotice, setDeleteNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const visibleOrders = useMemo(() => {
@@ -37,8 +41,10 @@ export function OrdersDispatchPanel({
       const typeOk =
         filter === 'ALL'
           ? true
+          : filter === 'POS'
+          ? o.source === 'POS'
           : filter === 'ONLINE'
-          ? o.source === 'WEB' || o.source === 'MOBILE_APP'
+          ? o.source === 'WEB' || o.source === 'MOBILE_APP' || o.source === 'WHATSAPP'
           : filter === 'WAITER'
           ? o.source === 'WAITER'
           : o.serviceType === filter;
@@ -54,8 +60,9 @@ export function OrdersDispatchPanel({
   const paidSales = orders
     .filter((o) => o.paymentStatus === 'Paid')
     .reduce((sum, o) => sum + o.grandTotal, 0);
+  const posCount = orders.filter((o) => o.source === 'POS').length;
   const onlineCount = orders.filter(
-    (o) => o.source === 'WEB' || o.source === 'MOBILE_APP'
+    (o) => o.source === 'WEB' || o.source === 'MOBILE_APP' || o.source === 'WHATSAPP'
   ).length;
   const waiterCount = orders.filter((o) => o.source === 'WAITER').length;
   const deliveryCount = orders.filter((o) => o.serviceType === 'DELIVERY').length;
@@ -68,19 +75,69 @@ export function OrdersDispatchPanel({
             Live Orders Queue
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
-            Auto-syncs every 8s · Website (<span className="font-mono">agha.pizza</span>), Waiter App, Mobile App, and Counter tickets auto-print KOT &amp; Customer Bill.
+            Smart live sync · Counter (POS), Waiter App, WhatsApp, and Website (<span className="font-mono">agha.pizza</span>) orders.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenBills}
-          className="btn-secondary btn-md"
-        >
-          <Receipt className="h-[15px] w-[15px]" strokeWidth={1.75} />
-          <span>Open Bill &amp; Receipt Page</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenBills}
+            className="btn-secondary btn-md"
+          >
+            <Receipt className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            <span>Open Bill &amp; Receipt</span>
+          </button>
+          {onDeleteAllOrders && (
+            <button
+              type="button"
+              disabled={orders.length === 0 || deletingAll}
+              onClick={() => setConfirmDeleteAll(true)}
+              className="btn-danger-outline btn-md"
+            >
+              <Trash2 className="h-[15px] w-[15px]" strokeWidth={1.75} />
+              <span>Delete All Orders</span>
+            </button>
+          )}
+        </div>
       </div>
+
+      {confirmDeleteAll && onDeleteAllOrders && (
+        <div className="rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 p-4 flex flex-wrap items-center justify-between gap-3">
+          <span className="text-xs sm:text-sm font-medium text-red-900 dark:text-red-200">
+            Permanently delete ALL {orders.length} orders from POS &amp; agha.pizza? Customers, Menu &amp; Riders stay safe.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={deletingAll}
+              onClick={() => setConfirmDeleteAll(false)}
+              className="btn-secondary btn-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={deletingAll}
+              onClick={async () => {
+                setDeletingAll(true);
+                try {
+                  const res = await onDeleteAllOrders();
+                  setConfirmDeleteAll(false);
+                  if (res && typeof res === 'object' && 'message' in res) {
+                    setDeleteNotice({ ok: res.ok, text: res.message });
+                  }
+                } finally {
+                  setDeletingAll(false);
+                }
+              }}
+              className="btn-primary btn-sm"
+            >
+              {deletingAll ? 'Deleting All...' : 'Confirm Delete All'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {deleteNotice && (
         <div
@@ -132,12 +189,13 @@ export function OrdersDispatchPanel({
         <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900 p-1">
           {([
             ['ALL', 'All'],
-            ['ONLINE', `Online (${onlineCount})`],
+            ['POS', `Counter (${posCount})`],
             ['WAITER', `Waiter (${waiterCount})`],
+            ['ONLINE', `Online (${onlineCount})`],
             ['DINE_IN', 'Dine-in'],
             ['PICKUP', 'Takeaway'],
             ['DELIVERY', 'Delivery'],
-          ] as ['ALL' | 'ONLINE' | 'WAITER' | OrderServiceType, string][]).map(([id, label]) => (
+          ] as ['ALL' | 'POS' | 'ONLINE' | 'WAITER' | OrderServiceType, string][]).map(([id, label]) => (
             <button
               key={id}
               type="button"

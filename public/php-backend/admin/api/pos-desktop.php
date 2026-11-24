@@ -177,18 +177,21 @@ $aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin): arra
 
 $aghaEnsure40Tables = static function (PDO $pdo): array {
     try {
-        $existing = $pdo->query("SELECT table_number FROM ilayas_tables")->fetchAll(PDO::FETCH_COLUMN);
-        $have = [];
-        foreach ($existing as $tn) {
-            $have[trim((string)$tn)] = true;
-        }
-        $insTbl = $pdo->prepare("INSERT INTO ilayas_tables (table_number, capacity) VALUES (?, 4)");
-        for ($n = 1; $n <= 40; $n++) {
-            $key = (string)$n;
-            if (!isset($have[$key])) {
-                try {
-                    $insTbl->execute([$key]);
-                } catch (Throwable $ignore) {
+        $existingCount = (int)$pdo->query("SELECT COUNT(*) FROM ilayas_tables")->fetchColumn();
+        if ($existingCount < 40) {
+            $existing = $pdo->query("SELECT table_number FROM ilayas_tables")->fetchAll(PDO::FETCH_COLUMN);
+            $have = [];
+            foreach ($existing as $tn) {
+                $have[trim((string)$tn)] = true;
+            }
+            $insTbl = $pdo->prepare("INSERT INTO ilayas_tables (table_number, capacity) VALUES (?, 4)");
+            for ($n = 1; $n <= 40; $n++) {
+                $key = (string)$n;
+                if (!isset($have[$key])) {
+                    try {
+                        $insTbl->execute([$key]);
+                    } catch (Throwable $ignore) {
+                    }
                 }
             }
         }
@@ -200,6 +203,66 @@ $aghaEnsure40Tables = static function (PDO $pdo): array {
         }
         return $fallback;
     }
+};
+
+$aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 80): array {
+    $safeLimit = max(10, min(150, $limit));
+    $orders = $pdo->query(
+        "SELECT o.*,t.table_number,c.name customer_name,c.phone customer_phone,w.username waiter_name,r.display_name rider_name,k.sent_at,
+                CASE
+                  WHEN o.waiter_id IS NOT NULL AND o.waiter_id > 0 THEN 'WAITER'
+                  WHEN o.cashier_id IS NOT NULL AND o.cashier_id > 0 THEN 'POS'
+                  WHEN o.notes LIKE '[WHATSAPP]%' THEN 'WHATSAPP'
+                  ELSE 'WEB'
+                END AS derived_source
+         FROM ilayas_orders o
+         LEFT JOIN ilayas_tables t ON t.id=o.table_id
+         LEFT JOIN ilayas_customers c ON c.id=o.customer_id
+         LEFT JOIN ilayas_admins w ON w.id=o.waiter_id
+         LEFT JOIN ilayas_riders r ON r.id=o.rider_id
+         LEFT JOIN ilayas_kitchen_orders k ON k.order_id=o.id
+         WHERE o.status<>'Cancelled'
+         ORDER BY o.id DESC
+         LIMIT {$safeLimit}"
+    )->fetchAll();
+    if ($orders) {
+        $ids = array_map(static fn($o) => (int)$o['id'], $orders);
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $itemStmt = $pdo->prepare("SELECT i.order_id,i.item_name,i.size_name,i.quantity,i.unit_price,i.line_total,i.notes,COALESCE(cat.name,'ITEMS') AS category_name FROM ilayas_order_items i LEFT JOIN ilayas_products p ON p.id=i.product_id LEFT JOIN ilayas_categories cat ON cat.id=p.category_id WHERE i.order_id IN ($marks) ORDER BY i.id");
+        $itemStmt->execute($ids);
+        $byOrder = [];
+        foreach ($itemStmt->fetchAll() as $it) {
+            $byOrder[(int)$it['order_id']][] = $it;
+        }
+        foreach ($orders as &$ord) {
+            $ord['items'] = $byOrder[(int)$ord['id']] ?? [];
+            // Always prioritize authoritative waiter_id / cashier_id so Cashier & Waiter orders NEVER show up under Mobile App
+            if (!empty($ord['waiter_id']) && (int)$ord['waiter_id'] > 0) {
+                $ord['source'] = 'WAITER';
+            } elseif (!empty($ord['cashier_id']) && (int)$ord['cashier_id'] > 0) {
+                $ord['source'] = 'POS';
+            } elseif (stripos((string)($ord['notes'] ?? ''), '[WHATSAPP]') === 0) {
+                $ord['source'] = 'WHATSAPP';
+            } else {
+                $rawSrc = strtoupper(trim((string)($ord['source'] ?? '')));
+                if ($rawSrc === '' || $rawSrc === 'UNKNOWN') {
+                    $ord['source'] = $ord['derived_source'] ?? 'WEB';
+                } elseif (strpos($rawSrc, 'WAITER') !== false) {
+                    $ord['source'] = 'WAITER';
+                } elseif (strpos($rawSrc, 'POS') !== false || strpos($rawSrc, 'CASHIER') !== false || strpos($rawSrc, 'COUNTER') !== false) {
+                    $ord['source'] = 'POS';
+                } elseif (strpos($rawSrc, 'WHATSAPP') !== false) {
+                    $ord['source'] = 'WHATSAPP';
+                } elseif (strpos($rawSrc, 'MOBILE') !== false || strpos($rawSrc, 'APP') !== false) {
+                    $ord['source'] = 'MOBILE_APP';
+                } else {
+                    $ord['source'] = 'WEB';
+                }
+            }
+        }
+        unset($ord);
+    }
+    return $orders;
 };
 
 if ($action === 'tables') {
@@ -219,27 +282,23 @@ if ($action === 'menu') {
     ]);
 }
 
-if ($action === 'bootstrap') {
-    $orders = $pdo->query("SELECT o.*,t.table_number,c.name customer_name,c.phone customer_phone,w.username waiter_name,r.display_name rider_name,k.sent_at, CASE WHEN o.notes LIKE '[WHATSAPP]%' THEN 'WHATSAPP' WHEN o.waiter_id IS NOT NULL AND o.waiter_id > 0 THEN 'WAITER' WHEN o.cashier_id IS NOT NULL AND o.cashier_id > 0 THEN 'POS' ELSE 'WEB' END AS derived_source FROM ilayas_orders o LEFT JOIN ilayas_tables t ON t.id=o.table_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id LEFT JOIN ilayas_admins w ON w.id=o.waiter_id LEFT JOIN ilayas_riders r ON r.id=o.rider_id LEFT JOIN ilayas_kitchen_orders k ON k.order_id=o.id WHERE o.status<>'Cancelled' ORDER BY o.id DESC LIMIT 100")->fetchAll();
-    if ($orders) {
-        $ids = array_map(static fn($o) => (int)$o['id'], $orders);
-        $marks = implode(',', array_fill(0, count($ids), '?'));
-        $itemStmt = $pdo->prepare("SELECT i.order_id,i.item_name,i.size_name,i.quantity,i.unit_price,i.line_total,i.notes,COALESCE(cat.name,'ITEMS') AS category_name FROM ilayas_order_items i LEFT JOIN ilayas_products p ON p.id=i.product_id LEFT JOIN ilayas_categories cat ON cat.id=p.category_id WHERE i.order_id IN ($marks) ORDER BY i.id");
-        $itemStmt->execute($ids);
-        $byOrder = [];
-        foreach ($itemStmt->fetchAll() as $it) {
-            $byOrder[(int)$it['order_id']][] = $it;
-        }
-        foreach ($orders as &$ord) {
-            $ord['items'] = $byOrder[(int)$ord['id']] ?? [];
-            if (empty($ord['source'])) {
-                $ord['source'] = $ord['derived_source'] ?? 'WEB';
-            }
-        }
-        unset($ord);
-    }
+// Ultra-fast lightweight polling endpoint (does NOT query menu, customers, tables, or staff so agha.pizza stays blazing fast)
+if ($action === 'live_orders') {
+    $orders = $aghaFetchRecentOrders($pdo, 70);
+    $queue = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 20")->fetchAll();
+    $reply([
+        'ok' => true,
+        'orders' => $orders,
+        'printer_queue' => $queue,
+    ]);
+}
 
-    $customers = $pdo->query("SELECT c.id,c.name,c.phone,COUNT(DISTINCT o.id) total_orders,MAX(o.created_at) last_order_at,(SELECT recent.delivery_address FROM ilayas_orders recent WHERE recent.customer_id=c.id AND recent.order_type='DELIVERY' AND recent.delivery_address IS NOT NULL AND recent.delivery_address<>'' ORDER BY recent.created_at DESC LIMIT 1) last_address FROM ilayas_customers c LEFT JOIN ilayas_orders o ON o.customer_id=c.id GROUP BY c.id ORDER BY last_order_at DESC LIMIT 200")->fetchAll();
+if ($action === 'bootstrap') {
+    $skipMenu = !empty($_GET['skip_menu']) || !empty($input['skip_menu']);
+    $orders = $aghaFetchRecentOrders($pdo, 80);
+
+    // Fast customers query without slow per-row correlated subquery
+    $customers = $pdo->query("SELECT c.id,c.name,c.phone,COUNT(o.id) total_orders,MAX(o.created_at) last_order_at,MAX(CASE WHEN o.order_type='DELIVERY' AND o.delivery_address IS NOT NULL AND o.delivery_address<>'' THEN o.delivery_address ELSE NULL END) last_address FROM ilayas_customers c LEFT JOIN ilayas_orders o ON o.customer_id=c.id GROUP BY c.id ORDER BY last_order_at DESC LIMIT 150")->fetchAll();
     $riders = $pdo->query("SELECT r.id,r.display_name AS name,r.active FROM ilayas_riders r JOIN ilayas_admins a ON a.id=r.admin_id WHERE r.active=1 AND a.active=1 ORDER BY r.display_name")->fetchAll();
     $staffRows = [];
     try {
@@ -247,19 +306,28 @@ if ($action === 'bootstrap') {
     } catch (Throwable $e) {
     }
     $categories = [];
+    $products = [];
+    if (!$skipMenu) {
+        try {
+            $categories = $pdo->query("SELECT id,name,slug FROM ilayas_categories WHERE active=1 ORDER BY sort_order,name")->fetchAll();
+        } catch (Throwable $e) {
+        }
+        $products = $aghaLoadMenuProducts($pdo);
+    }
+    $tables = $aghaEnsure40Tables($pdo);
+    $queue = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 25")->fetchAll();
+    $riderLocations = [];
     try {
-        $categories = $pdo->query("SELECT id,name,slug FROM ilayas_categories WHERE active=1 ORDER BY sort_order,name")->fetchAll();
+        $riderLocations = $pdo->query("SELECT l.rider_id,l.order_id,l.latitude,l.longitude,l.recorded_at,r.display_name AS rider_name,o.order_number FROM ilayas_rider_locations l INNER JOIN (SELECT rider_id, MAX(recorded_at) AS max_ts FROM ilayas_rider_locations GROUP BY rider_id) latest ON latest.rider_id=l.rider_id AND latest.max_ts=l.recorded_at LEFT JOIN ilayas_riders r ON r.id=l.rider_id LEFT JOIN ilayas_orders o ON o.id=l.order_id ORDER BY l.recorded_at DESC LIMIT 50")->fetchAll();
     } catch (Throwable $e) {
     }
-    $products = $aghaLoadMenuProducts($pdo);
-    $tables = $aghaEnsure40Tables($pdo);
-    $queue = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.job_payload,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 30")->fetchAll();
 
     $reply([
         'ok' => true,
         'orders' => $orders,
         'customers' => $customers,
         'riders' => $riders,
+        'rider_locations' => $riderLocations,
         'staff' => $staffRows,
         'categories' => $categories,
         'tables' => $tables,
@@ -314,7 +382,8 @@ if ($action === 'create_order') {
     $deliveryCharge = $type === 'DELIVERY' ? max(0.0, (float)($input['delivery_charge'] ?? 0)) : 0.0;
     $paidNow = !empty($input['paid_now']);
     $items = is_array($input['items'] ?? null) ? $input['items'] : [];
-    $autoPrint = $isWhatsApp ? !empty($input['auto_print']) : (!isset($input['auto_print']) || !empty($input['auto_print']));
+    // POS counter orders already print locally on the PC — only enqueue remote print jobs when explicitly requested for Waiter/Mobile/Remote clients
+    $autoPrint = !empty($input['auto_print']) && ($waiterId > 0 || !empty($input['remote_print']));
     if (!$items) $reply(['ok' => false, 'error' => 'Order must include at least one item.'], 422);
 
     $rawNotes = trim((string)($input['notes'] ?? ''));
@@ -634,17 +703,36 @@ if ($action === 'rider_update_status') {
     $reply(['ok' => true]);
 }
 
+if ($action === 'rider_locations') {
+    $rows = [];
+    try {
+        $rows = $pdo->query("SELECT l.rider_id,l.order_id,l.latitude,l.longitude,l.recorded_at,r.display_name AS rider_name,o.order_number FROM ilayas_rider_locations l INNER JOIN (SELECT rider_id, MAX(recorded_at) AS max_ts FROM ilayas_rider_locations GROUP BY rider_id) latest ON latest.rider_id=l.rider_id AND latest.max_ts=l.recorded_at LEFT JOIN ilayas_riders r ON r.id=l.rider_id LEFT JOIN ilayas_orders o ON o.id=l.order_id ORDER BY l.recorded_at DESC LIMIT 50")->fetchAll();
+    } catch (Throwable $e) {
+    }
+    $reply(['ok' => true, 'locations' => $rows]);
+}
+
 if ($action === 'rider_location') {
     $riderId = (int)($input['rider_id'] ?? 0);
-    $orderId = (int)($input['order_id'] ?? 0);
+    $adminId = (int)($input['admin_id'] ?? 0);
+    if ($riderId <= 0 && $adminId > 0) {
+        $rQ = $pdo->prepare('SELECT id FROM ilayas_riders WHERE admin_id=? LIMIT 1');
+        $rQ->execute([$adminId]);
+        $riderId = (int)$rQ->fetchColumn();
+    }
+    $orderId = max(0, (int)($input['order_id'] ?? 0));
     $lat = (float)($input['latitude'] ?? 0);
     $lng = (float)($input['longitude'] ?? 0);
-    if ($riderId < 1 || $orderId < 1 || abs($lat) > 90 || abs($lng) > 180) {
+    if ($riderId < 1 || abs($lat) > 90 || abs($lng) > 180 || ($lat == 0.0 && $lng == 0.0)) {
         $reply(['ok' => false, 'error' => 'Invalid rider GPS coordinates.'], 422);
+    }
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS ilayas_rider_locations (rider_id INT NOT NULL, order_id INT NOT NULL DEFAULT 0, latitude DECIMAL(10,7) NOT NULL, longitude DECIMAL(10,7) NOT NULL, recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (rider_id, order_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    } catch (Throwable $e) {
     }
     $pdo->prepare('INSERT INTO ilayas_rider_locations(rider_id,order_id,latitude,longitude) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE latitude=VALUES(latitude),longitude=VALUES(longitude),recorded_at=CURRENT_TIMESTAMP')
         ->execute([$riderId, $orderId, $lat, $lng]);
-    $reply(['ok' => true]);
+    $reply(['ok' => true, 'rider_id' => $riderId, 'order_id' => $orderId]);
 }
 
 if ($action === 'assign_rider') {
@@ -709,7 +797,7 @@ if ($action === 'delete_order') {
     }
 }
 
-if ($action === 'night_close') {
+if ($action === 'night_close' || $action === 'delete_all_orders' || $action === 'clear_orders') {
     // Instant permanent wipe of order history & print queue while keeping Customers, Menu, Riders, Tables & Staff 100% intact
     $mode = (string)($input['mode'] ?? 'delete_all');
     @set_time_limit(120);
@@ -759,6 +847,12 @@ if ($action === 'night_close') {
                 }
             }
         }
+
+        try {
+            $latestOrdId = (int)$pdo->query("SELECT COALESCE(MAX(id), 0) FROM ilayas_orders")->fetchColumn();
+            $pdo->prepare("INSERT INTO ilayas_settings(setting_key, setting_value) VALUES('auto_print_last_order_id', ?) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)")
+                ->execute([(string)$latestOrdId]);
+        } catch (Throwable $ignore) {}
 
         try { $pdo->exec('SET FOREIGN_KEY_CHECKS=1'); } catch (Throwable $ignore) {}
         $reply(['ok' => true, 'affected' => $deletedCount, 'mode' => $mode]);

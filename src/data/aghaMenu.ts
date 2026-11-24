@@ -260,7 +260,7 @@ export const DEFAULT_BRIDGE_SETTINGS: PrinterBridgeSettings = {
   kitchenPrinters: [],
   receiptPrinters: [],
   paperWidthMm: 80,
-  pollIntervalSec: 2,
+  pollIntervalSec: 4,
   autoPrintEnabled: true,
   restaurantName: 'AGHA PIZZA & FOOD CENTRE',
   restaurantAddress: 'Main RCD Road, Near Lucky Medical, Hub',

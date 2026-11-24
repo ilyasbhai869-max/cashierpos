@@ -28,6 +28,7 @@ export function BillsReceiptsPanel({
   const [previewKind, setPreviewKind] = useState<'receipt' | 'kot'>('receipt');
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const visibleBills = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -64,6 +65,25 @@ export function BillsReceiptsPanel({
           Dedicated cashier billing &amp; thermal invoice console with Agha Pizza logo, print counter, and direct printer dispatch.
         </p>
       </div>
+
+      {deleteNotice && (
+        <div
+          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs font-medium ${
+            deleteNotice.ok
+              ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
+              : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
+          }`}
+        >
+          <span>{deleteNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setDeleteNotice(null)}
+            className="text-[11px] underline cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_360px]">
         <section className="surface-card p-6 space-y-4">
@@ -209,27 +229,42 @@ export function BillsReceiptsPanel({
                             )}
                             {onDeleteOrder && (
                               confirmDeleteId === bill.id ? (
-                                <button
-                                  type="button"
-                                  disabled={deletingId === bill.id}
-                                  onClick={async (e) => {
-                                    e.stopPropagation();
-                                    setDeletingId(bill.id);
-                                    try {
-                                      await onDeleteOrder(bill.id);
+                                <div className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={deletingId === bill.id}
+                                    onClick={async (e) => {
+                                      e.stopPropagation();
+                                      setDeletingId(bill.id);
+                                      try {
+                                        const res = await onDeleteOrder(bill.id);
+                                        setConfirmDeleteId(null);
+                                        if (res && typeof res === 'object' && 'message' in res) {
+                                          setDeleteNotice({ ok: res.ok, text: `${bill.orderNumber}: ${res.message}` });
+                                        }
+                                      } finally {
+                                        setDeletingId(null);
+                                      }
+                                    }}
+                                    className="btn-primary btn-sm"
+                                  >
+                                    {deletingId === bill.id ? '...' : 'Confirm'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
                                       setConfirmDeleteId(null);
-                                    } finally {
-                                      setDeletingId(null);
-                                    }
-                                  }}
-                                  className="btn-primary btn-sm"
-                                >
-                                  {deletingId === bill.id ? '...' : 'Sure?'}
-                                </button>
+                                    }}
+                                    className="btn-secondary btn-sm"
+                                  >
+                                    No
+                                  </button>
+                                </div>
                               ) : (
                                 <button
                                   type="button"
-                                  title="Delete permanently"
+                                  title="Delete order permanently"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     setConfirmDeleteId(bill.id);

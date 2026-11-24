@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
-  Clock,
+  ChefHat,
   Coffee,
   CupSoda,
   Eye,
@@ -18,6 +18,7 @@ import {
   Trash2,
   UserCheck,
   UtensilsCrossed,
+  X,
 } from 'lucide-react';
 import { AGHA_TABLES } from '../data/aghaMenu';
 import {
@@ -29,8 +30,12 @@ import {
   PrinterBridgeSettings,
   RiderRecord,
 } from '../types/pos';
-import { resolveCachedProductImageUrl, useCachedLogo } from '../utils/imageCache';
-import { formatKarachiBillStamp, useKarachiClock } from '../utils/karachiTime';
+import {
+  getCachedProductImageSync,
+  resolveCachedProductImageUrl,
+  useCachedLogo,
+} from '../utils/imageCache';
+import { formatKarachiBillStamp } from '../utils/karachiTime';
 import { BillPreviewModal } from './BillPreviewModal';
 
 function getCategoryIcon(cat: string) {
@@ -60,35 +65,38 @@ function ProductCardImage({
   category: string;
   eager: boolean;
 }) {
+  const initialCached = getCachedProductImageSync(src);
   const [stage, setStage] = useState<'primary' | 'fallback' | 'logo'>(() =>
     src ? 'primary' : fallbackSrc ? 'fallback' : 'logo'
   );
-  const [cachedPrimarySrc, setCachedPrimarySrc] = useState<string | undefined>(src);
-  const [loaded, setLoaded] = useState(false);
+  const [cachedPrimarySrc, setCachedPrimarySrc] = useState<string | undefined>(
+    initialCached || src
+  );
+  const [loaded, setLoaded] = useState<boolean>(() => Boolean(initialCached));
 
   useEffect(() => {
     let active = true;
-    let objectUrlToRevoke: string | null = null;
+    const syncHit = getCachedProductImageSync(src);
+    setStage(src ? 'primary' : fallbackSrc ? 'fallback' : 'logo');
+    if (syncHit) {
+      setCachedPrimarySrc(syncHit);
+      setLoaded(true);
+      return;
+    }
     setCachedPrimarySrc(src);
+    setLoaded(false);
     if (src) {
       void resolveCachedProductImageUrl(src).then((resolved) => {
-        if (!active) {
-          if (resolved && resolved.startsWith('blob:')) URL.revokeObjectURL(resolved);
-          return;
-        }
-        if (resolved) {
-          if (resolved.startsWith('blob:')) objectUrlToRevoke = resolved;
+        if (active && resolved) {
           setCachedPrimarySrc(resolved);
         }
       });
     }
     return () => {
       active = false;
-      if (objectUrlToRevoke) URL.revokeObjectURL(objectUrlToRevoke);
     };
-  }, [src]);
+  }, [src, fallbackSrc]);
 
-  // Reset image load state when product image URL updates (e.g. Refresh Products & Images)
   const resolvedSrc =
     stage === 'primary' && cachedPrimarySrc
       ? cachedPrimarySrc
@@ -105,17 +113,16 @@ function ProductCardImage({
   const CatIcon = getCategoryIcon(category);
 
   return (
-    <div className="relative aspect-[4/3] w-full overflow-hidden bg-slate-100 dark:bg-zinc-900 border-b border-slate-200/70 dark:border-zinc-800">
+    <div className="relative flex h-44 sm:h-48 w-full items-center justify-center overflow-hidden bg-white dark:bg-zinc-950 border-b border-slate-200/70 dark:border-zinc-800 p-2">
       {!loaded && (
         <div
           aria-hidden="true"
-          className="absolute inset-0 flex items-center justify-center bg-slate-100 dark:bg-zinc-900 animate-pulse"
+          className="absolute inset-0 flex items-center justify-center bg-slate-50 dark:bg-zinc-900"
         >
           <CatIcon className="h-6 w-6 text-slate-300 dark:text-zinc-700" strokeWidth={1.5} />
         </div>
       )}
       <img
-        key={resolvedSrc}
         src={resolvedSrc}
         alt={alt}
         loading={eager ? 'eager' : 'lazy'}
@@ -132,12 +139,10 @@ function ProductCardImage({
             setLoaded(true);
           }
         }}
-        className={`h-full w-full transition-all duration-300 ${
+        className={`max-h-full max-w-full h-full w-full object-contain transition-opacity duration-200 ${
           loaded ? 'opacity-100' : 'opacity-0'
         } ${
-          isSvgOrLogo
-            ? 'object-contain p-5 bg-white dark:bg-zinc-900/90'
-            : 'object-cover group-hover:scale-[1.03]'
+          isSvgOrLogo ? 'p-4' : 'rounded-md group-hover:scale-[1.03] transition-transform duration-200'
         }`}
       />
     </div>
@@ -168,9 +173,10 @@ interface PosTerminalPanelProps {
     deliveryCharge: number;
     notes: string;
     paidNow: boolean;
-    autoPrint: boolean;
+    printMode: 'kot' | 'receipt' | 'both' | 'none';
     items: CartItem[];
-  }) => void;
+  }) => PosOrder;
+  onSettleAndPrintBill?: (orderId: number) => void;
 }
 
 export function PosTerminalPanel({
@@ -187,6 +193,7 @@ export function PosTerminalPanel({
   lastSyncedLabel,
   menuSyncNotice,
   onCreateOrder,
+  onSettleAndPrintBill,
 }: PosTerminalPanelProps) {
   const [category, setCategory] = useState('All');
   const [search, setSearch] = useState('');
@@ -205,11 +212,10 @@ export function PosTerminalPanel({
   const [discount, setDiscount] = useState(0);
   const [deliveryCharge, setDeliveryCharge] = useState(100);
   const [notes, setNotes] = useState('');
-  const [autoPrint, setAutoPrint] = useState(true);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [lastKotOrder, setLastKotOrder] = useState<PosOrder | null>(null);
   const cachedLogo = useCachedLogo();
-  const karachiClock = useKarachiClock();
 
   const categoryList = useMemo(() => {
     const counts = new Map<string, number>();
@@ -306,16 +312,30 @@ export function PosTerminalPanel({
   const safeDelivery = serviceType === 'DELIVERY' ? Math.max(0, deliveryCharge) : 0;
   const grandTotal = Math.max(0, subtotal - safeDiscount) + safeDelivery;
 
-  const handleSubmitOrder = () => {
+  const resetCartForm = () => {
+    setCart([]);
+    setDiscount(0);
+    setNotes('');
+    setCustomerPhone('');
+    setCustomerName('');
+    setDeliveryAddress('');
+    setRiderId('');
+    onClearPrefill?.();
+  };
+
+  const submitOrderWithMode = (mode: 'kot' | 'receipt') => {
     if (!cart.length) {
-      setFeedback('Add at least one menu item before creating the order.');
+      setFeedback('Add at least one menu item first.');
+      setTimeout(() => setFeedback(null), 2600);
       return;
     }
     if (serviceType === 'DELIVERY' && !deliveryAddress.trim()) {
       setFeedback('Enter or pick up a delivery address first.');
+      setTimeout(() => setFeedback(null), 2600);
       return;
     }
-    onCreateOrder({
+
+    const created = onCreateOrder({
       serviceType,
       tableNumber: serviceType === 'DINE_IN' ? tableNumber : undefined,
       customerName: customerName.trim() || 'Walk-in Customer',
@@ -325,25 +345,36 @@ export function PosTerminalPanel({
       discount: safeDiscount,
       deliveryCharge: safeDelivery,
       notes: notes.trim(),
-      paidNow: false,
-      autoPrint,
+      paidNow: mode === 'receipt',
+      printMode: mode,
       items: cart,
     });
-    setCart([]);
-    setDiscount(0);
-    setNotes('');
-    setCustomerPhone('');
-    setCustomerName('');
-    setDeliveryAddress('');
-    setRiderId('');
-    onClearPrefill?.();
-    setFeedback(
-      !isOnline
-        ? 'Bill saved offline & queued to auto-sync to agha.pizza DB when internet returns.'
-        : autoPrint
-        ? 'Order saved and sent to PC Auto-Print Queue (KOT + Customer Bill).'
-        : 'Order saved to Cashier Queue.'
-    );
+
+    resetCartForm();
+
+    if (mode === 'kot') {
+      setLastKotOrder(created);
+      setFeedback(
+        !isOnline
+          ? `KOT sent & order ${created.orderNumber} saved offline (will sync to DB when online).`
+          : `KOT printed & order ${created.orderNumber} saved in DB. Click Print Bill when customer pays.`
+      );
+    } else {
+      setLastKotOrder(null);
+      setFeedback(
+        !isOnline
+          ? `Bill printed & saved offline (${created.orderNumber}).`
+          : `Paid & 80mm Customer Bill printed (${created.orderNumber}).`
+      );
+    }
+    setTimeout(() => setFeedback(null), 3800);
+  };
+
+  const handleSettleLastKot = () => {
+    if (!lastKotOrder) return;
+    onSettleAndPrintBill?.(lastKotOrder.id);
+    setFeedback(`Order ${lastKotOrder.orderNumber} marked Paid & 80mm Customer Bill printed.`);
+    setLastKotOrder(null);
     setTimeout(() => setFeedback(null), 3500);
   };
 
@@ -387,6 +418,7 @@ export function PosTerminalPanel({
     };
   }, [
     cart,
+    menu,
     riderId,
     riders,
     serviceType,
@@ -401,22 +433,24 @@ export function PosTerminalPanel({
     notes,
   ]);
 
+  const totalItemQty = cart.reduce((s, i) => s + i.qty, 0);
+
   return (
-    <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_380px] xl:grid-cols-[minmax(0,1fr)_416px] items-start">
+    <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_390px] xl:grid-cols-[minmax(0,1fr)_424px] items-start">
       <section className="surface-card p-5 lg:p-6 min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-4">
           <div>
             <h1 className="text-xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-zinc-50">
-              Agha POS Menu
+              Menu Catalog
             </h1>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
               <span className="font-mono tabular-nums">{filteredMenu.length}</span> of{' '}
-              <span className="font-mono tabular-nums">{menu.length}</span> products cached
-              {lastSyncedLabel ? ` · Synced ${lastSyncedLabel}` : ''}
+              <span className="font-mono tabular-nums">{menu.length}</span> products · Images saved permanently offline
+              {lastSyncedLabel ? ` · Updated ${lastSyncedLabel}` : ''}
               {!isOnline
-                ? ` · Offline mode${pendingSyncCount > 0 ? ` (${pendingSyncCount} pending DB sync)` : ''}`
+                ? ` · Offline${pendingSyncCount > 0 ? ` (${pendingSyncCount} queued)` : ''}`
                 : pendingSyncCount > 0
-                ? ` · Syncing ${pendingSyncCount} offline bill(s)...`
+                ? ` · Syncing ${pendingSyncCount} offline bill(s)`
                 : ''}
             </p>
           </div>
@@ -457,7 +491,7 @@ export function PosTerminalPanel({
                   className={`h-3.5 w-3.5 ${syncingMenu ? 'animate-spin' : ''}`}
                   strokeWidth={1.75}
                 />
-                <span>{syncingMenu ? 'Refreshing...' : 'Refresh Products'}</span>
+                <span>{syncingMenu ? 'Refreshing...' : 'Refresh Menu'}</span>
               </button>
             )}
           </div>
@@ -553,7 +587,7 @@ export function PosTerminalPanel({
 
               return (
                 <article
-                  key={`${product.id}-${product.image || ''}`}
+                  key={product.id}
                   className="group flex flex-col justify-between overflow-hidden rounded-xl border border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-950/80 transition-all duration-200 hover:border-slate-300 dark:hover:border-zinc-700 hover:shadow-[0_10px_24px_-10px_rgba(15,23,42,0.14)] dark:hover:shadow-[0_12px_28px_-10px_rgba(0,0,0,0.55)]"
                 >
                   <div>
@@ -563,7 +597,7 @@ export function PosTerminalPanel({
                       logoSrc={cachedLogo}
                       alt={`${product.name} · ${product.category}`}
                       category={product.category}
-                      eager={idx < 6}
+                      eager={idx < 8}
                     />
                     <div className="p-3.5 pb-0">
                       <div className="flex items-baseline justify-between gap-2">
@@ -643,59 +677,99 @@ export function PosTerminalPanel({
         )}
       </section>
 
-      <aside className="surface-card flex flex-col justify-between overflow-hidden h-fit lg:sticky lg:top-5">
-        <div className="border-b border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 px-5 py-3.5 space-y-2">
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#c8172c]/10 dark:bg-[#c8172c]/20 text-[#c8172c] dark:text-red-400">
-                <Receipt className="h-4 w-4" strokeWidth={1.75} />
-              </span>
-              <div className="min-w-0">
-                <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-50 leading-tight">
-                  Bill Ticket
-                </h2>
-                <p className="text-[11.5px] text-slate-500 dark:text-zinc-400 tabular-nums">
-                  <span className="font-mono font-medium">
-                    {cart.reduce((s, i) => s + i.qty, 0)}
-                  </span>{' '}
-                  items ·{' '}
-                  {serviceType === 'DINE_IN'
-                    ? `Table ${tableNumber}`
-                    : serviceType === 'PICKUP'
-                    ? 'Takeaway'
-                    : 'Delivery'}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              {cart.length > 0 && (
-                <>
-                  <span className="font-mono text-sm font-bold text-slate-900 dark:text-zinc-100 tabular-nums">
-                    Rs. {grandTotal.toLocaleString()}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setCart([])}
-                    className="btn-secondary btn-sm"
-                  >
-                    Clear
-                  </button>
-                </>
-              )}
+      {/* Clean VIP Bill Ticket Panel */}
+      <aside className="surface-card flex flex-col justify-between overflow-hidden h-fit lg:sticky lg:top-[76px]">
+        {/* Crisp Ticket Header */}
+        <div className="border-b border-slate-200/80 dark:border-zinc-800 bg-slate-50/80 dark:bg-zinc-950/70 px-5 py-3.5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#c8172c] text-white shadow-[0_2px_8px_-1px_rgba(200,23,44,0.45)]">
+              <Receipt className="h-4 w-4" strokeWidth={1.75} />
+            </span>
+            <div className="min-w-0">
+              <h2 className="font-display text-[15px] font-bold text-slate-900 dark:text-zinc-50 leading-tight">
+                Bill Ticket
+              </h2>
+              <p className="text-[11.5px] text-slate-500 dark:text-zinc-400 tabular-nums truncate">
+                <span className="font-mono font-medium">{totalItemQty}</span> item
+                {totalItemQty === 1 ? '' : 's'} ·{' '}
+                {serviceType === 'DINE_IN'
+                  ? `Table ${tableNumber}`
+                  : serviceType === 'PICKUP'
+                  ? 'Takeaway'
+                  : 'Delivery'}
+              </p>
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2 border-t border-slate-200/60 dark:border-zinc-800/80 pt-2 text-[11px] text-slate-500 dark:text-zinc-400">
-            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-slate-700 dark:text-zinc-300">
-              <Clock className="h-3.5 w-3.5 text-[#c8172c] shrink-0" strokeWidth={1.75} />
-              <span>{karachiClock.timeStr} PKT</span>
-            </span>
-            <span className="font-mono tabular-nums">{karachiClock.dateStr} · Karachi</span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {cart.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setPreviewOpen(true)}
+                  title="Preview 80mm Bill"
+                  className="btn-secondary btn-sm px-2.5"
+                >
+                  <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>Preview</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCart([])}
+                  title="Clear current items"
+                  className="btn-secondary btn-sm px-2.5 text-slate-500 hover:text-red-600 dark:hover:text-red-400"
+                >
+                  Clear
+                </button>
+              </>
+            )}
           </div>
         </div>
 
         <div className="p-5 space-y-4">
+          {/* Active KOT Quick-Settle Banner (Bill later without duplicate DB save) */}
+          {lastKotOrder && (
+            <div className="rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/40 p-3 space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900 dark:text-amber-200">
+                    <ChefHat className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    <span className="truncate">
+                      KOT Sent · {lastKotOrder.orderNumber} Saved in DB
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-amber-800/85 dark:text-amber-300/85 tabular-nums">
+                    {lastKotOrder.serviceType === 'DINE_IN'
+                      ? `Table ${lastKotOrder.tableNumber || '1'}`
+                      : lastKotOrder.serviceType === 'PICKUP'
+                      ? 'Takeaway'
+                      : 'Delivery'}{' '}
+                    · {lastKotOrder.customerName} ·{' '}
+                    <span className="font-mono font-semibold">
+                      Rs. {lastKotOrder.grandTotal.toLocaleString()}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLastKotOrder(null)}
+                  aria-label="Dismiss KOT banner"
+                  className="rounded p-1 text-amber-700/70 hover:bg-amber-200/50 dark:text-amber-300/70 dark:hover:bg-amber-900/50 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={handleSettleLastKot}
+                className="btn-primary btn-sm w-full"
+              >
+                <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>Print Bill &amp; Mark Paid ({lastKotOrder.orderNumber})</span>
+              </button>
+            </div>
+          )}
+
           {feedback && (
             <div className="flex items-center gap-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/60 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200">
               <Check className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
@@ -703,13 +777,9 @@ export function PosTerminalPanel({
             </div>
           )}
 
-          {/* Step 1: Order & Customer */}
+          {/* Service Type & Customer Controls */}
           <div className="space-y-2.5">
-            <div className="text-[11px] font-semibold tracking-wide text-slate-400 dark:text-zinc-500">
-              1. Order &amp; Customer
-            </div>
-
-            <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-200/70 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-950 p-1">
+            <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-950 p-1">
               {([
                 ['DINE_IN', 'Dine-in'],
                 ['PICKUP', 'Takeaway'],
@@ -784,7 +854,7 @@ export function PosTerminalPanel({
                   rows={2}
                   value={deliveryAddress}
                   onChange={(e) => setDeliveryAddress(e.target.value)}
-                  placeholder="Delivery address (saved automatically)..."
+                  placeholder="Delivery address (auto-saved)..."
                   aria-label="Delivery address"
                   className="input-clean py-1.5 text-xs"
                 />
@@ -809,28 +879,18 @@ export function PosTerminalPanel({
             )}
           </div>
 
-          {/* Step 2: Bill Items */}
-          <div className="border-t border-slate-100 dark:border-zinc-800 pt-3.5 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-700 dark:text-zinc-300">
-                2. Bill Items
-              </span>
-              {cart.length > 0 && (
-                <span className="font-mono text-[11px] text-slate-400 dark:text-zinc-500 tabular-nums">
-                  {cart.length} line{cart.length > 1 ? 's' : ''}
-                </span>
-              )}
-            </div>
+          {/* Hairline-Separated Cart Items (Clean, Zero Nested Boxes) */}
+          <div className="border-t border-slate-100 dark:border-zinc-800 pt-3">
             {!cart.length ? (
-              <p className="rounded-xl border border-dashed border-slate-200 dark:border-zinc-800 bg-slate-50/50 dark:bg-zinc-950/40 py-6 text-center text-xs text-slate-500 dark:text-zinc-400">
-                Tap any menu product to add it to this bill ticket.
+              <p className="rounded-xl border border-dashed border-slate-200 dark:border-zinc-800 bg-slate-50/50 dark:bg-zinc-950/40 py-7 text-center text-xs text-slate-500 dark:text-zinc-400">
+                Select products from the menu to start a bill ticket.
               </p>
             ) : (
-              <div className="max-h-56 space-y-2 overflow-y-auto pr-1">
+              <div className="max-h-56 divide-y divide-slate-100 dark:divide-zinc-800/80 overflow-y-auto pr-1">
                 {cart.map((item) => (
                   <div
                     key={item.key}
-                    className="flex items-center justify-between gap-2.5 rounded-xl border border-slate-100 dark:border-zinc-800/90 bg-slate-50/70 dark:bg-zinc-950/60 px-3 py-2 text-xs"
+                    className="flex items-center justify-between gap-2 py-2.5 text-xs first:pt-0.5 last:pb-0.5"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="font-semibold text-slate-900 dark:text-zinc-100 truncate">
@@ -851,30 +911,30 @@ export function PosTerminalPanel({
                         type="button"
                         onClick={() => updateCartQty(item.key, -1)}
                         aria-label="Decrease quantity"
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
                       >
                         <Minus className="h-3 w-3" strokeWidth={1.75} />
                       </button>
-                      <span className="w-6 text-center font-mono font-semibold text-slate-900 dark:text-zinc-100 tabular-nums">
+                      <span className="w-5 text-center font-mono font-semibold text-slate-900 dark:text-zinc-100 tabular-nums">
                         {item.qty}
                       </span>
                       <button
                         type="button"
                         onClick={() => updateCartQty(item.key, 1)}
                         aria-label="Increase quantity"
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
                       >
                         <Plus className="h-3 w-3" strokeWidth={1.75} />
                       </button>
                     </div>
-                    <div className="w-[70px] text-right font-mono font-semibold text-slate-900 dark:text-zinc-100 tabular-nums">
+                    <div className="w-[66px] text-right font-mono font-semibold text-slate-900 dark:text-zinc-100 tabular-nums">
                       Rs. {(item.unitPrice * item.qty).toLocaleString()}
                     </div>
                     <button
                       type="button"
                       onClick={() => updateCartQty(item.key, -item.qty)}
                       aria-label="Remove item"
-                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-600 cursor-pointer"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 dark:hover:bg-red-950/40 hover:text-red-600 cursor-pointer"
                     >
                       <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                     </button>
@@ -884,12 +944,8 @@ export function PosTerminalPanel({
             )}
           </div>
 
-          {/* Step 3: Totals & Print */}
-          <div className="border-t border-slate-100 dark:border-zinc-800 pt-3 space-y-3">
-            <div className="text-[11px] font-semibold tracking-wide text-slate-400 dark:text-zinc-500">
-              3. Totals &amp; Print
-            </div>
-
+          {/* Compact Discount, Delivery Fee & Kitchen Note */}
+          <div className="border-t border-slate-100 dark:border-zinc-800 pt-3 space-y-2.5">
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="block text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
@@ -943,7 +999,7 @@ export function PosTerminalPanel({
               />
             )}
 
-            <div className="surface-subtle p-3.5 space-y-1.5 text-xs">
+            <div className="surface-subtle px-3.5 py-3 space-y-1.5 text-xs">
               <div className="flex justify-between text-slate-600 dark:text-zinc-400">
                 <span>Subtotal</span>
                 <span className="font-mono tabular-nums">Rs. {subtotal.toLocaleString()}</span>
@@ -969,34 +1025,27 @@ export function PosTerminalPanel({
                 <span className="font-mono tabular-nums">Rs. {grandTotal.toLocaleString()}</span>
               </div>
             </div>
-
-            <label className="flex items-center gap-2.5 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 px-3 py-2 text-xs text-slate-700 dark:text-zinc-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={autoPrint}
-                onChange={(e) => setAutoPrint(e.target.checked)}
-              />
-              <span>Auto-print KOT + 80mm Customer Bill</span>
-            </label>
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5 pt-1">
+          {/* Separate Action Buttons: Send KOT (Save Order + Print KOT) vs Print Bill (Save Paid + Print 80mm Bill) */}
+          <div className="grid grid-cols-2 gap-2.5 pt-0.5">
             <button
               type="button"
               disabled={!cart.length}
-              onClick={() => setPreviewOpen(true)}
-              className="btn-success btn-md h-10 w-full"
+              onClick={() => submitOrderWithMode('kot')}
+              className="btn-kitchen h-11 px-3 text-xs sm:text-[13px] w-full"
             >
-              <Eye className="h-4 w-4" strokeWidth={1.75} />
-              <span>Preview Bill</span>
+              <ChefHat className="h-4 w-4" strokeWidth={1.75} />
+              <span>Send KOT</span>
             </button>
             <button
               type="button"
-              onClick={handleSubmitOrder}
-              className="btn-primary btn-md h-10 w-full"
+              disabled={!cart.length}
+              onClick={() => submitOrderWithMode('receipt')}
+              className="btn-primary h-11 px-3 text-xs sm:text-[13px] w-full"
             >
               <Printer className="h-4 w-4" strokeWidth={1.75} />
-              <span>Create &amp; Print</span>
+              <span>Print Bill</span>
             </button>
           </div>
         </div>
@@ -1007,7 +1056,7 @@ export function PosTerminalPanel({
         settings={settings}
         isDraft
         onClose={() => setPreviewOpen(false)}
-        onConfirmAndPrint={handleSubmitOrder}
+        onConfirmAndPrint={() => submitOrderWithMode('receipt')}
       />
     </div>
   );

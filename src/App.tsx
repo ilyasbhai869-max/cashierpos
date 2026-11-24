@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Bike,
   ClipboardList,
+  Clock,
   FileBarChart2,
   LogOut,
   Menu,
@@ -35,12 +36,15 @@ import {
   PosTab,
   PrintQueueJob,
   PrinterBridgeSettings,
+  RiderLocationRecord,
   RiderRecord,
   StaffSession,
 } from './types/pos';
 import {
   fetchBootstrapApi,
+  fetchLiveOrdersApi,
   fetchMenuApi,
+  fetchRiderLocationsApi,
   remoteAssignRiderApi,
   remoteCreateOrderApi,
   remoteDeleteOrderApi,
@@ -61,6 +65,7 @@ import { OnlineOrderToast, OnlineToastEntry } from './components/OnlineOrderToas
 import {
   formatKarachiBillStamp,
   formatKarachiReceiptStamp,
+  useKarachiClock,
 } from './utils/karachiTime';
 import { buildThermalTicketHtml } from './utils/thermalPrintHtml';
 import {
@@ -329,6 +334,9 @@ export default function App() {
   const [pendingSyncQueue, setPendingSyncQueue] = useState<OfflineSyncItem[]>(() =>
     readOfflineSyncQueue()
   );
+  const [riderLocations, setRiderLocations] = useState<RiderLocationRecord[]>([]);
+  const [refreshingLocations, setRefreshingLocations] = useState(false);
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const deletedOrderIdsRef = useRef<Set<number>>(
     new Set(readPersisted<number[]>('agha_pos_deleted_ids_v1', []))
   );
@@ -337,7 +345,10 @@ export default function App() {
   const hasBaselineSyncRef = useRef(false);
   const menuDownloadedRef = useRef<boolean>(readPersisted('agha_pos_menu_downloaded_v1', false));
   const flushingQueueRef = useRef(false);
+  const lastSyncAtRef = useRef<number>(0);
+  const localToRemoteIdRef = useRef<Map<number, number>>(new Map());
   const logoSrc = useCachedLogo();
+  const karachiClock = useKarachiClock();
 
   const rememberDeletedOrderIds = useCallback((ids: number[]) => {
     ids.forEach((id) => deletedOrderIdsRef.current.add(id));
@@ -363,6 +374,12 @@ export default function App() {
     window.setTimeout(() => {
       setOnlineToasts((prev) => prev.filter((t) => t.toastId !== toastId));
     }, 15000);
+  }, []);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
   }, []);
 
   useEffect(() => {
@@ -396,17 +413,17 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, bridgeSettings.bridgeToken, bridgeSettings.serverUrl]);
 
-  // Auto-sync live online orders & print queue every 8s when online
+  // Lightweight live-orders sync every 25s when visible & online (keeps agha.pizza fast, zero heavy bootstrap spam)
   useEffect(() => {
     if (!session || !bridgeSettings.bridgeToken) return;
     const id = window.setInterval(() => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
-        void syncFromServer();
+        void syncLiveOrders();
       }
-    }, 8000);
+    }, 25000);
     const onFocus = () => {
-      if (navigator.onLine) {
-        void syncFromServer();
+      if (navigator.onLine && Date.now() - lastSyncAtRef.current >= 20000) {
+        void syncLiveOrders();
       }
     };
     window.addEventListener('focus', onFocus);
@@ -515,7 +532,11 @@ export default function App() {
           }
           try {
             if (item.type === 'create_order') {
-              const res = await remoteCreateOrderApi(targetUrl, targetToken, item.payload);
+              // Never remote auto-print queued offline orders (they already printed locally when created)
+              const res = await remoteCreateOrderApi(targetUrl, targetToken, {
+                ...item.payload,
+                autoPrint: false,
+              });
               if (res.ok && res.order_id) {
                 localToRemoteOrderId.set(item.localOrderId, res.order_id);
               } else if (!res.ok) {
@@ -546,62 +567,114 @@ export default function App() {
     []
   );
 
+  const applyRemoteOrdersSnapshot = useCallback(
+    (remoteOrders: PosOrder[], activeMenuList: MenuProduct[]) => {
+      const visibleRemoteOrders = remoteOrders
+        .filter((o) => !deletedOrderIdsRef.current.has(o.id))
+        .map((o) => ({
+          ...o,
+          items: o.items.map((it) => {
+            if (it.category && it.category.toUpperCase() !== 'ITEMS') return it;
+            const match = activeMenuList.find(
+              (m) => m.name.trim().toLowerCase() === it.name.trim().toLowerCase()
+            );
+            return match ? { ...it, category: match.category } : it;
+          }),
+        }));
+      if (hasBaselineSyncRef.current) {
+        const incomingOnline = visibleRemoteOrders.filter(
+          (o) =>
+            (o.source === 'WHATSAPP' || o.source === 'WEB' || o.source === 'MOBILE_APP') &&
+            !seenOrderIdsRef.current.has(o.id)
+        );
+        incomingOnline.slice(0, 3).forEach((o) => pushOnlineOrderToast(o));
+      }
+      visibleRemoteOrders.forEach((o) => seenOrderIdsRef.current.add(o.id));
+      hasBaselineSyncRef.current = true;
+
+      const unsyncedCreateIds = new Set(
+        readOfflineSyncQueue()
+          .filter(
+            (i): i is Extract<OfflineSyncItem, { type: 'create_order' }> =>
+              i.type === 'create_order'
+          )
+          .map((i) => i.localOrderId)
+      );
+      if (unsyncedCreateIds.size > 0) {
+        setOrders((prev) => {
+          const pendingLocalOrders = prev.filter(
+            (o) => unsyncedCreateIds.has(o.id) && !deletedOrderIdsRef.current.has(o.id)
+          );
+          return [...pendingLocalOrders, ...visibleRemoteOrders];
+        });
+      } else {
+        setOrders(visibleRemoteOrders);
+      }
+    },
+    [pushOnlineOrderToast]
+  );
+
+  // Ultra-fast background sync: fetches ONLY orders + print queue (never re-queries menu/customers/tables)
+  const syncLiveOrders = useCallback(
+    async (serverUrlOverride?: string, tokenOverride?: string) => {
+      if (mutatingOrdersRef.current) return;
+      const targetUrl = serverUrlOverride || bridgeSettings.serverUrl;
+      const targetToken = tokenOverride || bridgeSettings.bridgeToken;
+      if (!targetUrl || !targetToken || !navigator.onLine) return;
+      lastSyncAtRef.current = Date.now();
+      try {
+        await flushOfflineQueue(targetUrl, targetToken);
+        const res = await fetchLiveOrdersApi(targetUrl, targetToken);
+        if (res.ok) {
+          setIsOnline(true);
+          if (res.orders) {
+            applyRemoteOrdersSnapshot(res.orders, menu);
+          }
+          if (res.printQueue) setPrintQueue(res.printQueue);
+          setLastMenuSync(
+            new Date().toLocaleTimeString('en-PK', {
+              timeZone: 'Asia/Karachi',
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: true,
+            })
+          );
+        }
+      } catch {
+        // Stay gracefully on local cache
+      }
+    },
+    [
+      applyRemoteOrdersSnapshot,
+      bridgeSettings.bridgeToken,
+      bridgeSettings.serverUrl,
+      flushOfflineQueue,
+      menu,
+    ]
+  );
+
   const syncFromServer = useCallback(
     async (serverUrlOverride?: string, tokenOverride?: string) => {
       if (mutatingOrdersRef.current) return;
       const targetUrl = serverUrlOverride || bridgeSettings.serverUrl;
       const targetToken = tokenOverride || bridgeSettings.bridgeToken;
       if (!targetUrl || !targetToken || !navigator.onLine) return;
+      lastSyncAtRef.current = Date.now();
       setSyncing(true);
       try {
         await flushOfflineQueue(targetUrl, targetToken);
-        const res = await fetchBootstrapApi(targetUrl, targetToken);
+        const skipMenu = menuDownloadedRef.current && menu.length > 0;
+        const res = await fetchBootstrapApi(targetUrl, targetToken, false, skipMenu);
         if (res.ok) {
           setIsOnline(true);
           const activeMenuList =
             res.products && res.products.length > 0 ? res.products : menu;
           if (res.orders) {
-            const visibleRemoteOrders = res.orders
-              .filter((o) => !deletedOrderIdsRef.current.has(o.id))
-              .map((o) => ({
-                ...o,
-                items: o.items.map((it) => {
-                  if (it.category && it.category.toUpperCase() !== 'ITEMS') return it;
-                  const match = activeMenuList.find(
-                    (m) => m.name.trim().toLowerCase() === it.name.trim().toLowerCase()
-                  );
-                  return match ? { ...it, category: match.category } : it;
-                }),
-              }));
-            if (hasBaselineSyncRef.current) {
-              const incomingOnline = visibleRemoteOrders.filter(
-                (o) =>
-                  (o.source === 'WHATSAPP' || o.source === 'WEB' || o.source === 'MOBILE_APP') &&
-                  !seenOrderIdsRef.current.has(o.id)
-              );
-              incomingOnline.slice(0, 3).forEach((o) => pushOnlineOrderToast(o));
-            }
-            visibleRemoteOrders.forEach((o) => seenOrderIdsRef.current.add(o.id));
-            hasBaselineSyncRef.current = true;
-
-            const unsyncedCreateIds = new Set(
-              readOfflineSyncQueue()
-                .filter((i): i is Extract<OfflineSyncItem, { type: 'create_order' }> => i.type === 'create_order')
-                .map((i) => i.localOrderId)
-            );
-            if (unsyncedCreateIds.size > 0) {
-              setOrders((prev) => {
-                const pendingLocalOrders = prev.filter(
-                  (o) => unsyncedCreateIds.has(o.id) && !deletedOrderIdsRef.current.has(o.id)
-                );
-                return [...pendingLocalOrders, ...visibleRemoteOrders];
-              });
-            } else {
-              setOrders(visibleRemoteOrders);
-            }
+            applyRemoteOrdersSnapshot(res.orders, activeMenuList);
           }
           if (res.customers) setCustomers(res.customers);
           if (res.riders && res.riders.length > 0) setRiders(res.riders);
+          if (res.riderLocations) setRiderLocations(res.riderLocations);
           if (
             res.products &&
             res.products.length > 0 &&
@@ -650,11 +723,11 @@ export default function App() {
       }
     },
     [
+      applyRemoteOrdersSnapshot,
       bridgeSettings.serverUrl,
       bridgeSettings.bridgeToken,
       flushOfflineQueue,
-      menu.length,
-      pushOnlineOrderToast,
+      menu,
     ]
   );
 
@@ -812,9 +885,9 @@ export default function App() {
     deliveryCharge: number;
     notes: string;
     paidNow: boolean;
-    autoPrint: boolean;
+    printMode: 'kot' | 'receipt' | 'both' | 'none';
     items: CartItem[];
-  }) => {
+  }): PosOrder => {
     const nextSeq = orders.length + 1;
     const orderNumber = `AGH-${String(nextSeq).padStart(3, '0')}`;
     const subtotal = payload.items.reduce((s, i) => s + i.unitPrice * i.qty, 0);
@@ -823,8 +896,12 @@ export default function App() {
       ? riders.find((r) => r.id === payload.riderId) || null
       : null;
 
+    const printKot = payload.printMode === 'kot' || payload.printMode === 'both';
+    const printReceipt = payload.printMode === 'receipt' || payload.printMode === 'both';
+
+    const localOrderId = Date.now();
     const newOrder: PosOrder = {
-      id: Date.now(),
+      id: localOrderId,
       orderNumber,
       serviceType: payload.serviceType,
       source: 'POS',
@@ -856,9 +933,9 @@ export default function App() {
       deliveryCharge: payload.deliveryCharge,
       grandTotal,
       notes: payload.notes,
-      kotSent: true,
-      kotPrintCount: payload.autoPrint ? 1 : 0,
-      receiptPrintCount: payload.autoPrint ? 1 : 0,
+      kotSent: printKot,
+      kotPrintCount: printKot ? 1 : 0,
+      receiptPrintCount: printReceipt ? 1 : 0,
       createdAt: formatKarachiBillStamp(),
     };
 
@@ -870,25 +947,54 @@ export default function App() {
       payload.deliveryAddress
     );
 
-    if (payload.autoPrint) {
+    if (printKot) {
       enqueuePrintJob(newOrder, 'kot');
+    }
+    if (printReceipt) {
       enqueuePrintJob(newOrder, 'receipt');
     }
 
     if (bridgeSettings.bridgeToken) {
+      // PC POS already printed locally above — never enqueue duplicate remote print jobs on agha.pizza
+      const remotePayload = {
+        serviceType: payload.serviceType,
+        tableNumber: payload.tableNumber,
+        customerName: payload.customerName,
+        customerPhone: payload.customerPhone,
+        deliveryAddress: payload.deliveryAddress,
+        riderId: payload.riderId,
+        discount: payload.discount,
+        deliveryCharge: payload.deliveryCharge,
+        notes: payload.notes,
+        paidNow: payload.paidNow,
+        autoPrint: false,
+        items: payload.items,
+      };
       const offlineQueueEntry: OfflineSyncItem = {
-        id: `ord-${newOrder.id}`,
+        id: `ord-${localOrderId}`,
         type: 'create_order',
         createdAt: newOrder.createdAt,
-        localOrderId: newOrder.id,
-        payload,
+        localOrderId,
+        payload: remotePayload,
       };
       if (!navigator.onLine) {
         enqueueOfflineAction(offlineQueueEntry);
       } else {
-        remoteCreateOrderApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, payload)
+        remoteCreateOrderApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, remotePayload)
           .then((res) => {
-            if (!res.ok) {
+            if (res.ok && res.order_id) {
+              const serverId = Number(res.order_id);
+              const serverNum = res.order_number || orderNumber;
+              localToRemoteIdRef.current.set(localOrderId, serverId);
+              seenOrderIdsRef.current.add(serverId);
+              setOrders((prev) =>
+                prev.map((o) =>
+                  o.id === localOrderId
+                    ? { ...o, id: serverId, orderNumber: serverNum }
+                    : o
+                )
+              );
+            } else if (!res.ok) {
               enqueueOfflineAction(offlineQueueEntry);
             }
           })
@@ -897,14 +1003,17 @@ export default function App() {
           });
       }
     }
+
+    return newOrder;
   };
 
   const handleAssignRider = (orderId: number, riderId: number) => {
+    const resolvedId = localToRemoteIdRef.current.get(orderId) ?? orderId;
     const rider = riders.find((r) => r.id === riderId);
     if (!rider) return;
     setOrders((prev) =>
       prev.map((o) =>
-        o.id === orderId
+        o.id === resolvedId || o.id === orderId
           ? {
               ...o,
               riderId: rider.id,
@@ -917,16 +1026,16 @@ export default function App() {
     );
     if (bridgeSettings.bridgeToken) {
       const queueEntry: OfflineSyncItem = {
-        id: `rider-${orderId}-${Date.now()}`,
+        id: `rider-${resolvedId}-${Date.now()}`,
         type: 'assign_rider',
         createdAt: formatKarachiBillStamp(),
-        orderId,
+        orderId: resolvedId,
         riderId,
       };
       if (!navigator.onLine) {
         enqueueOfflineAction(queueEntry);
       } else {
-        remoteAssignRiderApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, orderId, riderId).catch(
+        remoteAssignRiderApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, resolvedId, riderId).catch(
           () => enqueueOfflineAction(queueEntry)
         );
       }
@@ -950,9 +1059,10 @@ export default function App() {
   };
 
   const handleTakePayment = (orderId: number) => {
+    const resolvedId = localToRemoteIdRef.current.get(orderId) ?? orderId;
     setOrders((prev) =>
       prev.map((o) => {
-        if (o.id !== orderId) return o;
+        if (o.id !== resolvedId && o.id !== orderId) return o;
         const paidOrder: PosOrder = {
           ...o,
           paymentStatus: 'Paid',
@@ -965,15 +1075,15 @@ export default function App() {
     );
     if (bridgeSettings.bridgeToken) {
       const queueEntry: OfflineSyncItem = {
-        id: `pay-${orderId}-${Date.now()}`,
+        id: `pay-${resolvedId}-${Date.now()}`,
         type: 'take_payment',
         createdAt: formatKarachiBillStamp(),
-        orderId,
+        orderId: resolvedId,
       };
       if (!navigator.onLine) {
         enqueueOfflineAction(queueEntry);
       } else {
-        remoteTakePaymentApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, orderId).catch(
+        remoteTakePaymentApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, resolvedId).catch(
           () => enqueueOfflineAction(queueEntry)
         );
       }
@@ -1163,6 +1273,33 @@ export default function App() {
     );
   };
 
+  const refreshRiderLocations = useCallback(async () => {
+    if (!bridgeSettings.serverUrl || !bridgeSettings.bridgeToken || !navigator.onLine) return;
+    setRefreshingLocations(true);
+    try {
+      const res = await fetchRiderLocationsApi(
+        bridgeSettings.serverUrl,
+        bridgeSettings.bridgeToken
+      );
+      if (res.ok) {
+        setRiderLocations(res.locations);
+      }
+    } finally {
+      setRefreshingLocations(false);
+    }
+  }, [bridgeSettings.serverUrl, bridgeSettings.bridgeToken]);
+
+  useEffect(() => {
+    if (!session || activeTab !== 'delivery' || !bridgeSettings.bridgeToken) return;
+    void refreshRiderLocations();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && navigator.onLine) {
+        void refreshRiderLocations();
+      }
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [session, activeTab, bridgeSettings.bridgeToken, refreshRiderLocations]);
+
   if (!session) {
     return (
       <LoginPage
@@ -1195,15 +1332,30 @@ export default function App() {
   const handleSelectNav = (tab: PosTab) => {
     setActiveTab(tab);
     setMobileMenuOpen(false);
-    if (tab === 'pos' && bridgeSettings.bridgeToken) {
-      void syncFromServer();
-    }
   };
 
   const activeNavLabel = ALL_NAV_ITEMS.find((i) => i.id === activeTab)?.label || 'POS Billing';
+  const isManagerOrAdmin = session.role === 'Manager' || session.role === 'Super Admin';
 
   return (
-    <div className="min-h-screen bg-slate-100/75 dark:bg-zinc-950 text-slate-900 dark:text-zinc-100 flex flex-col md:flex-row transition-colors duration-300">
+    <div className="min-h-screen bg-slate-100/75 dark:bg-zinc-950 text-slate-900 dark:text-zinc-100 flex flex-col transition-colors duration-300">
+      {gmpQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+      <div className="flex flex-1 flex-col md:flex-row min-h-0">
       {/* Slim mobile bar (< 768px only) */}
       <div className="flex h-14 items-center justify-between border-b border-slate-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-4 md:hidden">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -1507,6 +1659,62 @@ export default function App() {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
+        {/* Clean Desktop Workspace Top Bar */}
+        <header className="hidden md:flex h-14 shrink-0 items-center justify-between gap-4 border-b border-slate-200/80 dark:border-zinc-800/90 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-sm px-6 lg:px-7 sticky top-0 z-30">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="font-display text-[15px] font-bold tracking-[-0.02em] text-slate-900 dark:text-zinc-50 truncate">
+              {activeNavLabel}
+            </span>
+            <span className="text-slate-300 dark:text-zinc-700" aria-hidden="true">
+              /
+            </span>
+            <span className="text-xs text-slate-500 dark:text-zinc-400 tabular-nums whitespace-nowrap">
+              <span className="font-mono font-semibold text-slate-700 dark:text-zinc-300">
+                {orders.length}
+              </span>{' '}
+              shift orders
+              {!isOnline
+                ? ' · Offline Mode'
+                : pendingSyncQueue.length > 0
+                ? ` · ${pendingSyncQueue.length} queued`
+                : ''}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-4 shrink-0">
+            <div className="flex items-center gap-1.5 font-mono text-xs text-slate-600 dark:text-zinc-300 tabular-nums whitespace-nowrap">
+              <Clock className="h-3.5 w-3.5 text-[#c8172c] shrink-0" strokeWidth={1.75} />
+              <span>{karachiClock.timeStr} PKT</span>
+              <span className="text-slate-300 dark:text-zinc-700" aria-hidden="true">
+                ·
+              </span>
+              <span className="text-slate-500 dark:text-zinc-400">{karachiClock.dateStr}</span>
+            </div>
+
+            {bridgeSettings.bridgeToken && (
+              <button
+                type="button"
+                disabled={syncing || !isOnline}
+                onClick={() => void syncLiveOrders()}
+                className="btn-secondary btn-sm"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`}
+                  strokeWidth={1.75}
+                />
+                <span>{syncing ? 'Syncing...' : 'Sync Orders'}</span>
+              </button>
+            )}
+
+            <div className="border-l border-slate-200 dark:border-zinc-800 pl-3.5 text-right leading-tight whitespace-nowrap">
+              <div className="font-display text-xs font-semibold text-slate-900 dark:text-zinc-100">
+                {session.username}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-zinc-400">{session.role}</div>
+            </div>
+          </div>
+        </header>
+
         <main className="flex-1 p-4 sm:p-6 lg:p-7 max-w-[1440px] w-full mx-auto">
           <AnimatePresence mode="wait">
             <motion.div
@@ -1528,10 +1736,11 @@ export default function App() {
               prefillCustomer={prefillCustomer}
               onClearPrefill={() => setPrefillCustomer(null)}
               onSyncMenu={() => void refreshMenuAndImages()}
-              syncingMenu={syncing || menuRefreshing}
+              syncingMenu={menuRefreshing}
               lastSyncedLabel={lastMenuSync}
               menuSyncNotice={menuSyncNotice}
               onCreateOrder={handleCreateOrder}
+              onSettleAndPrintBill={handleTakePayment}
             />
           )}
 
@@ -1544,7 +1753,7 @@ export default function App() {
               onPreviewBill={(o) => setPreviewOrder(o)}
               onTakePayment={handleTakePayment}
               onUpdateStatus={handleUpdateStatus}
-              onDeleteOrder={handleDeleteOrder}
+              onDeleteOrder={isManagerOrAdmin ? handleDeleteOrder : undefined}
               onOpenBills={() => setActiveTab('bills')}
             />
           )}
@@ -1557,7 +1766,7 @@ export default function App() {
               onPrintOrder={handlePrintOrder}
               onTakePayment={handleTakePayment}
               onPreviewBill={(o) => setPreviewOrder(o)}
-              onDeleteOrder={handleDeleteOrder}
+              onDeleteOrder={isManagerOrAdmin ? handleDeleteOrder : undefined}
             />
           )}
 
@@ -1565,8 +1774,13 @@ export default function App() {
             <DeliveryRidersPanel
               orders={orders}
               riders={riders}
+              riderLocations={riderLocations}
+              onRefreshLocations={() => void refreshRiderLocations()}
+              refreshingLocations={refreshingLocations}
+              serverConnected={Boolean(bridgeSettings.bridgeToken && isOnline)}
               onAssignRider={handleAssignRider}
               onUpdateStatus={handleUpdateStatus}
+              onDeleteOrder={isManagerOrAdmin ? handleDeleteOrder : undefined}
               onAddRider={handleAddRider}
               onToggleRider={handleToggleRider}
             />
@@ -1586,7 +1800,6 @@ export default function App() {
           {activeTab === 'reports' && (
             <NightClosePanel
               orders={orders}
-              onDeleteOrder={handleDeleteOrder}
               onNightClearOrders={handleNightClearOrders}
             />
           )}
@@ -1603,11 +1816,21 @@ export default function App() {
                 const targetOrder = orders.find((o) => o.id === job.orderId);
                 if (targetOrder) handlePrintOrder(targetOrder, job.kind);
               }}
+              onClearPendingQueue={() => {
+                setPrintQueue((prev) =>
+                  prev.map((j) =>
+                    j.status === 'queued' || j.status === 'printing'
+                      ? { ...j, status: 'failed', error: 'Cleared by cashier' }
+                      : j
+                  )
+                );
+              }}
             />
           )}
             </motion.div>
           </AnimatePresence>
         </main>
+      </div>
       </div>
 
       <OnlineOrderToast

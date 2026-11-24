@@ -8,10 +8,11 @@ import {
   Receipt,
   RefreshCw,
   Smartphone,
+  Trash2,
   X,
 } from 'lucide-react';
 import { PosOrder, PrintQueueJob, PrinterBridgeSettings } from '../types/pos';
-import { syncPrintersToServerApi } from '../utils/aghaApiClient';
+import { clearPendingPrintQueueApi, syncPrintersToServerApi } from '../utils/aghaApiClient';
 import { buildThermalTicketHtml } from '../utils/thermalPrintHtml';
 import { formatKarachiBillStamp } from '../utils/karachiTime';
 
@@ -21,6 +22,7 @@ interface PrinterBridgePanelProps {
   onUpdateSettings: (patch: Partial<PrinterBridgeSettings>) => void;
   onSimulateMobileOrder: () => void;
   onReprintJob: (job: PrintQueueJob) => void;
+  onClearPendingQueue?: () => void;
 }
 
 const LOCAL_PRINTER_ROUTES_KEY = 'agha_pos_printer_routes_v1';
@@ -79,6 +81,7 @@ export function PrinterBridgePanel({
   onUpdateSettings,
   onSimulateMobileOrder,
   onReprintJob,
+  onClearPendingQueue,
 }: PrinterBridgePanelProps) {
   const [activePrinters, setActivePrinters] = useState<{ name: string; isDefault: boolean }[]>([]);
   const [detecting, setDetecting] = useState(false);
@@ -91,6 +94,7 @@ export function PrinterBridgePanel({
   const [manualKitchenName, setManualKitchenName] = useState('');
   const [manualReceiptName, setManualReceiptName] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
+  const [clearingQueue, setClearingQueue] = useState(false);
   const [testPrintingKind, setTestPrintingKind] = useState<'kot' | 'receipt' | null>(null);
   const [syncMessage, setSyncMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -326,6 +330,32 @@ export function PrinterBridgePanel({
       });
     } finally {
       setSyncBusy(false);
+    }
+  };
+
+  const handleClearPendingQueue = async () => {
+    setClearingQueue(true);
+    setSyncMessage(null);
+    try {
+      onClearPendingQueue?.();
+      if (settings.serverUrl && settings.bridgeToken) {
+        const res = await clearPendingPrintQueueApi(settings.serverUrl, settings.bridgeToken);
+        if (res.ok) {
+          setSyncMessage({
+            ok: true,
+            text: `Pending print queue cleared (${res.cleared ?? 0} job(s)) and order cursor locked to Order #${res.cursorOrderId ?? 0}. Only brand-new orders will auto-print.`,
+          });
+        } else {
+          setSyncMessage({
+            ok: false,
+            text: `Cleared locally, but server returned: ${res.error || 'Upload updated printer-queue.php'}`,
+          });
+        }
+      } else {
+        setSyncMessage({ ok: true, text: 'Cleared pending local print jobs.' });
+      }
+    } finally {
+      setClearingQueue(false);
     }
   };
 
@@ -724,13 +754,29 @@ export function PrinterBridgePanel({
       </section>
 
       <section className="surface-card p-6">
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
-            Auto-Print Queue Log
-          </h2>
-          <span className="font-mono text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
-            {queue.length} jobs
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <div>
+            <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
+              Auto-Print Queue Log
+            </h2>
+            <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+              Monotonic cursor active — each new order prints once with zero auto-requeue loops.
+            </p>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <span className="font-mono text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
+              {queue.length} jobs
+            </span>
+            <button
+              type="button"
+              disabled={clearingQueue}
+              onClick={() => void handleClearPendingQueue()}
+              className="btn-secondary btn-sm"
+            >
+              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>{clearingQueue ? 'Clearing...' : 'Clear Pending Queue'}</span>
+            </button>
+          </div>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
@@ -759,11 +805,18 @@ export function PrinterBridgePanel({
                       className={`font-semibold ${
                         job.status === 'printed'
                           ? 'text-emerald-700 dark:text-emerald-400'
+                          : job.status === 'failed'
+                          ? 'text-red-600 dark:text-red-400'
                           : 'text-amber-700 dark:text-amber-400'
                       }`}
                     >
                       {job.status}
                     </span>
+                    {job.error && (
+                      <div className="text-[10px] text-slate-500 dark:text-zinc-400 max-w-[200px] truncate">
+                        {job.error}
+                      </div>
+                    )}
                   </td>
                   <td className="py-2.5 text-right">
                     <button

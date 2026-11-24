@@ -8,6 +8,7 @@ import {
   PosOrder,
   PrintQueueJob,
   ProductSize,
+  RiderLocationRecord,
   RiderRecord,
   StaffAccountRecord,
   StaffRole,
@@ -43,6 +44,7 @@ export interface BootstrapResponse {
   orders?: PosOrder[];
   customers?: CustomerRecord[];
   riders?: RiderRecord[];
+  riderLocations?: RiderLocationRecord[];
   staff?: StaffAccountRecord[];
   categories?: string[];
   products?: MenuProduct[];
@@ -209,12 +211,20 @@ export async function loginStaffApi(
   }
 }
 
-function normalizeSource(raw: unknown): OrderSource {
-  const s = String(raw || 'POS').toUpperCase();
-  if (s.includes('WHATSAPP') || s.includes('WA_BOT')) return 'WHATSAPP';
-  if (s.includes('MOBILE') || s.includes('APP')) return 'MOBILE_APP';
-  if (s.includes('WEB')) return 'WEB';
+function normalizeSource(raw: unknown, row?: Record<string, unknown>): OrderSource {
+  // Always prioritize authoritative DB staff IDs so Cashier & Waiter orders NEVER land in Mobile App
+  if (row) {
+    if (Number(row.waiter_id || 0) > 0) return 'WAITER';
+    if (Number(row.cashier_id || 0) > 0) return 'POS';
+    if (String(row.notes || '').toUpperCase().startsWith('[WHATSAPP]')) return 'WHATSAPP';
+  }
+  const s = String(raw || '').trim().toUpperCase();
+  if (!s) return 'POS';
   if (s.includes('WAITER')) return 'WAITER';
+  if (s.includes('POS') || s.includes('CASHIER') || s.includes('COUNTER') || s.includes('DESKTOP')) return 'POS';
+  if (s.includes('WHATSAPP') || s.includes('WA_BOT')) return 'WHATSAPP';
+  if (s.includes('MOBILE') || s.includes('ANDROID') || s.includes('IOS') || s === 'APP' || s.includes('CUSTOMER_APP')) return 'MOBILE_APP';
+  if (s.includes('WEB') || s.includes('ONLINE')) return 'WEB';
   return 'POS';
 }
 
@@ -336,16 +346,121 @@ export async function fetchMenuApi(
   }
 }
 
+function mapApiOrders(rawOrders: unknown): PosOrder[] {
+  if (!Array.isArray(rawOrders)) return [];
+  return rawOrders.map((o: Record<string, unknown>) => ({
+    id: Number(o.id),
+    orderNumber: String(o.order_number || `AGH-${o.id}`),
+    serviceType: (o.order_type as OrderServiceType) || 'DINE_IN',
+    source: normalizeSource(o.source || o.derived_source || '', o),
+    status: normalizeStatus(o.status),
+    paymentStatus: String(o.payment_status) === 'Paid' ? 'Paid' : 'Unpaid',
+    paymentMethod:
+      String(o.payment_method) === 'Cash'
+        ? 'Cash'
+        : String(o.payment_method) === 'COD'
+        ? 'COD'
+        : 'At counter',
+    tableNumber: o.table_number ? String(o.table_number) : undefined,
+    customerName: String(o.customer_name || 'Walk-in Customer'),
+    customerPhone: String(o.customer_phone || ''),
+    deliveryAddress: o.delivery_address ? String(o.delivery_address) : undefined,
+    riderId: o.rider_id ? Number(o.rider_id) : null,
+    riderName: o.rider_name ? String(o.rider_name) : null,
+    riderStatus: (o.rider_status as PosOrder['riderStatus']) || null,
+    waiterName: o.waiter_name ? String(o.waiter_name) : null,
+    items: Array.isArray(o.items)
+      ? (o.items as Record<string, unknown>[]).map((it) => ({
+          name: String(it.item_name || it.name || 'Item'),
+          category: it.category_name ? String(it.category_name) : undefined,
+          sizeName: it.size_name ? String(it.size_name) : undefined,
+          qty: Number(it.quantity || it.qty || 1),
+          unitPrice: Number(it.unit_price || 0),
+          lineTotal: Number(it.line_total || 0),
+          note: it.notes ? String(it.notes) : undefined,
+        }))
+      : [],
+    subtotal: Number(o.subtotal || o.grand_total || 0),
+    discount: Number(o.discount || 0),
+    deliveryCharge: Number(o.delivery_charge || 0),
+    grandTotal: Number(o.grand_total || 0),
+    notes: o.notes ? String(o.notes) : undefined,
+    kotSent: Boolean(o.sent_at),
+    kotPrintCount: Number(o.kot_print_count || 0),
+    receiptPrintCount: Number(o.receipt_print_count || 0),
+    createdAt: String(o.created_at || ''),
+  }));
+}
+
+function mapApiPrintQueue(rawQueue: unknown): PrintQueueJob[] | undefined {
+  if (!Array.isArray(rawQueue)) return undefined;
+  return rawQueue.map((j: Record<string, unknown>) => {
+    let parsedLines: { text: string; bold?: boolean; size?: number }[] = [];
+    try {
+      const decoded =
+        typeof j.job_payload === 'string' ? JSON.parse(j.job_payload) : j.job_payload;
+      if (Array.isArray(decoded?.lines)) {
+        parsedLines = decoded.lines;
+      }
+    } catch {
+      parsedLines = [];
+    }
+    return {
+      id: Number(j.id),
+      orderId: Number(j.order_id || 0),
+      orderNumber: String(j.order_number || `AGH-${j.order_id}`),
+      kind: String(j.job_kind) === 'receipt' ? 'receipt' : 'kot',
+      source: normalizeSource(j.source || 'POS'),
+      printerName: String(j.printer_name || 'Default Printer'),
+      status: (j.status as PrintQueueJob['status']) || 'queued',
+      lines: parsedLines,
+      createdAt: String(j.requested_at || ''),
+      completedAt: j.completed_at ? String(j.completed_at) : undefined,
+      error: j.error_message ? String(j.error_message) : undefined,
+    };
+  });
+}
+
+export async function fetchLiveOrdersApi(
+  serverUrl: string,
+  token: string
+): Promise<{ ok: boolean; orders?: PosOrder[]; printQueue?: PrintQueueJob[]; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php?action=live_orders&_t=${Date.now()}`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: buildHeaders(token),
+      signal: AbortSignal.timeout(10000),
+    });
+    const { data } = await safeParseJsonResponse(res);
+    if (res.ok && data && data.ok) {
+      return {
+        ok: true,
+        orders: mapApiOrders(data.orders),
+        printQueue: mapApiPrintQueue(data.printer_queue),
+      };
+    }
+    // Graceful fallback if older pos-desktop.php doesn't have live_orders yet
+    const boot = await fetchBootstrapApi(serverUrl, token, false, true);
+    return { ok: boot.ok, orders: boot.orders, printQueue: boot.printQueue, error: boot.error };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Live orders sync error' };
+  }
+}
+
 export async function fetchBootstrapApi(
   serverUrl: string,
   token: string,
-  bustImages = false
+  bustImages = false,
+  skipMenu = false
 ): Promise<BootstrapResponse> {
   if (!token.trim()) {
     return { ok: false, error: 'Missing X-Printer-Token.' };
   }
   const bust = bustImages ? String(Date.now()) : undefined;
-  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php?action=bootstrap&_t=${Date.now()}`;
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php?action=bootstrap${skipMenu ? '&skip_menu=1' : ''}&_t=${Date.now()}`;
   const res = await fetch(endpoint, {
     method: 'GET',
     cache: 'no-store',
@@ -360,59 +475,7 @@ export async function fetchBootstrapApi(
     return { ok: false, error: String(data.error || `Bootstrap failed (${res.status})`) };
   }
 
-  const orders: PosOrder[] = Array.isArray(data.orders)
-    ? data.orders.map((o: Record<string, unknown>) => ({
-        id: Number(o.id),
-        orderNumber: String(o.order_number || `AGH-${o.id}`),
-        serviceType: (o.order_type as OrderServiceType) || 'DINE_IN',
-        source: normalizeSource(
-          o.source ||
-            (String(o.notes || '').toUpperCase().startsWith('[WHATSAPP]')
-              ? 'WHATSAPP'
-              : o.waiter_id
-              ? 'WAITER'
-              : o.cashier_id
-              ? 'POS'
-              : 'WEB')
-        ),
-        status: normalizeStatus(o.status),
-        paymentStatus: String(o.payment_status) === 'Paid' ? 'Paid' : 'Unpaid',
-        paymentMethod:
-          String(o.payment_method) === 'Cash'
-            ? 'Cash'
-            : String(o.payment_method) === 'COD'
-            ? 'COD'
-            : 'At counter',
-        tableNumber: o.table_number ? String(o.table_number) : undefined,
-        customerName: String(o.customer_name || 'Walk-in Customer'),
-        customerPhone: String(o.customer_phone || ''),
-        deliveryAddress: o.delivery_address ? String(o.delivery_address) : undefined,
-        riderId: o.rider_id ? Number(o.rider_id) : null,
-        riderName: o.rider_name ? String(o.rider_name) : null,
-        riderStatus: (o.rider_status as PosOrder['riderStatus']) || null,
-        waiterName: o.waiter_name ? String(o.waiter_name) : null,
-        items: Array.isArray(o.items)
-          ? (o.items as Record<string, unknown>[]).map((it) => ({
-              name: String(it.item_name || it.name || 'Item'),
-              category: it.category_name ? String(it.category_name) : undefined,
-              sizeName: it.size_name ? String(it.size_name) : undefined,
-              qty: Number(it.quantity || it.qty || 1),
-              unitPrice: Number(it.unit_price || 0),
-              lineTotal: Number(it.line_total || 0),
-              note: it.notes ? String(it.notes) : undefined,
-            }))
-          : [],
-        subtotal: Number(o.subtotal || o.grand_total || 0),
-        discount: Number(o.discount || 0),
-        deliveryCharge: Number(o.delivery_charge || 0),
-        grandTotal: Number(o.grand_total || 0),
-        notes: o.notes ? String(o.notes) : undefined,
-        kotSent: Boolean(o.sent_at),
-        kotPrintCount: Number(o.kot_print_count || 0),
-        receiptPrintCount: Number(o.receipt_print_count || 0),
-        createdAt: String(o.created_at || ''),
-      }))
-    : [];
+  const orders = mapApiOrders(data.orders);
 
   const customers: CustomerRecord[] = Array.isArray(data.customers)
     ? data.customers.map((c: Record<string, unknown>) => ({
@@ -451,45 +514,44 @@ export async function fetchBootstrapApi(
     : undefined;
 
   const products = mapApiProducts(data.products, serverUrl, bust);
-
-  const printQueue: PrintQueueJob[] | undefined = Array.isArray(data.printer_queue)
-    ? data.printer_queue.map((j: Record<string, unknown>) => {
-        let parsedLines: { text: string; bold?: boolean; size?: number }[] = [];
-        try {
-          const decoded =
-            typeof j.job_payload === 'string' ? JSON.parse(j.job_payload) : j.job_payload;
-          if (Array.isArray(decoded?.lines)) {
-            parsedLines = decoded.lines;
-          }
-        } catch {
-          parsedLines = [];
-        }
-        return {
-          id: Number(j.id),
-          orderId: Number(j.order_id || 0),
-          orderNumber: String(j.order_number || `AGH-${j.order_id}`),
-          kind: String(j.job_kind) === 'receipt' ? 'receipt' : 'kot',
-          source: normalizeSource(j.source || 'POS'),
-          printerName: String(j.printer_name || 'Default Printer'),
-          status: (j.status as PrintQueueJob['status']) || 'queued',
-          lines: parsedLines,
-          createdAt: String(j.requested_at || ''),
-          completedAt: j.completed_at ? String(j.completed_at) : undefined,
-          error: j.error_message ? String(j.error_message) : undefined,
-        };
-      })
-    : undefined;
+  const printQueue = mapApiPrintQueue(data.printer_queue);
 
   const settingsObj =
     data.settings && typeof data.settings === 'object'
       ? (data.settings as Record<string, unknown>)
       : {};
 
+  const riderLocations: RiderLocationRecord[] = Array.isArray(data.rider_locations)
+    ? (data.rider_locations as Record<string, unknown>[])
+        .map((loc) => ({
+          riderId: Number(loc.rider_id || 0),
+          riderName: loc.rider_name ? String(loc.rider_name) : undefined,
+          riderPhone: loc.rider_phone ? String(loc.rider_phone) : undefined,
+          orderId: loc.order_id ? Number(loc.order_id) : null,
+          orderNumber: loc.order_number ? String(loc.order_number) : null,
+          latitude: Number(loc.latitude),
+          longitude: Number(loc.longitude),
+          speedKmh: loc.speed_kmh !== undefined && loc.speed_kmh !== null ? Number(loc.speed_kmh) : null,
+          heading: loc.heading !== undefined && loc.heading !== null ? Number(loc.heading) : null,
+          recordedAt: String(loc.recorded_at || new Date().toISOString()),
+        }))
+        .filter(
+          (l) =>
+            l.riderId > 0 &&
+            Number.isFinite(l.latitude) &&
+            Number.isFinite(l.longitude) &&
+            Math.abs(l.latitude) <= 90 &&
+            Math.abs(l.longitude) <= 180 &&
+            (l.latitude !== 0 || l.longitude !== 0)
+        )
+    : [];
+
   return {
     ok: true,
     orders,
     customers,
     riders,
+    riderLocations,
     staff,
     categories,
     products,
@@ -497,6 +559,65 @@ export async function fetchBootstrapApi(
     kitchenPrinterName: String(settingsObj.kitchen_printer_name || ''),
     cashierPrinterName: String(settingsObj.cashier_printer_name || ''),
   };
+}
+
+export async function fetchRiderLocationsApi(
+  serverUrl: string,
+  token: string
+): Promise<{ ok: boolean; locations: RiderLocationRecord[]; error?: string }> {
+  if (!token.trim()) {
+    return { ok: false, locations: [], error: 'Offline mode' };
+  }
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php?action=rider_locations&_t=${Date.now()}`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: buildHeaders(token),
+      signal: AbortSignal.timeout(7000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) {
+      return { ok: false, locations: [], error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    }
+    if (!res.ok || !data.ok) {
+      return { ok: false, locations: [], error: String(data.error || `HTTP ${res.status}`) };
+    }
+    const rawList = Array.isArray(data.locations)
+      ? data.locations
+      : Array.isArray(data.rider_locations)
+      ? data.rider_locations
+      : [];
+    const locations: RiderLocationRecord[] = (rawList as Record<string, unknown>[])
+      .map((loc) => ({
+        riderId: Number(loc.rider_id || 0),
+        riderName: loc.rider_name ? String(loc.rider_name) : undefined,
+        riderPhone: loc.rider_phone ? String(loc.rider_phone) : undefined,
+        orderId: loc.order_id ? Number(loc.order_id) : null,
+        orderNumber: loc.order_number ? String(loc.order_number) : null,
+        latitude: Number(loc.latitude),
+        longitude: Number(loc.longitude),
+        speedKmh: loc.speed_kmh !== undefined && loc.speed_kmh !== null ? Number(loc.speed_kmh) : null,
+        heading: loc.heading !== undefined && loc.heading !== null ? Number(loc.heading) : null,
+        recordedAt: String(loc.recorded_at || new Date().toISOString()),
+      }))
+      .filter(
+        (l) =>
+          l.riderId > 0 &&
+          Number.isFinite(l.latitude) &&
+          Number.isFinite(l.longitude) &&
+          Math.abs(l.latitude) <= 90 &&
+          Math.abs(l.longitude) <= 180 &&
+          (l.latitude !== 0 || l.longitude !== 0)
+      );
+    return { ok: true, locations };
+  } catch (err) {
+    return {
+      ok: false,
+      locations: [],
+      error: err instanceof Error ? err.message : 'GPS fetch error',
+    };
+  }
 }
 
 export async function syncPrintersToServerApi(
@@ -530,6 +651,42 @@ export async function syncPrintersToServerApi(
       data.message ||
       'Unified printer saved to agha.pizza! Website, Mobile App, and Desktop POS now share this printer.',
   };
+}
+
+export async function clearPendingPrintQueueApi(
+  serverUrl: string,
+  token: string
+): Promise<{ ok: boolean; cleared?: number; cursorOrderId?: number; error?: string }> {
+  if (!token.trim()) {
+    return { ok: false, error: 'Offline mode' };
+  }
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/printer-queue.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: buildHeaders(token),
+      body: JSON.stringify({ action: 'clear_pending' }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) {
+      return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: String(data.error || `HTTP ${res.status}`) };
+    }
+    return {
+      ok: true,
+      cleared: Number(data.cleared || 0),
+      cursorOrderId: Number(data.cursor_order_id || 0),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not reach printer-queue.php',
+    };
+  }
 }
 
 export async function remoteCreateOrderApi(

@@ -77,6 +77,20 @@ export interface RiderRecord {
   active: boolean;
 }
 
+export interface RiderLocationRecord {
+  riderId: number;
+  riderName?: string;
+  riderPhone?: string;
+  orderId?: number | null;
+  orderNumber?: string | null;
+  latitude: number;
+  longitude: number;
+  speedKmh?: number | null;
+  heading?: number | null;
+  recordedAt: string;
+  isSimulated?: boolean;
+}
+
 export interface PosOrder {
   id: number;
   orderNumber: string;
