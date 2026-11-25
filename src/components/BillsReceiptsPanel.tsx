@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Check, Eye, Printer, Receipt, Search, Trash2 } from 'lucide-react';
+import { Check, Eye, Printer, Receipt, Search } from 'lucide-react';
 import { PosOrder, PrinterBridgeSettings } from '../types/pos';
 import { ThermalBillCard } from './ThermalBillCard';
 
@@ -10,7 +10,6 @@ interface BillsReceiptsPanelProps {
   onPrintOrder: (order: PosOrder, kind: 'kot' | 'receipt') => void;
   onTakePayment: (orderId: number) => void;
   onPreviewBill: (order: PosOrder) => void;
-  onDeleteOrder?: (orderId: number) => Promise<{ ok: boolean; message: string } | void> | void;
 }
 
 export function BillsReceiptsPanel({
@@ -20,15 +19,11 @@ export function BillsReceiptsPanel({
   onPrintOrder,
   onTakePayment,
   onPreviewBill,
-  onDeleteOrder,
 }: BillsReceiptsPanelProps) {
   const [filter, setFilter] = useState<'ALL' | 'Paid' | 'Unpaid'>('ALL');
   const [search, setSearch] = useState('');
   const [selectedOrderId, setSelectedOrderId] = useState<number | null>(orders[0]?.id || null);
   const [previewKind, setPreviewKind] = useState<'receipt' | 'kot'>('receipt');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
-  const [deleteNotice, setDeleteNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const visibleBills = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -36,9 +31,9 @@ export function BillsReceiptsPanel({
       const payOk = filter === 'ALL' || o.paymentStatus === filter;
       const qOk =
         !q ||
-        o.orderNumber.toLowerCase().includes(q) ||
-        o.customerName.toLowerCase().includes(q) ||
-        o.customerPhone.toLowerCase().includes(q);
+        String(o.orderNumber || '').toLowerCase().includes(q) ||
+        String(o.customerName || '').toLowerCase().includes(q) ||
+        String(o.customerPhone || '').toLowerCase().includes(q);
       return payOk && qOk;
     });
   }, [orders, filter, search]);
@@ -65,25 +60,6 @@ export function BillsReceiptsPanel({
           Dedicated cashier billing &amp; thermal invoice console with Agha Pizza logo, print counter, and direct printer dispatch.
         </p>
       </div>
-
-      {deleteNotice && (
-        <div
-          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs font-medium ${
-            deleteNotice.ok
-              ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
-              : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
-          }`}
-        >
-          <span>{deleteNotice.text}</span>
-          <button
-            type="button"
-            onClick={() => setDeleteNotice(null)}
-            className="text-[11px] underline cursor-pointer shrink-0"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-[1fr_360px]">
         <section className="surface-card p-6 space-y-4">
@@ -226,54 +202,6 @@ export function BillsReceiptsPanel({
                                 <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
                                 <span>Pay</span>
                               </button>
-                            )}
-                            {onDeleteOrder && (
-                              confirmDeleteId === bill.id ? (
-                                <div className="inline-flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    disabled={deletingId === bill.id}
-                                    onClick={async (e) => {
-                                      e.stopPropagation();
-                                      setDeletingId(bill.id);
-                                      try {
-                                        const res = await onDeleteOrder(bill.id);
-                                        setConfirmDeleteId(null);
-                                        if (res && typeof res === 'object' && 'message' in res) {
-                                          setDeleteNotice({ ok: res.ok, text: `${bill.orderNumber}: ${res.message}` });
-                                        }
-                                      } finally {
-                                        setDeletingId(null);
-                                      }
-                                    }}
-                                    className="btn-primary btn-sm"
-                                  >
-                                    {deletingId === bill.id ? '...' : 'Confirm'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setConfirmDeleteId(null);
-                                    }}
-                                    className="btn-secondary btn-sm"
-                                  >
-                                    No
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  title="Delete order permanently"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setConfirmDeleteId(bill.id);
-                                  }}
-                                  className="btn-danger-outline btn-sm px-2"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                </button>
-                              )
                             )}
                           </div>
                         </td>

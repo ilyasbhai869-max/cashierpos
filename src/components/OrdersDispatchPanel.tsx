@@ -1,39 +1,47 @@
 import { useMemo, useState } from 'react';
-import { Check, Eye, Printer, Receipt, Search, Trash2, Truck } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  Eye,
+  Printer,
+  Receipt,
+  RefreshCw,
+  Search,
+  Truck,
+} from 'lucide-react';
 import { OrderServiceType, PosOrder, RiderRecord } from '../types/pos';
 
 interface OrdersDispatchPanelProps {
   orders: PosOrder[];
   riders: RiderRecord[];
+  syncingOrders?: boolean;
+  syncError?: string | null;
+  lastSyncedLabel?: string | null;
+  onRefreshOrders?: () => void;
   onAssignRider: (orderId: number, riderId: number) => void;
   onPrintOrder: (order: PosOrder, kind: 'kot' | 'receipt') => void;
   onPreviewBill: (order: PosOrder) => void;
   onTakePayment: (orderId: number) => void;
   onUpdateStatus: (orderId: number, status: PosOrder['status']) => void;
-  onDeleteOrder?: (orderId: number) => Promise<{ ok: boolean; message: string } | void> | void;
-  onDeleteAllOrders?: () => Promise<{ ok: boolean; message: string } | void> | void;
   onOpenBills: () => void;
 }
 
 export function OrdersDispatchPanel({
   orders,
   riders,
+  syncingOrders = false,
+  syncError = null,
+  lastSyncedLabel = null,
+  onRefreshOrders,
   onAssignRider,
   onPrintOrder,
   onPreviewBill,
   onTakePayment,
   onUpdateStatus,
-  onDeleteOrder,
-  onDeleteAllOrders,
   onOpenBills,
 }: OrdersDispatchPanelProps) {
   const [filter, setFilter] = useState<'ALL' | 'POS' | 'ONLINE' | 'WAITER' | OrderServiceType>('ALL');
   const [search, setSearch] = useState('');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
-  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
-  const [deletingAll, setDeletingAll] = useState(false);
-  const [deleteNotice, setDeleteNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const visibleOrders = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -48,18 +56,23 @@ export function OrdersDispatchPanel({
           : filter === 'WAITER'
           ? o.source === 'WAITER'
           : o.serviceType === filter;
+      const orderNum = String(o.orderNumber || '').toLowerCase();
+      const custName = String(o.customerName || '').toLowerCase();
+      const custPhone = String(o.customerPhone || '').toLowerCase();
+      const tableNum = String(o.tableNumber || '').toLowerCase();
       const qOk =
         !q ||
-        o.orderNumber.toLowerCase().includes(q) ||
-        o.customerName.toLowerCase().includes(q) ||
-        o.customerPhone.toLowerCase().includes(q);
+        orderNum.includes(q) ||
+        custName.includes(q) ||
+        custPhone.includes(q) ||
+        tableNum.includes(q);
       return typeOk && qOk;
     });
   }, [orders, filter, search]);
 
   const paidSales = orders
     .filter((o) => o.paymentStatus === 'Paid')
-    .reduce((sum, o) => sum + o.grandTotal, 0);
+    .reduce((sum, o) => sum + (Number(o.grandTotal) || 0), 0);
   const posCount = orders.filter((o) => o.source === 'POS').length;
   const onlineCount = orders.filter(
     (o) => o.source === 'WEB' || o.source === 'MOBILE_APP' || o.source === 'WHATSAPP'
@@ -71,114 +84,85 @@ export function OrdersDispatchPanel({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-zinc-800 pb-5">
         <div>
-          <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-zinc-50">
+          <h1 className="font-display text-2xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-zinc-50">
             Live Orders Queue
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
-            Smart live sync · Counter (POS), Waiter App, WhatsApp, and Website (<span className="font-mono">agha.pizza</span>) orders.
+            Counter (POS), Waiter App, WhatsApp, and Website (<span className="font-mono">agha.pizza</span>) orders
+            {lastSyncedLabel ? (
+              <span className="font-mono text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
+                {' '}· Synced {lastSyncedLabel}
+              </span>
+            ) : null}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onRefreshOrders && (
+            <button
+              type="button"
+              disabled={syncingOrders}
+              onClick={onRefreshOrders}
+              className="btn-secondary btn-md whitespace-nowrap shrink-0"
+            >
+              <RefreshCw
+                className={`h-[15px] w-[15px] ${syncingOrders ? 'animate-spin' : ''}`}
+                strokeWidth={1.75}
+              />
+              <span>{syncingOrders ? 'Refreshing...' : 'Refresh Orders'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenBills}
-            className="btn-secondary btn-md"
+            className="btn-primary btn-md whitespace-nowrap shrink-0"
           >
             <Receipt className="h-[15px] w-[15px]" strokeWidth={1.75} />
             <span>Open Bill &amp; Receipt</span>
           </button>
-          {onDeleteAllOrders && (
-            <button
-              type="button"
-              disabled={orders.length === 0 || deletingAll}
-              onClick={() => setConfirmDeleteAll(true)}
-              className="btn-danger-outline btn-md"
-            >
-              <Trash2 className="h-[15px] w-[15px]" strokeWidth={1.75} />
-              <span>Delete All Orders</span>
-            </button>
-          )}
         </div>
       </div>
 
-      {confirmDeleteAll && onDeleteAllOrders && (
-        <div className="rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 p-4 flex flex-wrap items-center justify-between gap-3">
-          <span className="text-xs sm:text-sm font-medium text-red-900 dark:text-red-200">
-            Permanently delete ALL {orders.length} orders from POS &amp; agha.pizza? Customers, Menu &amp; Riders stay safe.
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={deletingAll}
-              onClick={() => setConfirmDeleteAll(false)}
-              className="btn-secondary btn-sm"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={deletingAll}
-              onClick={async () => {
-                setDeletingAll(true);
-                try {
-                  const res = await onDeleteAllOrders();
-                  setConfirmDeleteAll(false);
-                  if (res && typeof res === 'object' && 'message' in res) {
-                    setDeleteNotice({ ok: res.ok, text: res.message });
-                  }
-                } finally {
-                  setDeletingAll(false);
-                }
-              }}
-              className="btn-primary btn-sm"
-            >
-              {deletingAll ? 'Deleting All...' : 'Confirm Delete All'}
-            </button>
+      {syncError && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 text-xs text-amber-950 dark:text-amber-200">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" strokeWidth={1.75} />
+            <span className="leading-relaxed">{syncError}</span>
           </div>
+          {onRefreshOrders && (
+            <button
+              type="button"
+              onClick={onRefreshOrders}
+              disabled={syncingOrders}
+              className="btn-secondary btn-sm shrink-0"
+            >
+              Retry Sync
+            </button>
+          )}
         </div>
       )}
 
-      {deleteNotice && (
-        <div
-          className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-xs font-medium ${
-            deleteNotice.ok
-              ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200'
-              : 'border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-200'
-          }`}
-        >
-          <span>{deleteNotice.text}</span>
-          <button
-            type="button"
-            onClick={() => setDeleteNotice(null)}
-            className="text-[11px] underline cursor-pointer shrink-0"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 surface-card p-5">
-        <div>
-          <div className="text-xs text-slate-500 dark:text-zinc-400">Active Shift Orders</div>
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4 surface-card p-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-100 dark:divide-zinc-800">
+        <div className="pt-1 sm:pt-0 sm:pr-4">
+          <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">Active Shift Orders</div>
           <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-zinc-100 tabular-nums">
             {orders.length}
           </div>
         </div>
-        <div>
-          <div className="text-xs text-slate-500 dark:text-zinc-400">Online (Web / App)</div>
+        <div className="pt-3 sm:pt-0 sm:px-4">
+          <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">Online (Web / App)</div>
           <div className="mt-1 font-mono text-2xl font-bold text-[#c8172c] dark:text-red-400 tabular-nums">
             {onlineCount}
           </div>
         </div>
-        <div>
-          <div className="text-xs text-slate-500 dark:text-zinc-400">Collected Cash Sales</div>
+        <div className="pt-3 sm:pt-0 sm:px-4">
+          <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">Collected Cash Sales</div>
           <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-zinc-100 tabular-nums">
             Rs. {paidSales.toLocaleString()}
           </div>
         </div>
-        <div>
-          <div className="text-xs text-slate-500 dark:text-zinc-400">Delivery Orders</div>
+        <div className="pt-3 sm:pt-0 sm:pl-4">
+          <div className="text-xs font-medium text-slate-500 dark:text-zinc-400">Delivery Orders</div>
           <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-zinc-100 tabular-nums">
             {deliveryCount}
           </div>
@@ -188,7 +172,7 @@ export function OrdersDispatchPanel({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900 p-1">
           {([
-            ['ALL', 'All'],
+            ['ALL', `All (${orders.length})`],
             ['POS', `Counter (${posCount})`],
             ['WAITER', `Waiter (${waiterCount})`],
             ['ONLINE', `Online (${onlineCount})`],
@@ -220,30 +204,75 @@ export function OrdersDispatchPanel({
             type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Find order # or phone..."
+            placeholder="Find order #, table, phone..."
             className="input-clean pl-9 py-1.5"
           />
         </div>
       </div>
 
-      {!visibleOrders.length ? (
-        <div className="surface-card p-10 text-center">
+      {syncingOrders && orders.length === 0 ? (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {[0, 1, 2, 3].map((idx) => (
+            <div key={idx} className="surface-card p-5 space-y-4 animate-pulse">
+              <div className="flex items-start justify-between border-b border-slate-100 dark:border-zinc-800 pb-3">
+                <div className="space-y-2">
+                  <div className="h-4 w-44 rounded bg-slate-200 dark:bg-zinc-800" />
+                  <div className="h-3.5 w-32 rounded bg-slate-100 dark:bg-zinc-800/80" />
+                </div>
+                <div className="h-5 w-20 rounded bg-slate-200 dark:bg-zinc-800" />
+              </div>
+              <div className="space-y-2">
+                <div className="h-3 w-full rounded bg-slate-100 dark:bg-zinc-800/70" />
+                <div className="h-3 w-3/4 rounded bg-slate-100 dark:bg-zinc-800/70" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : !visibleOrders.length ? (
+        <div className="surface-card p-10 text-center space-y-3">
           <div className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-            No orders in this shift
+            {orders.length === 0 ? 'No live orders in this shift yet' : 'No orders match this filter'}
           </div>
-          <p className="mt-1 text-xs text-slate-500 dark:text-zinc-400">
-            New POS counter orders or incoming mobile app orders will appear here automatically.
+          <p className="text-xs text-slate-500 dark:text-zinc-400 max-w-md mx-auto">
+            {orders.length === 0
+              ? 'New POS counter orders, Waiter tickets, and online agha.pizza orders appear here automatically.'
+              : 'Try switching back to All or clearing the search box.'}
           </p>
+          <div className="pt-1 flex items-center justify-center gap-2">
+            {orders.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilter('ALL');
+                  setSearch('');
+                }}
+                className="btn-secondary btn-sm"
+              >
+                Show All Orders
+              </button>
+            )}
+            {onRefreshOrders && (
+              <button
+                type="button"
+                disabled={syncingOrders}
+                onClick={onRefreshOrders}
+                className="btn-primary btn-sm"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingOrders ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+                <span>Sync Live Orders</span>
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {visibleOrders.map((order) => (
             <article
               key={order.id}
-              className="surface-card p-5 space-y-4"
+              className="surface-card p-5 space-y-4 transition-colors hover:border-slate-300 dark:hover:border-zinc-700"
             >
-              <div className="flex items-start justify-between gap-4 border-b border-slate-100 dark:border-zinc-800 pb-3">
-                <div>
+              <div className="flex items-start justify-between gap-4 border-b border-slate-100 dark:border-zinc-800 pb-3.5">
+                <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-zinc-400">
                     <span className="font-mono text-sm font-bold text-slate-900 dark:text-zinc-100">
                       {order.orderNumber}
@@ -265,11 +294,11 @@ export function OrdersDispatchPanel({
                           ? 'font-semibold text-emerald-700 dark:text-emerald-400'
                           : order.source === 'WAITER'
                           ? 'font-semibold text-blue-700 dark:text-blue-400'
-                          : 'font-mono'
+                          : 'font-mono text-slate-600 dark:text-zinc-300'
                       }
                     >
                       {order.source === 'WHATSAPP'
-                        ? 'WhatsApp Order'
+                        ? 'WhatsApp'
                         : order.source === 'WEB'
                         ? 'Website'
                         : order.source === 'MOBILE_APP'
@@ -279,9 +308,13 @@ export function OrdersDispatchPanel({
                         : 'POS Counter'}
                     </span>
                   </div>
-                  <div className="mt-1 font-display text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                  <div className="mt-1 font-display text-sm font-semibold text-slate-900 dark:text-zinc-100 truncate">
                     {order.customerName}
-                    {order.customerPhone ? ` · ${order.customerPhone}` : ''}
+                    {order.customerPhone ? (
+                      <span className="font-mono text-xs font-normal text-slate-500 dark:text-zinc-400">
+                        {' '}· {order.customerPhone}
+                      </span>
+                    ) : null}
                   </div>
                   {order.serviceType === 'DELIVERY' && order.deliveryAddress && (
                     <div className="mt-1 text-xs text-slate-600 dark:text-zinc-400">
@@ -292,7 +325,7 @@ export function OrdersDispatchPanel({
 
                 <div className="text-right shrink-0">
                   <div className="font-mono text-base font-bold text-slate-900 dark:text-zinc-100 tabular-nums">
-                    Rs. {order.grandTotal.toLocaleString()}
+                    Rs. {(Number(order.grandTotal) || 0).toLocaleString()}
                   </div>
                   <div
                     className={`mt-0.5 text-xs font-semibold ${
@@ -306,15 +339,16 @@ export function OrdersDispatchPanel({
                 </div>
               </div>
 
-              <div className="space-y-1 text-xs text-slate-700 dark:text-zinc-300">
-                {order.items.map((it, idx) => (
-                  <div key={idx} className="flex justify-between gap-2">
-                    <span>
-                      {it.qty} × {it.name}
+              <div className="space-y-1.5 text-xs text-slate-700 dark:text-zinc-300">
+                {(order.items || []).map((it, idx) => (
+                  <div key={idx} className="flex justify-between gap-3">
+                    <span className="truncate">
+                      <span className="font-mono font-semibold tabular-nums">{it.qty}×</span>{' '}
+                      {it.name}
                       {it.sizeName ? ` (${it.sizeName})` : ''}
                     </span>
-                    <span className="font-mono tabular-nums">
-                      Rs. {it.lineTotal.toLocaleString()}
+                    <span className="font-mono tabular-nums shrink-0 text-slate-600 dark:text-zinc-400">
+                      Rs. {(Number(it.lineTotal) || 0).toLocaleString()}
                     </span>
                   </div>
                 ))}
@@ -337,7 +371,7 @@ export function OrdersDispatchPanel({
                       .filter((r) => r.active)
                       .map((r) => (
                         <option key={r.id} value={r.id}>
-                          {r.name} ({r.phone})
+                          {r.name} {r.phone ? `(${r.phone})` : ''}
                         </option>
                       ))}
                   </select>
@@ -390,52 +424,10 @@ export function OrdersDispatchPanel({
                   <button
                     type="button"
                     onClick={() => onUpdateStatus(order.id, 'Delivered')}
-                    className="btn-dark btn-sm"
+                    className="btn-dark btn-sm ml-auto"
                   >
                     Mark Delivered
                   </button>
-                )}
-
-                {onDeleteOrder && (
-                  confirmDeleteId === order.id ? (
-                    <div className="inline-flex items-center gap-1.5 ml-auto">
-                      <button
-                        type="button"
-                        disabled={deletingId === order.id}
-                        onClick={async () => {
-                          setDeletingId(order.id);
-                          try {
-                            const res = await onDeleteOrder(order.id);
-                            setConfirmDeleteId(null);
-                            if (res && typeof res === 'object' && 'message' in res) {
-                              setDeleteNotice({ ok: res.ok, text: `${order.orderNumber}: ${res.message}` });
-                            }
-                          } finally {
-                            setDeletingId(null);
-                          }
-                        }}
-                        className="btn-primary btn-sm"
-                      >
-                        {deletingId === order.id ? 'Deleting...' : 'Confirm Delete'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(null)}
-                        className="btn-secondary btn-sm"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteId(order.id)}
-                      className="btn-danger-outline btn-sm ml-auto"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                      <span>Delete</span>
-                    </button>
-                  )
                 )}
               </div>
             </article>

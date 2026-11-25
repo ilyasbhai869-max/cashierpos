@@ -1,5 +1,5 @@
 import { FormEvent, useState } from 'react';
-import { Bike, Check, LocateFixed, MapPin, Plus, Trash2, Truck } from 'lucide-react';
+import { Bike, Check, LocateFixed, MapPin, Plus, Truck } from 'lucide-react';
 import { PosOrder, RiderLocationRecord, RiderRecord } from '../types/pos';
 import { RiderLiveMap } from './RiderLiveMap';
 
@@ -12,7 +12,6 @@ interface DeliveryRidersPanelProps {
   serverConnected: boolean;
   onAssignRider: (orderId: number, riderId: number) => void;
   onUpdateStatus: (orderId: number, status: PosOrder['status']) => void;
-  onDeleteOrder?: (orderId: number) => Promise<{ ok: boolean; message: string } | void> | void;
   onAddRider: (name: string, phone: string) => void;
   onToggleRider: (riderId: number) => void;
 }
@@ -26,15 +25,12 @@ export function DeliveryRidersPanel({
   serverConnected,
   onAssignRider,
   onUpdateStatus,
-  onDeleteOrder,
   onAddRider,
   onToggleRider,
 }: DeliveryRidersPanelProps) {
   const [riderName, setRiderName] = useState('');
   const [riderPhone, setRiderPhone] = useState('');
   const [focusedRiderId, setFocusedRiderId] = useState<number | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
 
   const deliveryOrders = orders.filter((o) => o.serviceType === 'DELIVERY');
   const unassignedCount = deliveryOrders.filter((o) => !o.riderId).length;
@@ -171,51 +167,11 @@ export function DeliveryRidersPanel({
                       <button
                         type="button"
                         onClick={() => onUpdateStatus(order.id, 'Delivered')}
-                        className="btn-success btn-sm"
+                        className="btn-success btn-sm ml-auto"
                       >
                         <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
                         <span>Delivered</span>
                       </button>
-                    )}
-
-                    {onDeleteOrder && (
-                      confirmDeleteId === order.id ? (
-                        <div className="inline-flex items-center gap-1 ml-auto">
-                          <button
-                            type="button"
-                            disabled={deletingId === order.id}
-                            onClick={async () => {
-                              setDeletingId(order.id);
-                              try {
-                                await onDeleteOrder(order.id);
-                                setConfirmDeleteId(null);
-                              } finally {
-                                setDeletingId(null);
-                              }
-                            }}
-                            className="btn-primary btn-sm"
-                          >
-                            {deletingId === order.id ? '...' : 'Confirm'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="btn-secondary btn-sm"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(order.id)}
-                          className="btn-danger-outline btn-sm ml-auto"
-                          title="Delete delivery order"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                          <span>Delete</span>
-                        </button>
-                      )
                     )}
                   </div>
                 </div>
@@ -270,10 +226,12 @@ export function DeliveryRidersPanel({
                   <div className="flex items-center gap-2.5 min-w-0">
                     <Bike className="h-4 w-4 text-slate-500 dark:text-zinc-400 shrink-0" strokeWidth={1.75} />
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 text-sm font-medium text-slate-900 dark:text-zinc-100 truncate">
+                      <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-zinc-100 truncate">
                         <span className="truncate">{rider.name}</span>
                         {hasLiveGps && (
-                          <span className="h-2 w-2 rounded-full bg-emerald-500 shrink-0" title="Live GPS active" />
+                          <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
+                            Live GPS
+                          </span>
                         )}
                       </div>
                       <div className="font-mono text-xs text-slate-500 dark:text-zinc-400">

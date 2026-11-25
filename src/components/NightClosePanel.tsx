@@ -25,16 +25,16 @@ export function NightClosePanel({
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const paidOrders = orders.filter((o) => o.paymentStatus === 'Paid');
-  const paidSales = paidOrders.reduce((s, o) => s + o.grandTotal, 0);
+  const paidSales = paidOrders.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0);
   const unpaidTotal = orders
     .filter((o) => o.paymentStatus !== 'Paid')
-    .reduce((s, o) => s + o.grandTotal, 0);
-  const grossSales = orders.reduce((s, o) => s + o.grandTotal, 0);
+    .reduce((s, o) => s + (Number(o.grandTotal) || 0), 0);
+  const grossSales = orders.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0);
 
   const channels = useMemo(() => {
     const sum = (list: PosOrder[]) => ({
       count: list.length,
-      total: list.reduce((s, o) => s + o.grandTotal, 0),
+      total: list.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0),
     });
     return {
       pos: sum(orders.filter((o) => o.source === 'POS')),
@@ -49,10 +49,10 @@ export function NightClosePanel({
     if (!q) return orders;
     return orders.filter(
       (o) =>
-        o.orderNumber.toLowerCase().includes(q) ||
-        o.customerName.toLowerCase().includes(q) ||
-        o.customerPhone.toLowerCase().includes(q) ||
-        o.source.toLowerCase().includes(q)
+        String(o.orderNumber || '').toLowerCase().includes(q) ||
+        String(o.customerName || '').toLowerCase().includes(q) ||
+        String(o.customerPhone || '').toLowerCase().includes(q) ||
+        String(o.source || '').toLowerCase().includes(q)
     );
   }, [orders, search]);
 

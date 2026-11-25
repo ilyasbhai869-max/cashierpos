@@ -348,48 +348,63 @@ export async function fetchMenuApi(
 
 function mapApiOrders(rawOrders: unknown): PosOrder[] {
   if (!Array.isArray(rawOrders)) return [];
-  return rawOrders.map((o: Record<string, unknown>) => ({
-    id: Number(o.id),
-    orderNumber: String(o.order_number || `AGH-${o.id}`),
-    serviceType: (o.order_type as OrderServiceType) || 'DINE_IN',
-    source: normalizeSource(o.source || o.derived_source || '', o),
-    status: normalizeStatus(o.status),
-    paymentStatus: String(o.payment_status) === 'Paid' ? 'Paid' : 'Unpaid',
-    paymentMethod:
-      String(o.payment_method) === 'Cash'
-        ? 'Cash'
-        : String(o.payment_method) === 'COD'
-        ? 'COD'
-        : 'At counter',
-    tableNumber: o.table_number ? String(o.table_number) : undefined,
-    customerName: String(o.customer_name || 'Walk-in Customer'),
-    customerPhone: String(o.customer_phone || ''),
-    deliveryAddress: o.delivery_address ? String(o.delivery_address) : undefined,
-    riderId: o.rider_id ? Number(o.rider_id) : null,
-    riderName: o.rider_name ? String(o.rider_name) : null,
-    riderStatus: (o.rider_status as PosOrder['riderStatus']) || null,
-    waiterName: o.waiter_name ? String(o.waiter_name) : null,
-    items: Array.isArray(o.items)
-      ? (o.items as Record<string, unknown>[]).map((it) => ({
-          name: String(it.item_name || it.name || 'Item'),
-          category: it.category_name ? String(it.category_name) : undefined,
-          sizeName: it.size_name ? String(it.size_name) : undefined,
-          qty: Number(it.quantity || it.qty || 1),
-          unitPrice: Number(it.unit_price || 0),
-          lineTotal: Number(it.line_total || 0),
-          note: it.notes ? String(it.notes) : undefined,
-        }))
-      : [],
-    subtotal: Number(o.subtotal || o.grand_total || 0),
-    discount: Number(o.discount || 0),
-    deliveryCharge: Number(o.delivery_charge || 0),
-    grandTotal: Number(o.grand_total || 0),
-    notes: o.notes ? String(o.notes) : undefined,
-    kotSent: Boolean(o.sent_at),
-    kotPrintCount: Number(o.kot_print_count || 0),
-    receiptPrintCount: Number(o.receipt_print_count || 0),
-    createdAt: String(o.created_at || ''),
-  }));
+  const seenIds = new Set<number>();
+  const mapped: PosOrder[] = [];
+  for (const raw of rawOrders) {
+    if (!raw || typeof raw !== 'object') continue;
+    const o = raw as Record<string, unknown>;
+    const id = Number(o.id);
+    if (!Number.isFinite(id) || id <= 0 || seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const rawType = String(o.order_type || 'DINE_IN').toUpperCase();
+    const serviceType: OrderServiceType =
+      rawType === 'DELIVERY' ? 'DELIVERY' : rawType === 'PICKUP' ? 'PICKUP' : 'DINE_IN';
+
+    mapped.push({
+      id,
+      orderNumber: String(o.order_number || `AGH-${id}`),
+      serviceType,
+      source: normalizeSource(o.source || o.derived_source || '', o),
+      status: normalizeStatus(o.status),
+      paymentStatus: String(o.payment_status) === 'Paid' ? 'Paid' : 'Unpaid',
+      paymentMethod:
+        String(o.payment_method) === 'Cash'
+          ? 'Cash'
+          : String(o.payment_method) === 'COD'
+          ? 'COD'
+          : 'At counter',
+      tableNumber: o.table_number ? String(o.table_number) : undefined,
+      customerName: String(o.customer_name || 'Walk-in Customer'),
+      customerPhone: String(o.customer_phone || ''),
+      deliveryAddress: o.delivery_address ? String(o.delivery_address) : undefined,
+      riderId: o.rider_id ? Number(o.rider_id) : null,
+      riderName: o.rider_name ? String(o.rider_name) : null,
+      riderStatus: (o.rider_status as PosOrder['riderStatus']) || null,
+      waiterName: o.waiter_name ? String(o.waiter_name) : null,
+      items: Array.isArray(o.items)
+        ? (o.items as Record<string, unknown>[]).map((it) => ({
+            name: String(it.item_name || it.name || 'Item'),
+            category: it.category_name ? String(it.category_name) : undefined,
+            sizeName: it.size_name ? String(it.size_name) : undefined,
+            qty: Number(it.quantity || it.qty || 1) || 1,
+            unitPrice: Number(it.unit_price || 0) || 0,
+            lineTotal: Number(it.line_total || 0) || 0,
+            note: it.notes ? String(it.notes) : undefined,
+          }))
+        : [],
+      subtotal: Number(o.subtotal || o.grand_total || 0) || 0,
+      discount: Number(o.discount || 0) || 0,
+      deliveryCharge: Number(o.delivery_charge || 0) || 0,
+      grandTotal: Number(o.grand_total || 0) || 0,
+      notes: o.notes ? String(o.notes) : undefined,
+      kotSent: Boolean(o.sent_at),
+      kotPrintCount: Number(o.kot_print_count || 0) || 0,
+      receiptPrintCount: Number(o.receipt_print_count || 0) || 0,
+      createdAt: String(o.created_at || ''),
+    });
+  }
+  return mapped;
 }
 
 function mapApiPrintQueue(rawQueue: unknown): PrintQueueJob[] | undefined {
@@ -425,29 +440,52 @@ export async function fetchLiveOrdersApi(
   serverUrl: string,
   token: string
 ): Promise<{ ok: boolean; orders?: PosOrder[]; printQueue?: PrintQueueJob[]; error?: string }> {
-  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  if (!token.trim()) return { ok: false, error: 'Missing bridge token — sign in online to sync live orders.' };
   const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php?action=live_orders&_t=${Date.now()}`;
+  let liveError: string | undefined;
   try {
     const res = await fetch(endpoint, {
       method: 'GET',
       cache: 'no-store',
       headers: buildHeaders(token),
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(12000),
     });
-    const { data } = await safeParseJsonResponse(res);
-    if (res.ok && data && data.ok) {
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (res.ok && data && data.ok && Array.isArray(data.orders)) {
       return {
         ok: true,
         orders: mapApiOrders(data.orders),
         printQueue: mapApiPrintQueue(data.printer_queue),
       };
     }
-    // Graceful fallback if older pos-desktop.php doesn't have live_orders yet
-    const boot = await fetchBootstrapApi(serverUrl, token, false, true);
-    return { ok: boot.ok, orders: boot.orders, printQueue: boot.printQueue, error: boot.error };
+    liveError = data?.error
+      ? String(data.error)
+      : summarizeNonJsonError(res.status, endpoint, rawText);
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Live orders sync error' };
+    liveError = err instanceof Error ? err.message : 'Live orders sync error';
   }
+
+  // Graceful fallback to lightweight bootstrap (older pos-desktop.php compatibility)
+  const bootFast = await fetchBootstrapApi(serverUrl, token, false, true);
+  if (bootFast.ok && Array.isArray(bootFast.orders)) {
+    return {
+      ok: true,
+      orders: bootFast.orders,
+      printQueue: bootFast.printQueue,
+    };
+  }
+  const bootFull = await fetchBootstrapApi(serverUrl, token, false, false);
+  if (bootFull.ok && Array.isArray(bootFull.orders)) {
+    return {
+      ok: true,
+      orders: bootFull.orders,
+      printQueue: bootFull.printQueue,
+    };
+  }
+  return {
+    ok: false,
+    error: bootFull.error || bootFast.error || liveError || 'Could not load live orders from server.',
+  };
 }
 
 export async function fetchBootstrapApi(
@@ -461,12 +499,20 @@ export async function fetchBootstrapApi(
   }
   const bust = bustImages ? String(Date.now()) : undefined;
   const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php?action=bootstrap${skipMenu ? '&skip_menu=1' : ''}&_t=${Date.now()}`;
-  const res = await fetch(endpoint, {
-    method: 'GET',
-    cache: 'no-store',
-    headers: buildHeaders(token),
-    signal: AbortSignal.timeout(15000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: buildHeaders(token),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error loading server data',
+    };
+  }
   const { data, rawText } = await safeParseJsonResponse(res);
   if (!data) {
     return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
@@ -734,9 +780,18 @@ export async function remoteCreateOrderApi(
         note: i.extraTopping ? 'Extra Cheese' : i.note || '',
       })),
     }),
-    signal: AbortSignal.timeout(7000),
+    signal: AbortSignal.timeout(10000),
   });
-  return res.json();
+  const { data, rawText } = await safeParseJsonResponse(res);
+  if (!data) {
+    return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+  }
+  return {
+    ok: Boolean(res.ok && data.ok),
+    order_id: data.order_id ? Number(data.order_id) : undefined,
+    order_number: data.order_number ? String(data.order_number) : undefined,
+    error: data.error ? String(data.error) : undefined,
+  };
 }
 
 export async function remoteAssignRiderApi(
@@ -824,45 +879,6 @@ export async function remoteNightCloseApi(
   return {
     ok: false,
     error: `${msg}. Upload the latest fast pos-desktop.php to /admin/api/pos-desktop.php on agha.pizza so full history delete completes in < 1 second.`,
-  };
-}
-
-export async function remoteDeleteOrderApi(
-  serverUrl: string,
-  token: string,
-  orderId: number
-): Promise<{ ok: boolean; error?: string }> {
-  if (!token.trim()) return { ok: false, error: 'Offline mode' };
-  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
-
-  let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        cache: 'no-store',
-        headers: buildHeaders(token),
-        body: JSON.stringify({ action: 'delete_order', order_id: orderId }),
-        signal: AbortSignal.timeout(25000),
-      });
-      const { data, rawText } = await safeParseJsonResponse(res);
-      if (!data) {
-        return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
-      }
-      return {
-        ok: Boolean(res.ok && data.ok),
-        error: data.error ? String(data.error) : undefined,
-      };
-    } catch (err) {
-      lastErr = err;
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 600));
-      }
-    }
-  }
-  return {
-    ok: false,
-    error: lastErr instanceof Error ? lastErr.message : 'Delete request timed out',
   };
 }
 

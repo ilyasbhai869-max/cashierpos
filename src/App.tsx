@@ -47,7 +47,6 @@ import {
   fetchRiderLocationsApi,
   remoteAssignRiderApi,
   remoteCreateOrderApi,
-  remoteDeleteOrderApi,
   remoteNightCloseApi,
   remoteTakePaymentApi,
   remoteUpdateStatusApi,
@@ -273,9 +272,10 @@ export default function App() {
     readPersisted('agha_pos_menu_v1', INITIAL_MENU)
   );
   const [orders, setOrders] = useState<PosOrder[]>(() => {
-    const saved = readPersisted('agha_pos_orders_v1', INITIAL_ORDERS);
-    const deletedSet = new Set(readPersisted<number[]>('agha_pos_deleted_ids_v1', []));
-    return saved.filter((o) => !deletedSet.has(o.id));
+    try {
+      localStorage.removeItem('agha_pos_deleted_ids_v1');
+    } catch {}
+    return readPersisted('agha_pos_orders_v1', INITIAL_ORDERS);
   });
   const [customers, setCustomers] = useState<CustomerRecord[]>(() =>
     readPersisted('agha_pos_customers_v1', INITIAL_CUSTOMERS)
@@ -321,6 +321,7 @@ export default function App() {
   });
   const [prefillCustomer, setPrefillCustomer] = useState<CustomerRecord | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [menuRefreshing, setMenuRefreshing] = useState(false);
   const [lastMenuSync, setLastMenuSync] = useState<string | null>(null);
   const [menuSyncNotice, setMenuSyncNotice] = useState<string | null>(null);
@@ -337,9 +338,6 @@ export default function App() {
   const [riderLocations, setRiderLocations] = useState<RiderLocationRecord[]>([]);
   const [refreshingLocations, setRefreshingLocations] = useState(false);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
-  const deletedOrderIdsRef = useRef<Set<number>>(
-    new Set(readPersisted<number[]>('agha_pos_deleted_ids_v1', []))
-  );
   const mutatingOrdersRef = useRef(false);
   const seenOrderIdsRef = useRef<Set<number>>(new Set(orders.map((o) => o.id)));
   const hasBaselineSyncRef = useRef(false);
@@ -347,17 +345,10 @@ export default function App() {
   const flushingQueueRef = useRef(false);
   const lastSyncAtRef = useRef<number>(0);
   const localToRemoteIdRef = useRef<Map<number, number>>(new Map());
+  const syncLiveOrdersRef = useRef<() => Promise<void>>(async () => {});
+  const syncFromServerRef = useRef<() => Promise<void>>(async () => {});
   const logoSrc = useCachedLogo();
   const karachiClock = useKarachiClock();
-
-  const rememberDeletedOrderIds = useCallback((ids: number[]) => {
-    ids.forEach((id) => deletedOrderIdsRef.current.add(id));
-    const list = Array.from(deletedOrderIdsRef.current).slice(-500);
-    deletedOrderIdsRef.current = new Set(list);
-    try {
-      localStorage.setItem('agha_pos_deleted_ids_v1', JSON.stringify(list));
-    } catch {}
-  }, []);
 
   const enqueueOfflineAction = useCallback((action: OfflineSyncItem) => {
     setPendingSyncQueue((prev) => {
@@ -398,7 +389,7 @@ export default function App() {
     const handleOnline = () => {
       setIsOnline(true);
       if (session && bridgeSettings.bridgeToken) {
-        void syncFromServer();
+        void syncFromServerRef.current();
       }
     };
     const handleOffline = () => {
@@ -410,20 +401,19 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, bridgeSettings.bridgeToken, bridgeSettings.serverUrl]);
 
-  // Lightweight live-orders sync every 25s when visible & online (keeps agha.pizza fast, zero heavy bootstrap spam)
+  // Lightweight live-orders sync every 25s when visible & online (uses ref to avoid stale closures)
   useEffect(() => {
     if (!session || !bridgeSettings.bridgeToken) return;
     const id = window.setInterval(() => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
-        void syncLiveOrders();
+        void syncLiveOrdersRef.current();
       }
     }, 25000);
     const onFocus = () => {
-      if (navigator.onLine && Date.now() - lastSyncAtRef.current >= 20000) {
-        void syncLiveOrders();
+      if (navigator.onLine && Date.now() - lastSyncAtRef.current >= 15000) {
+        void syncLiveOrdersRef.current();
       }
     };
     window.addEventListener('focus', onFocus);
@@ -431,7 +421,6 @@ export default function App() {
       window.clearInterval(id);
       window.removeEventListener('focus', onFocus);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, bridgeSettings.bridgeToken, bridgeSettings.serverUrl]);
 
   // Sync printer configuration with Electron Desktop (.EXE) background poller
@@ -569,18 +558,16 @@ export default function App() {
 
   const applyRemoteOrdersSnapshot = useCallback(
     (remoteOrders: PosOrder[], activeMenuList: MenuProduct[]) => {
-      const visibleRemoteOrders = remoteOrders
-        .filter((o) => !deletedOrderIdsRef.current.has(o.id))
-        .map((o) => ({
-          ...o,
-          items: o.items.map((it) => {
-            if (it.category && it.category.toUpperCase() !== 'ITEMS') return it;
-            const match = activeMenuList.find(
-              (m) => m.name.trim().toLowerCase() === it.name.trim().toLowerCase()
-            );
-            return match ? { ...it, category: match.category } : it;
-          }),
-        }));
+      const visibleRemoteOrders = remoteOrders.map((o) => ({
+        ...o,
+        items: (Array.isArray(o.items) ? o.items : []).map((it) => {
+          if (it.category && it.category.toUpperCase() !== 'ITEMS') return it;
+          const match = activeMenuList.find(
+            (m) => m.name.trim().toLowerCase() === (it.name || '').trim().toLowerCase()
+          );
+          return match ? { ...it, category: match.category } : it;
+        }),
+      }));
       if (hasBaselineSyncRef.current) {
         const incomingOnline = visibleRemoteOrders.filter(
           (o) =>
@@ -602,9 +589,7 @@ export default function App() {
       );
       if (unsyncedCreateIds.size > 0) {
         setOrders((prev) => {
-          const pendingLocalOrders = prev.filter(
-            (o) => unsyncedCreateIds.has(o.id) && !deletedOrderIdsRef.current.has(o.id)
-          );
+          const pendingLocalOrders = prev.filter((o) => unsyncedCreateIds.has(o.id));
           return [...pendingLocalOrders, ...visibleRemoteOrders];
         });
       } else {
@@ -620,13 +605,22 @@ export default function App() {
       if (mutatingOrdersRef.current) return;
       const targetUrl = serverUrlOverride || bridgeSettings.serverUrl;
       const targetToken = tokenOverride || bridgeSettings.bridgeToken;
-      if (!targetUrl || !targetToken || !navigator.onLine) return;
+      if (!targetUrl || !targetToken) {
+        setSyncError('Sign in with your live agha.pizza staff account to sync remote live orders.');
+        return;
+      }
+      if (!navigator.onLine) {
+        setIsOnline(false);
+        return;
+      }
       lastSyncAtRef.current = Date.now();
+      setSyncing(true);
       try {
         await flushOfflineQueue(targetUrl, targetToken);
         const res = await fetchLiveOrdersApi(targetUrl, targetToken);
         if (res.ok) {
           setIsOnline(true);
+          setSyncError(null);
           if (res.orders) {
             applyRemoteOrdersSnapshot(res.orders, menu);
           }
@@ -639,9 +633,13 @@ export default function App() {
               hour12: true,
             })
           );
+        } else {
+          setSyncError(res.error || 'Could not fetch live orders from agha.pizza.');
         }
-      } catch {
-        // Stay gracefully on local cache
+      } catch (err) {
+        setSyncError(err instanceof Error ? err.message : 'Live orders sync failed.');
+      } finally {
+        setSyncing(false);
       }
     },
     [
@@ -667,6 +665,7 @@ export default function App() {
         const res = await fetchBootstrapApi(targetUrl, targetToken, false, skipMenu);
         if (res.ok) {
           setIsOnline(true);
+          setSyncError(null);
           const activeMenuList =
             res.products && res.products.length > 0 ? res.products : menu;
           if (res.orders) {
@@ -715,9 +714,11 @@ export default function App() {
               hour12: true,
             })
           );
+        } else {
+          setSyncError(res.error || 'Could not sync with agha.pizza.');
         }
-      } catch {
-        // Stay gracefully on local cache when server is unreachable
+      } catch (err) {
+        setSyncError(err instanceof Error ? err.message : 'Server unreachable — using local cache.');
       } finally {
         setSyncing(false);
       }
@@ -730,6 +731,11 @@ export default function App() {
       menu,
     ]
   );
+
+  useEffect(() => {
+    syncLiveOrdersRef.current = () => syncLiveOrders();
+    syncFromServerRef.current = () => syncFromServer();
+  }, [syncLiveOrders, syncFromServer]);
 
   const refreshMenuAndImages = useCallback(async () => {
     const targetUrl = bridgeSettings.serverUrl;
@@ -1091,79 +1097,35 @@ export default function App() {
   };
 
   const handleUpdateStatus = (orderId: number, status: PosOrder['status']) => {
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status } : o)));
+    const resolvedId = localToRemoteIdRef.current.get(orderId) ?? orderId;
+    setOrders((prev) =>
+      prev.map((o) =>
+        o.id === resolvedId || o.id === orderId ? { ...o, status } : o
+      )
+    );
     if (bridgeSettings.bridgeToken) {
       const queueEntry: OfflineSyncItem = {
-        id: `status-${orderId}-${Date.now()}`,
+        id: `status-${resolvedId}-${Date.now()}`,
         type: 'update_status',
         createdAt: formatKarachiBillStamp(),
-        orderId,
+        orderId: resolvedId,
         status,
       };
       if (!navigator.onLine) {
         enqueueOfflineAction(queueEntry);
       } else {
-        remoteUpdateStatusApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, orderId, status).catch(
+        remoteUpdateStatusApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, resolvedId, status).catch(
           () => enqueueOfflineAction(queueEntry)
         );
       }
     }
   };
 
-  const handleDeleteOrder = async (
-    orderId: number
-  ): Promise<{ ok: boolean; message: string }> => {
-    rememberDeletedOrderIds([orderId]);
-    setOrders((prev) => prev.filter((o) => o.id !== orderId));
-    setPrintQueue((prev) => prev.filter((j) => j.orderId !== orderId));
-    setPendingSyncQueue((prev) => {
-      const next = prev.filter((item) =>
-        item.type === 'create_order'
-          ? item.localOrderId !== orderId
-          : item.orderId !== orderId
-      );
-      writeOfflineSyncQueue(next);
-      return next;
-    });
-
-    if (bridgeSettings.serverUrl && bridgeSettings.bridgeToken && navigator.onLine) {
-      mutatingOrdersRef.current = true;
-      try {
-        const res = await remoteDeleteOrderApi(
-          bridgeSettings.serverUrl,
-          bridgeSettings.bridgeToken,
-          orderId
-        );
-        if (res.ok) {
-          return {
-            ok: true,
-            message: 'Order permanently deleted from POS & agha.pizza MySQL database.',
-          };
-        }
-        return {
-          ok: false,
-          message: `Deleted from this POS, but agha.pizza returned: ${
-            res.error || 'Upload updated pos-desktop.php to delete permanently from MySQL.'
-          }`,
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          message: `Deleted locally, but server request failed (${
-            err instanceof Error ? err.message : 'network error'
-          }).`,
-        };
-      } finally {
-        mutatingOrdersRef.current = false;
-      }
-    }
-    return { ok: true, message: 'Order permanently deleted from POS history.' };
-  };
-
+  // Night Shift Close ONLY: deletes ALL orders together (single-order delete is disabled to prevent fraud)
   const handleNightClearOrders = async (): Promise<{ ok: boolean; message: string }> => {
-    rememberDeletedOrderIds(orders.map((o) => o.id));
     setOrders([]);
     setPrintQueue([]);
+    seenOrderIdsRef.current.clear();
     writeOfflineSyncQueue([]);
     setPendingSyncQueue([]);
 
@@ -1332,10 +1294,17 @@ export default function App() {
   const handleSelectNav = (tab: PosTab) => {
     setActiveTab(tab);
     setMobileMenuOpen(false);
+    if (
+      (tab === 'orders' || tab === 'bills' || tab === 'reports') &&
+      bridgeSettings.bridgeToken &&
+      navigator.onLine &&
+      Date.now() - lastSyncAtRef.current >= 4000
+    ) {
+      void syncLiveOrders();
+    }
   };
 
   const activeNavLabel = ALL_NAV_ITEMS.find((i) => i.id === activeTab)?.label || 'POS Billing';
-  const isManagerOrAdmin = session.role === 'Manager' || session.role === 'Super Admin';
 
   return (
     <div className="min-h-screen bg-slate-100/75 dark:bg-zinc-950 text-slate-900 dark:text-zinc-100 flex flex-col transition-colors duration-300">
@@ -1748,12 +1717,15 @@ export default function App() {
             <OrdersDispatchPanel
               orders={orders}
               riders={riders}
+              syncingOrders={syncing}
+              syncError={syncError}
+              lastSyncedLabel={lastMenuSync}
+              onRefreshOrders={() => void syncLiveOrders()}
               onAssignRider={handleAssignRider}
               onPrintOrder={handlePrintOrder}
               onPreviewBill={(o) => setPreviewOrder(o)}
               onTakePayment={handleTakePayment}
               onUpdateStatus={handleUpdateStatus}
-              onDeleteOrder={isManagerOrAdmin ? handleDeleteOrder : undefined}
               onOpenBills={() => setActiveTab('bills')}
             />
           )}
@@ -1766,7 +1738,6 @@ export default function App() {
               onPrintOrder={handlePrintOrder}
               onTakePayment={handleTakePayment}
               onPreviewBill={(o) => setPreviewOrder(o)}
-              onDeleteOrder={isManagerOrAdmin ? handleDeleteOrder : undefined}
             />
           )}
 
@@ -1780,7 +1751,6 @@ export default function App() {
               serverConnected={Boolean(bridgeSettings.bridgeToken && isOnline)}
               onAssignRider={handleAssignRider}
               onUpdateStatus={handleUpdateStatus}
-              onDeleteOrder={isManagerOrAdmin ? handleDeleteOrder : undefined}
               onAddRider={handleAddRider}
               onToggleRider={handleToggleRider}
             />
