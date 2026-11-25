@@ -407,11 +407,18 @@ if ($action === 'customer_lookup') {
 }
 
 if ($action === 'create_order') {
-    $type = (string)($input['service_type'] ?? 'DINE_IN');
-    if (!in_array($type, ['DINE_IN', 'PICKUP', 'DELIVERY'], true)) $type = 'DINE_IN';
-    $customerName = trim((string)($input['customer_name'] ?? 'Walk-in')) ?: 'Walk-in';
-    $phone = preg_replace('/[^0-9+]/', '', (string)($input['customer_phone'] ?? '')) ?? '';
-    $address = trim((string)($input['delivery_address'] ?? ''));
+    $rawType = strtoupper(trim((string)($input['service_type'] ?? $input['order_type'] ?? 'DINE_IN')));
+    if ($rawType === 'TAKEAWAY' || $rawType === 'TAKE_AWAY') $rawType = 'PICKUP';
+    if ($rawType === 'DINE-IN' || $rawType === 'DINEIN') $rawType = 'DINE_IN';
+    $type = in_array($rawType, ['DINE_IN', 'PICKUP', 'DELIVERY'], true) ? $rawType : 'DINE_IN';
+
+    $customerName = trim((string)($input['customer_name'] ?? $input['name'] ?? 'Walk-in')) ?: 'Walk-in';
+    $rawPhone = preg_replace('/[^0-9+]/', '', (string)($input['customer_phone'] ?? $input['phone'] ?? '')) ?? '';
+    $phoneDigits = preg_replace('/[^0-9]/', '', $rawPhone) ?? '';
+    // Require at least 5 real digits so blank/placeholder phones NEVER insert '' into ilayas_customers.phone
+    $phone = strlen($phoneDigits) >= 5 ? $rawPhone : '';
+
+    $address = trim((string)($input['delivery_address'] ?? $input['address'] ?? ''));
     $sourceTag = strtoupper(trim((string)($input['source'] ?? '')));
     $isWhatsApp = ($sourceTag === 'WHATSAPP');
     $riderId = (int)($input['rider_id'] ?? 0);
@@ -421,7 +428,7 @@ if ($action === 'create_order') {
         $cashierId = (int)$pdo->query("SELECT id FROM ilayas_admins WHERE active=1 AND role IN ('Cashier','Manager','Super Admin') ORDER BY id LIMIT 1")->fetchColumn();
     }
     $tableId = (int)($input['table_id'] ?? 0);
-    $tableNumber = trim((string)($input['table_number'] ?? ''));
+    $tableNumber = trim((string)($input['table_number'] ?? $input['table_no'] ?? ''));
     if ($tableId <= 0 && $tableNumber !== '' && $type === 'DINE_IN') {
         $tStmt = $pdo->prepare('SELECT id FROM ilayas_tables WHERE table_number=? LIMIT 1');
         $tStmt->execute([$tableNumber]);
@@ -449,20 +456,89 @@ if ($action === 'create_order') {
         $rawNotes = trim('[WHATSAPP] ' . $rawNotes);
     }
 
+    // Inspect nullable constraints once before transaction so NOT NULL columns (customer_id, rider_status) NEVER fail with 1048/1062
+    $customerIdNullable = true;
+    $riderStatusValue = ($type === 'DELIVERY' && $riderId > 0) ? 'Assigned' : null;
+    try {
+        $cidCol = $pdo->query("SHOW COLUMNS FROM ilayas_orders LIKE 'customer_id'")->fetch();
+        if ($cidCol && strtoupper((string)($cidCol['Null'] ?? 'YES')) === 'NO') {
+            $customerIdNullable = false;
+        }
+    } catch (Throwable $ignore) {
+    }
+    if ($riderStatusValue === null) {
+        try {
+            $rsCol = $pdo->query("SHOW COLUMNS FROM ilayas_orders LIKE 'rider_status'")->fetch();
+            if ($rsCol && strtoupper((string)($rsCol['Null'] ?? 'YES')) === 'NO') {
+                if ($rsCol['Default'] !== null) {
+                    $riderStatusValue = (string)$rsCol['Default'];
+                } else {
+                    $colType = (string)($rsCol['Type'] ?? '');
+                    if (preg_match("/^enum\((.+)\)$/i", $colType, $em)) {
+                        preg_match_all("/'((?:[^']|'')*)'/", $em[1], $vals);
+                        $enumVals = $vals[1] ?? [];
+                        if (in_array('Unassigned', $enumVals, true)) {
+                            $riderStatusValue = 'Unassigned';
+                        } elseif (in_array('None', $enumVals, true)) {
+                            $riderStatusValue = 'None';
+                        } elseif (in_array('Pending', $enumVals, true)) {
+                            $riderStatusValue = 'Pending';
+                        } else {
+                            $riderStatusValue = $enumVals[0] ?? '';
+                        }
+                    } else {
+                        $riderStatusValue = 'Unassigned';
+                    }
+                }
+            }
+        } catch (Throwable $ignore) {
+            $riderStatusValue = 'Unassigned';
+        }
+    }
+
     $pdo->beginTransaction();
     try {
         $customerId = null;
         if ($phone !== '') {
-            $cStmt = $pdo->prepare("INSERT INTO ilayas_customers(name,phone) VALUES(?,?) ON DUPLICATE KEY UPDATE name=VALUES(name),id=LAST_INSERT_ID(id)");
-            $cStmt->execute([$customerName, $phone]);
-            $customerId = (int)$pdo->lastInsertId();
+            // Look up existing customer by phone first to avoid duplicate-key race/errors
+            $findC = $pdo->prepare('SELECT id FROM ilayas_customers WHERE phone=? LIMIT 1');
+            $findC->execute([$phone]);
+            $existingCid = $findC->fetchColumn();
+            if ($existingCid !== false) {
+                $customerId = (int)$existingCid;
+                if ($customerName !== '' && strcasecmp($customerName, 'Walk-in') !== 0) {
+                    try {
+                        $pdo->prepare('UPDATE ilayas_customers SET name=? WHERE id=?')->execute([$customerName, $customerId]);
+                    } catch (Throwable $ignore) {
+                    }
+                }
+            } else {
+                $cStmt = $pdo->prepare("INSERT INTO ilayas_customers(name,phone) VALUES(?,?) ON DUPLICATE KEY UPDATE name=VALUES(name),id=LAST_INSERT_ID(id)");
+                $cStmt->execute([$customerName, $phone]);
+                $customerId = (int)$pdo->lastInsertId();
+            }
+        } elseif (!$customerIdNullable) {
+            // Waiter/Walk-in order without phone when ilayas_orders.customer_id is NOT NULL: reuse a single walk-in record (never insert duplicate '')
+            $walkInId = $pdo->query("SELECT id FROM ilayas_customers WHERE phone IN ('WALKIN','0000000000','') ORDER BY id ASC LIMIT 1")->fetchColumn();
+            if ($walkInId !== false) {
+                $customerId = (int)$walkInId;
+            } else {
+                $cStmt = $pdo->prepare("INSERT INTO ilayas_customers(name,phone) VALUES(?,?) ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id)");
+                $cStmt->execute(['Walk-in Customer', 'WALKIN']);
+                $customerId = (int)$pdo->lastInsertId();
+            }
         }
+
         $subtotal = 0.0;
         foreach ($items as $it) {
-            $subtotal += ((int)($it['qty'] ?? 1)) * ((float)($it['unit_price'] ?? 0));
+            $qtyVal = max(1, (int)($it['qty'] ?? $it['quantity'] ?? 1));
+            $unitVal = (float)($it['unit_price'] ?? $it['price'] ?? 0);
+            $subtotal += $qtyVal * $unitVal;
         }
         $grandTotal = max(0.0, $subtotal - $discount) + $deliveryCharge;
-        $orderNumber = next_daily_order_number($pdo);
+        $orderNumber = function_exists('next_daily_order_number')
+            ? next_daily_order_number($pdo)
+            : ('AGH-' . date('Ymd') . '-' . random_int(100, 999));
         $trackingToken = bin2hex(random_bytes(32));
         $reqToken = bin2hex(random_bytes(32));
 
@@ -478,12 +554,12 @@ if ($action === 'create_order') {
             $grandTotal,
             $paidNow ? 'Cash' : ($type === 'DELIVERY' ? 'COD' : 'At counter'),
             $paidNow ? 'Paid' : 'Unpaid',
-            $address ?: null,
+            $address !== '' ? $address : '',
             ($type === 'DINE_IN' && $tableId > 0) ? $tableId : null,
             $waiterId > 0 ? $waiterId : null,
             ($isWhatsApp || $waiterId > 0) ? null : ($cashierId > 0 ? $cashierId : null),
             ($type === 'DELIVERY' && $riderId > 0) ? $riderId : null,
-            ($type === 'DELIVERY' && $riderId > 0) ? 'Assigned' : null,
+            $riderStatusValue,
             $trackingToken,
             $reqToken,
             substr($rawNotes, 0, 500),
@@ -492,21 +568,27 @@ if ($action === 'create_order') {
 
         $itemIns = $pdo->prepare("INSERT INTO ilayas_order_items(order_id,product_id,item_name,size_name,quantity,unit_price,line_total,notes) VALUES(?,?,?,?,?,?,?,?)");
         foreach ($items as $it) {
-            $qty = max(1, (int)($it['qty'] ?? 1));
-            $unit = (float)($it['unit_price'] ?? 0);
+            $qty = max(1, (int)($it['qty'] ?? $it['quantity'] ?? 1));
+            $unit = (float)($it['unit_price'] ?? $it['price'] ?? 0);
+            $itemName = (string)($it['name'] ?? $it['item_name'] ?? 'Item');
+            $sizeName = $it['size_name'] ?? $it['size'] ?? null;
+            $itemNote = (string)($it['note'] ?? $it['notes'] ?? '');
             $itemIns->execute([
                 $orderId,
                 (int)($it['product_id'] ?? 0) ?: null,
-                (string)($it['name'] ?? 'Item'),
-                $it['size_name'] ?? null,
+                $itemName,
+                $sizeName !== '' ? $sizeName : null,
                 $qty,
                 $unit,
                 $qty * $unit,
-                $it['note'] ?? '',
+                $itemNote,
             ]);
         }
 
-        $pdo->prepare("INSERT INTO ilayas_kitchen_orders(order_id,status,sent_at) VALUES(?,'New',NOW())")->execute([$orderId]);
+        try {
+            $pdo->prepare("INSERT INTO ilayas_kitchen_orders(order_id,status,sent_at) VALUES(?,'New',NOW())")->execute([$orderId]);
+        } catch (Throwable $ignore) {
+        }
         if ($paidNow) {
             $pdo->prepare("INSERT INTO ilayas_payments(order_id,amount,method,received_by) VALUES(?,?, 'Cash', 0)")->execute([$orderId, $grandTotal]);
             $pdo->prepare("INSERT INTO ilayas_receipts(order_id,receipt_number) VALUES(?,?)")->execute([$orderId, 'RCP-' . date('Ymd') . '-' . $orderId]);
@@ -519,7 +601,7 @@ if ($action === 'create_order') {
         $reply(['ok' => true, 'order_id' => $orderId, 'order_number' => $orderNumber]);
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
-        $reply(['ok' => false, 'error' => $e->getMessage()], 500);
+        $reply(['ok' => false, 'error' => 'Create order failed: ' . $e->getMessage()], 500);
     }
 }
 
