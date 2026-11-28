@@ -41,8 +41,16 @@ export function formatKarachiOrderTime(raw?: string): string {
   if (!raw) return formatKarachiBillStamp();
   // If already formatted with PKT, return directly
   if (raw.includes('PKT')) return raw;
+  const trimmed = raw.trim();
+  // If ISO string includes timezone offset (e.g. Z or +00:00), convert via Date to Asia/Karachi
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed)) {
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      return formatKarachiBillStamp(parsed);
+    }
+  }
   // Parse YYYY-MM-DD HH:MM(:SS) returned from MySQL (already +05:00 PKT)
-  const clean = raw.trim().replace('T', ' ');
+  const clean = trimmed.replace('T', ' ');
   const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})/);
   if (m) {
     const [, y, mo, d, hhStr, mm] = m;

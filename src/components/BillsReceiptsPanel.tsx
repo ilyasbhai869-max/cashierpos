@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Check, Eye, Printer, Receipt, Search } from 'lucide-react';
 import { PosOrder, PrinterBridgeSettings } from '../types/pos';
+import { formatKarachiOrderTime } from '../utils/karachiTime';
 import { ThermalBillCard } from './ThermalBillCard';
 
 interface BillsReceiptsPanelProps {
@@ -127,8 +128,13 @@ export function BillsReceiptsPanel({
                             : 'hover:bg-slate-50 dark:hover:bg-zinc-800/40'
                         }`}
                       >
-                        <td className="py-3 pr-3 font-mono font-semibold text-slate-900 dark:text-zinc-100">
-                          {bill.orderNumber}
+                        <td className="py-3 pr-3">
+                          <div className="font-mono font-semibold text-slate-900 dark:text-zinc-100">
+                            {bill.orderNumber}
+                          </div>
+                          <div className="font-mono text-[10.5px] text-slate-500 dark:text-zinc-400 tabular-nums">
+                            {formatKarachiOrderTime(bill.createdAt)}
+                          </div>
                         </td>
                         <td className="py-3 pr-3">
                           <div className="font-medium text-slate-900 dark:text-zinc-100">

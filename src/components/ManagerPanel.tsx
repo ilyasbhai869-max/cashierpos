@@ -4,8 +4,10 @@ import {
   Check,
   CheckCircle2,
   Coins,
+  Eye,
   ImagePlus,
   Plus,
+  Printer,
   Search,
   ShieldCheck,
   Tag,
@@ -21,6 +23,7 @@ import {
   StaffAccountRecord,
 } from '../types/pos';
 import { useCachedLogo } from '../utils/imageCache';
+import { formatKarachiOrderTime } from '../utils/karachiTime';
 
 interface ManagerPanelProps {
   orders: PosOrder[];
@@ -52,6 +55,8 @@ interface ManagerPanelProps {
     image?: string;
     sizes?: ProductSize[];
   }) => Promise<{ ok: boolean; message: string }>;
+  onPreviewBill?: (order: PosOrder) => void;
+  onPrintOrder?: (order: PosOrder, kind: 'kot' | 'receipt') => void;
 }
 
 type ManagerSubTab = 'earnings' | 'staff' | 'menu';
@@ -98,6 +103,8 @@ export function ManagerPanel({
   onToggleStaff,
   onUploadProductImage,
   onSaveProduct,
+  onPreviewBill,
+  onPrintOrder,
 }: ManagerPanelProps) {
   const logoSrc = useCachedLogo();
   const [subTab, setSubTab] = useState<ManagerSubTab>('earnings');
@@ -121,7 +128,7 @@ export function ManagerPanel({
     });
 
     const onlineOrders = orders.filter(
-      (o) => o.source === 'WEB' || o.source === 'MOBILE_APP'
+      (o) => o.source === 'WEB' || o.source === 'MOBILE_APP' || o.source === 'WHATSAPP'
     );
     const offlineOrders = orders.filter((o) => o.source === 'POS');
     const waiterOrders = orders.filter((o) => o.source === 'WAITER');
@@ -137,7 +144,7 @@ export function ManagerPanel({
   const filteredEarningsOrders = useMemo(() => {
     return orders.filter((o) => {
       if (earningsChannelFilter === 'ONLINE') {
-        return o.source === 'WEB' || o.source === 'MOBILE_APP';
+        return o.source === 'WEB' || o.source === 'MOBILE_APP' || o.source === 'WHATSAPP';
       }
       if (earningsChannelFilter === 'OFFLINE') return o.source === 'POS';
       if (earningsChannelFilter === 'WAITER') return o.source === 'WAITER';
@@ -512,16 +519,21 @@ export function ManagerPanel({
 
           <section className="surface-card p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
-                Recent Orders by Source
-              </h2>
+              <div>
+                <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
+                  POS Counter Bills &amp; Channel Orders
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-zinc-400">
+                  Inspect Counter (POS), Online, and Waiter bills — click Preview or Print Bill on any order.
+                </p>
+              </div>
               <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900 p-1">
                 {(
                   [
-                    ['ALL', 'All'],
-                    ['ONLINE', 'Online'],
-                    ['OFFLINE', 'Offline POS'],
-                    ['WAITER', 'Waiter'],
+                    ['ALL', `All (${orders.length})`],
+                    ['OFFLINE', `POS Counter (${channelStats.offline.count})`],
+                    ['ONLINE', `Online (${channelStats.online.count})`],
+                    ['WAITER', `Waiter (${channelStats.waiter.count})`],
                   ] as const
                 ).map(([id, label]) => (
                   <button
@@ -544,43 +556,96 @@ export function ManagerPanel({
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-zinc-800 text-slate-500 dark:text-zinc-400">
-                    <th className="py-2 pr-3">Order</th>
+                    <th className="py-2 pr-3">Bill #</th>
                     <th className="py-2 pr-3">Channel</th>
+                    <th className="py-2 pr-3">Service</th>
                     <th className="py-2 pr-3">Customer</th>
-                    <th className="py-2 pr-3">Status</th>
-                    <th className="py-2 text-right">Amount</th>
+                    <th className="py-2 pr-3">Payment / Status</th>
+                    <th className="py-2 pr-3 text-right">Amount</th>
+                    {(onPreviewBill || onPrintOrder) && <th className="py-2 text-right">Bill Actions</th>}
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredEarningsOrders.slice(0, 25).map((o) => (
+                  {filteredEarningsOrders.slice(0, 80).map((o) => (
                     <tr
                       key={o.id}
                       className="border-b border-slate-100 dark:border-zinc-800/80"
                     >
-                      <td className="py-2 pr-3 font-mono font-semibold text-slate-900 dark:text-zinc-100">
-                        {o.orderNumber}
+                      <td className="py-2 pr-3">
+                        <div className="font-mono font-semibold text-slate-900 dark:text-zinc-100">
+                          {o.orderNumber}
+                        </div>
+                        <div className="font-mono text-[10.5px] text-slate-500 dark:text-zinc-400 tabular-nums">
+                          {formatKarachiOrderTime(o.createdAt)}
+                        </div>
                       </td>
                       <td className="py-2 pr-3">
                         {o.source === 'WEB'
                           ? 'Website'
                           : o.source === 'MOBILE_APP'
                           ? 'Mobile App'
+                          : o.source === 'WHATSAPP'
+                          ? 'WhatsApp'
                           : o.source === 'WAITER'
                           ? 'Waiter App'
-                          : 'Offline POS'}
+                          : 'POS Counter'}
+                      </td>
+                      <td className="py-2 pr-3 text-slate-600 dark:text-zinc-400">
+                        {o.serviceType === 'DINE_IN'
+                          ? `Dine-in${o.tableNumber ? ` (T-${o.tableNumber})` : ''}`
+                          : o.serviceType === 'PICKUP'
+                          ? 'Takeaway'
+                          : 'Delivery'}
                       </td>
                       <td className="py-2 pr-3 text-slate-700 dark:text-zinc-300">
                         {o.customerName}
                       </td>
-                      <td className="py-2 pr-3">{o.status}</td>
-                      <td className="py-2 text-right font-mono font-semibold text-slate-900 dark:text-zinc-100 tabular-nums">
+                      <td className="py-2 pr-3">
+                        <span
+                          className={
+                            o.paymentStatus === 'Paid'
+                              ? 'font-semibold text-emerald-700 dark:text-emerald-400'
+                              : 'font-semibold text-amber-700 dark:text-amber-400'
+                          }
+                        >
+                          {o.paymentStatus}
+                        </span>{' '}
+                        · {o.status}
+                      </td>
+                      <td className="py-2 pr-3 text-right font-mono font-semibold text-slate-900 dark:text-zinc-100 tabular-nums">
                         Rs. {o.grandTotal.toLocaleString()}
                       </td>
+                      {(onPreviewBill || onPrintOrder) && (
+                        <td className="py-2 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            {onPreviewBill && (
+                              <button
+                                type="button"
+                                onClick={() => onPreviewBill(o)}
+                                className="btn-success btn-sm"
+                              >
+                                <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                <span>Preview</span>
+                              </button>
+                            )}
+                            {onPrintOrder && (
+                              <button
+                                type="button"
+                                onClick={() => onPrintOrder(o, 'receipt')}
+                                className="btn-secondary btn-sm"
+                              >
+                                <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                <span>Print</span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   ))}
                   {filteredEarningsOrders.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="py-6 text-center text-slate-500 dark:text-zinc-400">
+                      <td colSpan={7} className="py-6 text-center text-slate-500 dark:text-zinc-400">
                         No orders recorded for this channel in the current shift.
                       </td>
                     </tr>

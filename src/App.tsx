@@ -13,6 +13,7 @@ import {
   Printer,
   Receipt,
   RefreshCw,
+  ShieldCheck,
   ShoppingBag,
   Sun,
   Users,
@@ -36,8 +37,10 @@ import {
   PosTab,
   PrintQueueJob,
   PrinterBridgeSettings,
+  ProductSize,
   RiderLocationRecord,
   RiderRecord,
+  StaffAccountRecord,
   StaffSession,
 } from './types/pos';
 import {
@@ -45,11 +48,17 @@ import {
   fetchLiveOrdersApi,
   fetchMenuApi,
   fetchRiderLocationsApi,
+  remoteAddRiderApi,
   remoteAssignRiderApi,
   remoteCreateOrderApi,
+  remoteCreateStaffApi,
   remoteNightCloseApi,
+  remoteSaveProductApi,
   remoteTakePaymentApi,
+  remoteToggleRiderApi,
+  remoteToggleStaffApi,
   remoteUpdateStatusApi,
+  remoteUploadProductImageApi,
 } from './utils/aghaApiClient';
 import { LoginPage } from './components/LoginPage';
 import { PosTerminalPanel } from './components/PosTerminalPanel';
@@ -57,6 +66,7 @@ import { OrdersDispatchPanel } from './components/OrdersDispatchPanel';
 import { BillsReceiptsPanel } from './components/BillsReceiptsPanel';
 import { DeliveryRidersPanel } from './components/DeliveryRidersPanel';
 import { CustomersPanel } from './components/CustomersPanel';
+import { ManagerPanel } from './components/ManagerPanel';
 import { PrinterBridgePanel } from './components/PrinterBridgePanel';
 import { NightClosePanel } from './components/NightClosePanel';
 import { BillPreviewModal } from './components/BillPreviewModal';
@@ -115,6 +125,7 @@ const NAV_GROUPS: {
     items: [
       { id: 'delivery', label: 'Delivery & Riders', icon: Bike },
       { id: 'customers', label: 'Customers', icon: Users },
+      { id: 'manager', label: 'Manager Console', icon: ShieldCheck },
       { id: 'reports', label: 'Shift Report', icon: FileBarChart2 },
       { id: 'printer', label: 'PC Printer', icon: Printer },
     ],
@@ -154,21 +165,34 @@ function buildTicketLines(
   const stamp = formatKarachiReceiptStamp(order.createdAt);
   const nowStamp = formatKarachiReceiptStamp();
 
+  const isOnlineSource =
+    order.source === 'WEB' ||
+    order.source === 'MOBILE_APP' ||
+    order.source === 'WHATSAPP';
+  const waiter = !isOnlineSource ? (order.waiterName || '').trim() : '';
+
+  const W = 38;
+  const centerLine = (text: string): string =>
+    text.length >= W ? text : ' '.repeat(Math.floor((W - text.length) / 2)) + text;
+  const divider = '-'.repeat(W);
+
   if (kind === 'kot') {
     const lines: { text: string; bold?: boolean; size?: number }[] = [
-      { text: '================ KOT ================', bold: true, size: 13 },
-      { text: svcKot, bold: true, size: 12 },
-      { text: '------------------------------------------' },
+      { text: '============== KOT ===============', bold: true, size: 12 },
+      { text: centerLine(svcKot), bold: true, size: 12 },
+      { text: divider },
       { text: `Order #        ${order.orderNumber}`, bold: true },
       { text: `Cashier        ${cashierName.toUpperCase()}`, bold: true },
     ];
     if (order.serviceType === 'DINE_IN') {
       lines.push({ text: `Table #        ${tableLabel}`, bold: true });
     }
-    lines.push({ text: `Waiter         ${order.waiterName || 'Waiter'}`, bold: true });
+    if (waiter) {
+      lines.push({ text: `Waiter         ${waiter}`, bold: true });
+    }
     lines.push({ text: `Persons        0`, bold: true });
     lines.push({ text: `Service Type   ${svcKot}`, bold: true });
-    lines.push({ text: '..........................................' });
+    lines.push({ text: '.'.repeat(W) });
 
     const grouped = new Map<string, PosOrder['items']>();
     for (const item of order.items) {
@@ -177,49 +201,54 @@ function buildTicketLines(
       grouped.get(cat)!.push(item);
     }
     for (const [cat, items] of grouped.entries()) {
-      lines.push({ text: `--- ${cat} ---`, bold: true, size: 11 });
-      lines.push({ text: 'Item Name                              Qty', bold: true });
-      lines.push({ text: '------------------------------------------' });
+      lines.push({ text: centerLine(`--- ${cat} ---`), bold: true, size: 11 });
+      lines.push({ text: 'Item Name                          Qty', bold: true });
+      lines.push({ text: divider });
       for (const item of items) {
         const label = `${item.name}${item.sizeName ? ` (${item.sizeName})` : ''}`.toUpperCase();
         lines.push({
-          text: `${label}   x ${Number(item.qty || 1).toFixed(2)}`,
+          text: `${label}  x ${Number(item.qty || 1).toFixed(2)}`,
           bold: true,
-          size: 11,
+          size: 10.5,
         });
         if (item.note || item.options) {
-          lines.push({ text: `  NOTE: ${[item.options, item.note].filter(Boolean).join(' · ')}`, bold: true });
+          lines.push({ text: `  NOTE: ${[item.options, item.note].filter(Boolean).join(' · ')}`, bold: true, size: 9.5 });
         }
       }
     }
     if (order.notes) {
       lines.push({ text: `NOTE: ${order.notes}`, bold: true });
     }
-    lines.push({ text: '==========================================' });
-    lines.push({ text: `${nowStamp}   Print Count:${Math.max(1, order.kotPrintCount || 1)}`, size: 9 });
+    lines.push({ text: '='.repeat(W) });
+    lines.push({ text: `${nowStamp} Print Count:${Math.max(1, order.kotPrintCount || 1)}`, size: 9 });
     return lines;
   }
 
   const totalQty = order.items.reduce((s, it) => s + Number(it.qty || 1), 0);
   const lines: { text: string; bold?: boolean; size?: number }[] = [
-    { text: settings.restaurantAddress || 'Main RCD Road, Near Lucky Medical, Hub', size: 9 },
-    { text: settings.restaurantPhone || '085-3371312 / 085-3371313', size: 9 },
-    { text: 'Receipt', bold: true, size: 13 },
-    { text: '------------------------------------------' },
+    { text: centerLine(settings.restaurantAddress || 'Main RCD Road, Near Lucky Medical, Hub'), size: 9 },
+    { text: centerLine(settings.restaurantPhone || '085-3371312 / 085-3371313'), size: 9 },
+    { text: centerLine('Receipt'), bold: true, size: 13 },
+    { text: divider },
     { text: `Receipt #     ${order.orderNumber}`, bold: true },
     { text: `Date:         ${stamp}` },
     { text: `Cashier:      ${cashierName.toUpperCase()}` },
-    { text: `Waiter:       ${order.waiterName || 'Waiter'}` },
-    { text: `Service Type: ${svcRec}` },
-    { text: `Customer:     ${(order.customerName || 'WALK-IN').toUpperCase()}` },
   ];
+  if (waiter) {
+    lines.push({ text: `Waiter:       ${waiter}` });
+  }
+  lines.push({ text: `Service Type: ${svcRec}` });
+  if (order.serviceType === 'DELIVERY' && order.riderName) {
+    lines.push({ text: `Rider:        ${order.riderName}` });
+  }
+  lines.push({ text: `Customer:     ${(order.customerName || 'WALK-IN').toUpperCase()}` });
   if (order.customerPhone) lines.push({ text: `Phone:        ${order.customerPhone}` });
   if (order.serviceType === 'DELIVERY' && order.deliveryAddress) {
     lines.push({ text: `Address:      ${order.deliveryAddress}` });
   }
-  lines.push({ text: '------------------------------------------' });
-  lines.push({ text: 'Item Name             Qty  Price    Amount', bold: true });
-  lines.push({ text: '------------------------------------------' });
+  lines.push({ text: divider });
+  lines.push({ text: 'Item Name         Qty   Price   Amount', bold: true });
+  lines.push({ text: divider });
   for (const item of order.items) {
     const label = `${item.name}${item.sizeName ? ` (${item.sizeName})` : ''}`.toUpperCase();
     lines.push({
@@ -228,30 +257,29 @@ function buildTicketLines(
       size: 10,
     });
   }
-  lines.push({ text: '------------------------------------------' });
+  lines.push({ text: divider });
   lines.push({
-    text: `Total Items ${totalQty.toFixed(2)}     ${Number(order.subtotal || order.grandTotal).toFixed(2)}`,
+    text: `Total Items ${totalQty.toFixed(2)}   ${Number(order.subtotal || order.grandTotal).toFixed(2)}`,
     bold: true,
   });
   if (order.discount > 0) {
-    lines.push({ text: `Discount             -${order.discount.toFixed(2)}` });
+    lines.push({ text: `Discount           -${order.discount.toFixed(2)}` });
   }
   if (order.deliveryCharge > 0) {
-    lines.push({ text: `Delivery              ${order.deliveryCharge.toFixed(2)}` });
+    lines.push({ text: `Delivery            ${order.deliveryCharge.toFixed(2)}` });
   }
   lines.push({
-    text: `Net Total             ${order.grandTotal.toFixed(2)}`,
+    text: `Net Total           ${order.grandTotal.toFixed(2)}`,
     bold: true,
-    size: 12,
+    size: 11.5,
   });
-  lines.push({ text: '------------------------------------------' });
-  lines.push({ text: 'THANK YOU AND COME AGAIN', bold: true });
-  lines.push({ text: 'https://agha.pizza', size: 9 });
-  lines.push({ text: 'Agha Jan (Manager) WhatsApp: 0307-2840520', size: 9 });
-  lines.push({ text: 'WhatsApp: 0313-1030365', size: 9 });
-  lines.push({ text: '------------------------------------------' });
-  lines.push({ text: `${nowStamp}          SiyanTech`, size: 9 });
-  lines.push({ text: `Print Count: ${Math.max(1, order.receiptPrintCount || 1)}       +923098386362`, size: 9 });
+  lines.push({ text: divider });
+  lines.push({ text: centerLine('THANK YOU AND COME AGAIN'), bold: true });
+  lines.push({ text: centerLine('https://agha.pizza'), size: 9 });
+  lines.push({ text: centerLine('WhatsApp: 0313-1030365'), size: 9 });
+  lines.push({ text: divider });
+  lines.push({ text: `${nowStamp}      SiyanTech`, size: 9 });
+  lines.push({ text: `Print Count: ${Math.max(1, order.receiptPrintCount || 1)}   +923098386362`, size: 9 });
   return lines;
 }
 
@@ -336,6 +364,7 @@ export default function App() {
     readOfflineSyncQueue()
   );
   const [riderLocations, setRiderLocations] = useState<RiderLocationRecord[]>([]);
+  const [staffList, setStaffList] = useState<StaffAccountRecord[]>([]);
   const [refreshingLocations, setRefreshingLocations] = useState(false);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const mutatingOrdersRef = useRef(false);
@@ -345,6 +374,7 @@ export default function App() {
   const flushingQueueRef = useRef(false);
   const lastSyncAtRef = useRef<number>(0);
   const localToRemoteIdRef = useRef<Map<number, number>>(new Map());
+  const pendingRiderForLocalRef = useRef<Map<number, number>>(new Map());
   const syncLiveOrdersRef = useRef<() => Promise<void>>(async () => {});
   const syncFromServerRef = useRef<() => Promise<void>>(async () => {});
   const logoSrc = useCachedLogo();
@@ -534,7 +564,16 @@ export default function App() {
               }
             } else if (item.type === 'assign_rider') {
               const targetOrderId = localToRemoteOrderId.get(item.orderId) ?? item.orderId;
-              await remoteAssignRiderApi(targetUrl, targetToken, targetOrderId, item.riderId);
+              const aRes = await remoteAssignRiderApi(
+                targetUrl,
+                targetToken,
+                targetOrderId,
+                item.riderId
+              );
+              if (!aRes.ok) {
+                remaining.push({ ...item, orderId: targetOrderId });
+                setSyncError(aRes.error || 'Could not assign rider on server.');
+              }
             } else if (item.type === 'take_payment') {
               const targetOrderId = localToRemoteOrderId.get(item.orderId) ?? item.orderId;
               await remoteTakePaymentApi(targetUrl, targetToken, targetOrderId);
@@ -674,6 +713,7 @@ export default function App() {
           if (res.customers) setCustomers(res.customers);
           if (res.riders && res.riders.length > 0) setRiders(res.riders);
           if (res.riderLocations) setRiderLocations(res.riderLocations);
+          if (res.staff) setStaffList(res.staff);
           if (
             res.products &&
             res.products.length > 0 &&
@@ -963,6 +1003,8 @@ export default function App() {
     if (bridgeSettings.bridgeToken) {
       // PC POS already printed locally above — never enqueue duplicate remote print jobs on agha.pizza
       const remotePayload = {
+        source: 'POS' as const,
+        cashierId: session?.id || 0,
         serviceType: payload.serviceType,
         tableNumber: payload.tableNumber,
         customerName: payload.customerName,
@@ -1000,11 +1042,27 @@ export default function App() {
                     : o
                 )
               );
+              const lateRiderId = pendingRiderForLocalRef.current.get(localOrderId);
+              if (lateRiderId) {
+                pendingRiderForLocalRef.current.delete(localOrderId);
+                void remoteAssignRiderApi(
+                  bridgeSettings.serverUrl,
+                  bridgeSettings.bridgeToken,
+                  serverId,
+                  lateRiderId
+                ).then((aRes) => {
+                  if (!aRes.ok) {
+                    setSyncError(aRes.error || 'Could not assign rider on server.');
+                  }
+                });
+              }
             } else if (!res.ok) {
+              setSyncError(res.error || 'POS bill saved locally — pending server sync.');
               enqueueOfflineAction(offlineQueueEntry);
             }
           })
-          .catch(() => {
+          .catch((err) => {
+            setSyncError(err instanceof Error ? err.message : 'POS bill queued for offline sync.');
             enqueueOfflineAction(offlineQueueEntry);
           });
       }
@@ -1031,6 +1089,11 @@ export default function App() {
       )
     );
     if (bridgeSettings.bridgeToken) {
+      // If order is still a temporary local timestamp ID waiting on create_order response, defer until server ID returns
+      if (resolvedId > 2147483647 && !localToRemoteIdRef.current.has(orderId)) {
+        pendingRiderForLocalRef.current.set(orderId, riderId);
+        return;
+      }
       const queueEntry: OfflineSyncItem = {
         id: `rider-${resolvedId}-${Date.now()}`,
         type: 'assign_rider',
@@ -1041,9 +1104,19 @@ export default function App() {
       if (!navigator.onLine) {
         enqueueOfflineAction(queueEntry);
       } else {
-        remoteAssignRiderApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, resolvedId, riderId).catch(
-          () => enqueueOfflineAction(queueEntry)
-        );
+        mutatingOrdersRef.current = true;
+        remoteAssignRiderApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, resolvedId, riderId)
+          .then((res) => {
+            if (!res.ok) {
+              setSyncError(res.error || 'Could not assign rider on server.');
+            } else {
+              setSyncError(null);
+            }
+          })
+          .catch(() => enqueueOfflineAction(queueEntry))
+          .finally(() => {
+            mutatingOrdersRef.current = false;
+          });
       }
     }
   };
@@ -1225,14 +1298,126 @@ export default function App() {
     upsertCustomerFromOrder(c.name, c.phone, c.lastAddress);
   };
 
-  const handleAddRider = (name: string, phone: string) => {
-    setRiders((prev) => [...prev, { id: Date.now(), name, phone, active: true }]);
+  const handleAddRider = async (name: string, phone: string) => {
+    const tempId = Date.now();
+    setRiders((prev) => [...prev, { id: tempId, name, phone, active: true }]);
+    if (bridgeSettings.bridgeToken && navigator.onLine) {
+      const res = await remoteAddRiderApi(
+        bridgeSettings.serverUrl,
+        bridgeSettings.bridgeToken,
+        name,
+        phone
+      );
+      if (res.ok && res.rider) {
+        const savedRider = res.rider;
+        setRiders((prev) => prev.map((r) => (r.id === tempId ? savedRider : r)));
+      } else if (res.error) {
+        setSyncError(res.error);
+      }
+    }
   };
 
-  const handleToggleRider = (riderId: number) => {
+  const handleToggleRider = async (riderId: number) => {
     setRiders((prev) =>
       prev.map((r) => (r.id === riderId ? { ...r, active: !r.active } : r))
     );
+    if (bridgeSettings.bridgeToken && navigator.onLine && riderId <= 2147483647) {
+      await remoteToggleRiderApi(
+        bridgeSettings.serverUrl,
+        bridgeSettings.bridgeToken,
+        riderId
+      );
+    }
+  };
+
+  const handleCreateStaff = async (payload: {
+    username: string;
+    password: string;
+    role: 'Cashier' | 'Rider' | 'Waiter' | 'Manager';
+    displayName: string;
+    phone: string;
+  }): Promise<{ ok: boolean; message: string }> => {
+    const res = await remoteCreateStaffApi(
+      bridgeSettings.serverUrl,
+      bridgeSettings.bridgeToken,
+      payload
+    );
+    if (res.ok && res.staff) {
+      setStaffList((prev) => [res.staff!, ...prev]);
+      if (payload.role === 'Rider' && res.staff.riderId) {
+        setRiders((prev) => [
+          ...prev,
+          {
+            id: res.staff!.riderId!,
+            name: payload.displayName || payload.username,
+            phone: payload.phone,
+            active: true,
+          },
+        ]);
+      }
+      return {
+        ok: true,
+        message: `Created ${payload.role} account "${payload.username}" on agha.pizza.`,
+      };
+    }
+    return {
+      ok: false,
+      message: res.error || 'Could not create staff account.',
+    };
+  };
+
+  const handleToggleStaff = async (staffId: number) => {
+    const res = await remoteToggleStaffApi(
+      bridgeSettings.serverUrl,
+      bridgeSettings.bridgeToken,
+      staffId
+    );
+    if (res.ok) {
+      setStaffList((prev) =>
+        prev.map((s) =>
+          s.id === staffId ? { ...s, active: res.active ?? !s.active } : s
+        )
+      );
+    }
+  };
+
+  const handleUploadProductImage = async (name: string, dataUrl: string) => {
+    return remoteUploadProductImageApi(
+      bridgeSettings.serverUrl,
+      bridgeSettings.bridgeToken,
+      name,
+      dataUrl
+    );
+  };
+
+  const handleSaveProduct = async (payload: {
+    productId?: number;
+    name: string;
+    category: string;
+    description: string;
+    basePrice: number;
+    isPizza: boolean;
+    image?: string;
+    sizes?: ProductSize[];
+  }): Promise<{ ok: boolean; message: string }> => {
+    const res = await remoteSaveProductApi(
+      bridgeSettings.serverUrl,
+      bridgeSettings.bridgeToken,
+      payload
+    );
+    if (res.ok) {
+      if (res.products && res.products.length > 0) {
+        setMenu(res.products);
+      }
+      return {
+        ok: true,
+        message: `Saved "${payload.name}" to agha.pizza menu.`,
+      };
+    }
+    return {
+      ok: false,
+      message: res.error || 'Could not save menu item.',
+    };
   };
 
   const refreshRiderLocations = useCallback(async () => {
@@ -1295,7 +1480,7 @@ export default function App() {
     setActiveTab(tab);
     setMobileMenuOpen(false);
     if (
-      (tab === 'orders' || tab === 'bills' || tab === 'reports') &&
+      (tab === 'orders' || tab === 'bills' || tab === 'manager' || tab === 'delivery' || tab === 'reports') &&
       bridgeSettings.bridgeToken &&
       navigator.onLine &&
       Date.now() - lastSyncAtRef.current >= 4000
@@ -1764,6 +1949,24 @@ export default function App() {
                 setPrefillCustomer(cust);
                 setActiveTab('pos');
               }}
+            />
+          )}
+
+          {activeTab === 'manager' && (
+            <ManagerPanel
+              orders={orders}
+              menu={menu}
+              categories={Array.from(new Set(menu.map((m) => m.category)))}
+              staffList={staffList}
+              serverUrl={bridgeSettings.serverUrl}
+              bridgeToken={bridgeSettings.bridgeToken}
+              currentRole={session.role}
+              onCreateStaff={handleCreateStaff}
+              onToggleStaff={handleToggleStaff}
+              onUploadProductImage={handleUploadProductImage}
+              onSaveProduct={handleSaveProduct}
+              onPreviewBill={(o) => setPreviewOrder(o)}
+              onPrintOrder={handlePrintOrder}
             />
           )}
 

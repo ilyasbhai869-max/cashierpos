@@ -148,29 +148,34 @@ async function printThermalLinesSilent(job) {
         '" style="width:78px;height:78px;object-fit:contain;display:block;margin:0 auto 4px;" />'
       : '';
 
+    const wMm = Number(job.paper_width_mm || 80);
+    const printMm = wMm >= 78 ? 72 : Math.max(48, wMm - 4);
     const linesHtml = (job.lines || [])
       .map((l) => {
-        const sz = l.size || 11;
+        const text = String(l.text || '');
+        const rawSz = Number(l.size || 10.5);
+        const sz = text.length > 26 ? Math.min(rawSz, 10.5) : Math.min(rawSz, 13.5);
         const fw = l.bold ? '700' : '400';
         return (
           '<div style="font-size:' +
           sz +
           'px;font-weight:' +
           fw +
-          ';line-height:1.3;margin:1px 0;white-space:pre;">' +
-          String(l.text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;') +
+          ';line-height:1.28;margin:1px 0;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;">' +
+          text.replace(/&/g, '&amp;').replace(/</g, '&lt;') +
           '</div>'
         );
       })
       .join('');
 
-    const wMm = job.paper_width_mm || 80;
     html =
       '<!doctype html><html><head><meta charset="utf-8" /><style>@page{size:' +
       wMm +
-      'mm auto;margin:0;}*{box-sizing:border-box;}body{margin:0;padding:2.5mm 3mm 4mm;width:' +
-      wMm +
-      'mm;font-family:Consolas,"Courier New",monospace;color:#000;background:#fff;-webkit-font-smoothing:antialiased;}</style></head><body>' +
+      'mm auto;margin:0;}*{box-sizing:border-box;}html,body{margin:0;padding:2mm 1.5mm 4mm;width:' +
+      printMm +
+      'mm;max-width:' +
+      printMm +
+      'mm;overflow-x:hidden;font-family:Consolas,"Courier New",monospace;color:#000;background:#fff;-webkit-font-smoothing:antialiased;}</style></head><body>' +
       logoTag +
       linesHtml +
       '</body></html>';

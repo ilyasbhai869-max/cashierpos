@@ -334,21 +334,43 @@ function agha_enqueue_order_print_jobs(
     $items = $iStmt->fetchAll();
     if (!$items) return [];
 
-    $W = 42;
+    $W = 38;
     $center = static fn(string $s) => strlen($s) >= $W ? $s : str_repeat(' ', intdiv($W - strlen($s), 2)) . $s;
     $lr = static function (string $l, string $r) use ($W): string {
         $maxL = max(8, $W - strlen($r) - 1);
         $l = substr($l, 0, $maxL);
         return $l . str_repeat(' ', max(1, $W - strlen($l) - strlen($r))) . $r;
     };
-    $kv = static fn(string $k, string $v) => str_pad($k, 14, ' ') . $v;
+    $kv = static fn(string $k, string $v) => str_pad($k, 13, ' ') . $v;
     $row4 = static fn(string $a, string $b, string $c, string $d) =>
-        str_pad(substr($a, 0, 21), 21, ' ') . str_pad($b, 4, ' ', STR_PAD_LEFT) . str_pad($c, 7, ' ', STR_PAD_LEFT) . str_pad($d, 10, ' ', STR_PAD_LEFT);
+        str_pad(substr($a, 0, 17), 17, ' ') . str_pad($b, 4, ' ', STR_PAD_LEFT) . str_pad($c, 7, ' ', STR_PAD_LEFT) . str_pad($d, 10, ' ', STR_PAD_LEFT);
 
-    $waiter = $waiterOverride !== '' ? $waiterOverride : (string)($order['waiter_name'] ?: 'Waiter');
+    $isOnlineSource = (empty($order['waiter_id']) && empty($order['cashier_id']))
+        || stripos((string)($order['source'] ?? ''), 'WEB') !== false
+        || stripos((string)($order['source'] ?? ''), 'MOBILE') !== false
+        || stripos((string)($order['notes'] ?? ''), '[WHATSAPP]') === 0;
+    $waiter = !$isOnlineSource
+        ? ($waiterOverride !== '' ? $waiterOverride : trim((string)($order['waiter_name'] ?? '')))
+        : '';
+
+    $rawOrdType = strtoupper(trim((string)($order['order_type'] ?? $order['service_type'] ?? '')));
+    $hasDelivAddr = trim((string)($order['delivery_address'] ?? '')) !== '';
+    $hasTable = !empty($order['table_id']) || !empty($order['table_number']);
+    if (strpos($rawOrdType, 'DELIV') !== false) {
+        $normType = 'DELIVERY';
+    } elseif (strpos($rawOrdType, 'PICK') !== false || strpos($rawOrdType, 'TAKE') !== false) {
+        $normType = 'PICKUP';
+    } elseif (strpos($rawOrdType, 'DINE') !== false || $hasTable) {
+        $normType = 'DINE_IN';
+    } elseif ($hasDelivAddr || $isOnlineSource) {
+        $normType = 'DELIVERY';
+    } else {
+        $normType = 'DINE_IN';
+    }
+
     $tableLabel = $order['table_number'] ? 'Table ' . $order['table_number'] : 'Table 1';
-    $svcKot = $order['order_type'] === 'DINE_IN' ? 'DINE-IN' : ($order['order_type'] === 'PICKUP' ? 'TAKEAWAY' : 'DELIVERY');
-    $svcRec = $order['order_type'] === 'DINE_IN' ? 'Dine-In ' . $tableLabel : ($order['order_type'] === 'PICKUP' ? 'Takeaway' : 'Delivery');
+    $svcKot = $normType === 'DINE_IN' ? 'DINE-IN' : ($normType === 'PICKUP' ? 'TAKEAWAY' : 'DELIVERY');
+    $svcRec = $normType === 'DINE_IN' ? 'Dine-In ' . $tableLabel : ($normType === 'PICKUP' ? 'Takeaway' : 'Delivery');
     $nowPkt = (new DateTimeImmutable('now', new DateTimeZone('Asia/Karachi')))->format('d/m/Y g:i:sA');
 
     $ids = [];
@@ -394,10 +416,12 @@ function agha_enqueue_order_print_jobs(
                 $lines[] = ['text' => str_repeat('-', $W)];
                 $lines[] = ['text' => $lr('Order #', (string)$order['order_number']), 'bold' => true];
                 $lines[] = ['text' => $lr('Cashier', 'CASHIER'), 'bold' => true];
-                if ($order['order_type'] === 'DINE_IN') {
+                if ($normType === 'DINE_IN') {
                     $lines[] = ['text' => $lr('Table #', $tableLabel), 'bold' => true];
                 }
-                $lines[] = ['text' => $lr('Waiter', $waiter), 'bold' => true];
+                if ($waiter !== '') {
+                    $lines[] = ['text' => $lr('Waiter', $waiter), 'bold' => true];
+                }
                 $lines[] = ['text' => $lr('Persons', (string)((int)($order['party_size'] ?? 0))), 'bold' => true];
                 $lines[] = ['text' => $lr('Service Type', $svcKot), 'bold' => true];
                 $lines[] = ['text' => str_repeat('.', $W)];
@@ -427,16 +451,21 @@ function agha_enqueue_order_print_jobs(
                 $lines[] = ['text' => $center('AGHA PIZZA'), 'bold' => true, 'size' => 14];
                 $lines[] = ['text' => $center('Main RCD Road, Near Lucky Medical, Hub'), 'size' => 9];
                 $lines[] = ['text' => $center('085-3371312 / 085-3371313'), 'size' => 9];
-                $lines[] = ['text' => 'Receipt', 'bold' => true, 'size' => 13];
+                $lines[] = ['text' => $center('Receipt'), 'bold' => true, 'size' => 13];
                 $lines[] = ['text' => str_repeat('-', $W)];
                 $lines[] = ['text' => $kv('Receipt #', (string)$order['order_number'])];
                 $lines[] = ['text' => $kv('Date:', $nowPkt)];
                 $lines[] = ['text' => $kv('Cashier:', 'CASHIER')];
-                $lines[] = ['text' => $kv('Waiter:', $waiter)];
+                if ($waiter !== '') {
+                    $lines[] = ['text' => $kv('Waiter:', $waiter)];
+                }
                 $lines[] = ['text' => $kv('Service Type:', $svcRec)];
+                if ($normType === 'DELIVERY' && !empty($order['rider_name'])) {
+                    $lines[] = ['text' => $kv('Rider:', (string)$order['rider_name'])];
+                }
                 $lines[] = ['text' => $kv('Customer:', (string)($order['customer_name'] ?: 'WALK-IN'))];
                 if (!empty($order['phone'])) $lines[] = ['text' => $kv('Phone:', (string)$order['phone'])];
-                if ($order['order_type'] === 'DELIVERY' && !empty($order['delivery_address'])) {
+                if ($normType === 'DELIVERY' && !empty($order['delivery_address'])) {
                     $lines[] = ['text' => 'Address: ' . $order['delivery_address'], 'size' => 9];
                 }
                 $lines[] = ['text' => str_repeat('-', $W)];
@@ -445,8 +474,8 @@ function agha_enqueue_order_print_jobs(
                 foreach ($items as $it) {
                     $label = strtoupper((string)$it['item_name'] . ($it['size_name'] ? ' (' . $it['size_name'] . ')' : ''));
                     $lines[] = ['text' => $row4($label, (string)(int)$it['quantity'], number_format((float)$it['unit_price'], 0), number_format((float)$it['line_total'], 0))];
-                    if (strlen($label) > 21) {
-                        $lines[] = ['text' => trim(substr($label, 21))];
+                    if (strlen($label) > 17) {
+                        $lines[] = ['text' => trim(substr($label, 17))];
                     }
                     if (!empty($it['notes'])) {
                         $lines[] = ['text' => '  NOTE: ' . $it['notes'], 'size' => 9];
@@ -459,7 +488,6 @@ function agha_enqueue_order_print_jobs(
                 $lines[] = ['text' => str_repeat('-', $W)];
                 $lines[] = ['text' => $center('THANK YOU AND COME AGAIN'), 'bold' => true];
                 $lines[] = ['text' => $center('https://agha.pizza'), 'bold' => true];
-                $lines[] = ['text' => $center('Agha Jan (Manager) WhatsApp: 0307-2840520'), 'bold' => true, 'size' => 9];
                 $lines[] = ['text' => $center('WhatsApp: 0313-1030365'), 'bold' => true, 'size' => 9];
                 $lines[] = ['text' => str_repeat('-', $W)];
                 $lines[] = ['text' => $lr($nowPkt, 'SiyanTech'), 'size' => 9];

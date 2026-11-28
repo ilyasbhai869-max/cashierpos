@@ -8,6 +8,7 @@ export type PosTab =
   | 'bills'
   | 'delivery'
   | 'customers'
+  | 'manager'
   | 'reports'
   | 'printer';
 

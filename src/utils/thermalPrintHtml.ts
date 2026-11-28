@@ -32,8 +32,15 @@ export function buildThermalTicketHtml(
   }
 ): string {
   const widthMm = options?.paperWidthMm || settings.paperWidthMm || 80;
+  const printWidthMm = widthMm >= 78 ? 72 : Math.max(48, widthMm - 4);
   const cashier = (options?.cashierName || 'CASHIER').toUpperCase();
-  const waiter = options?.waiterName || order.waiterName || 'Waiter';
+  const isOnlineSource =
+    order.source === 'WEB' ||
+    order.source === 'MOBILE_APP' ||
+    order.source === 'WHATSAPP';
+  const waiter = !isOnlineSource
+    ? (options?.waiterName || order.waiterName || '').trim()
+    : '';
   const tableLabel = order.tableNumber ? `Table ${order.tableNumber}` : 'Table 1';
   const svcKot =
     order.serviceType === 'DINE_IN'
@@ -96,7 +103,7 @@ export function buildThermalTicketHtml(
 <style>
   @page { size: ${widthMm}mm auto; margin: 0; }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 3mm 3.5mm 5mm; width: ${widthMm}mm; font-family: 'Segoe UI', Tahoma, Arial, Helvetica, sans-serif; color: #000; background: #fff; font-size: 12px; line-height: 1.4; -webkit-font-smoothing: antialiased; }
+  html, body { margin: 0; padding: 2mm 1.5mm 4mm; width: ${printWidthMm}mm; max-width: ${printWidthMm}mm; overflow-x: hidden; font-family: 'Segoe UI', Tahoma, Arial, Helvetica, sans-serif; color: #000; background: #fff; font-size: 11.5px; line-height: 1.35; -webkit-font-smoothing: antialiased; }
   .kot-box { border: 1px solid #000; text-align: center; font-size: 19px; font-weight: 700; padding: 3px 0; letter-spacing: 0.04em; line-height: 1.15; }
   .svc-title { text-align: center; font-size: 13.5px; font-weight: 700; margin: 5px 0 3px; }
   .rule { border-top: 1px solid #000; margin: 5px 0; }
@@ -123,7 +130,7 @@ export function buildThermalTicketHtml(
   <div class="kv"><span class="kv-k">Order #</span><span class="kv-v">${esc(order.orderNumber)}</span></div>
   <div class="kv"><span class="kv-k">Cashier</span><span class="kv-v">${esc(cashier)}</span></div>
   ${order.serviceType === 'DINE_IN' ? `<div class="kv"><span class="kv-k">Table #</span><span class="kv-v">${esc(tableLabel)}</span></div>` : ''}
-  <div class="kv"><span class="kv-k">Waiter</span><span class="kv-v">${esc(waiter)}</span></div>
+  ${waiter ? `<div class="kv"><span class="kv-k">Waiter</span><span class="kv-v">${esc(waiter)}</span></div>` : ''}
   <div class="kv"><span class="kv-k">Persons</span><span class="kv-v">0</span></div>
   <div class="kv"><span class="kv-k">Service Type</span><span class="kv-v">${esc(svcKot)}</span></div>
   <div class="dot-rule"></div>
@@ -164,36 +171,38 @@ export function buildThermalTicketHtml(
 <style>
   @page { size: ${widthMm}mm auto; margin: 0; }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 3mm 3.5mm 5mm; width: ${widthMm}mm; font-family: 'Segoe UI', Tahoma, Arial, Helvetica, sans-serif; color: #000; background: #fff; font-size: 11.5px; line-height: 1.38; -webkit-font-smoothing: antialiased; }
-  .logo { display: block; margin: 0 auto 4px; width: 70px; height: 70px; object-fit: contain; }
-  .brand-fallback { font-size: 17px; font-weight: 700; text-align: center; margin-bottom: 2px; }
-  .addr { font-size: 11px; font-weight: 400; text-align: center; line-height: 1.35; }
-  .phone { font-size: 11px; font-weight: 400; text-align: center; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
-  .rec-title { font-size: 16px; font-weight: 700; margin: 5px 0 3px; border-bottom: 1px solid #000; padding-bottom: 2px; line-height: 1.2; }
-  .meta { width: 100%; border-collapse: collapse; margin: 4px 0 6px; font-size: 11.5px; }
+  html, body { margin: 0; padding: 2mm 1.5mm 4mm; width: ${printWidthMm}mm; max-width: ${printWidthMm}mm; overflow-x: hidden; font-family: 'Segoe UI', Tahoma, Arial, Helvetica, sans-serif; color: #000; background: #fff; font-size: 11px; line-height: 1.35; -webkit-font-smoothing: antialiased; }
+  .logo { display: block; margin: 0 auto 4px; width: 64px; height: 64px; object-fit: contain; }
+  .brand-fallback { font-size: 16px; font-weight: 700; text-align: center; margin-bottom: 2px; }
+  .addr { font-size: 10.5px; font-weight: 400; text-align: center; line-height: 1.35; word-break: break-word; }
+  .phone { font-size: 10.5px; font-weight: 400; text-align: center; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+  .rec-title { font-size: 15.5px; font-weight: 700; text-align: center; margin: 5px 0 3px; border-bottom: 1px solid #000; padding-bottom: 3px; line-height: 1.2; letter-spacing: 0.02em; }
+  .meta { width: 100%; border-collapse: collapse; margin: 4px 0 6px; font-size: 11px; table-layout: fixed; }
   .meta td { padding: 1px 0; vertical-align: top; }
-  .meta td.k { font-weight: 600; width: 90px; white-space: nowrap; }
-  .meta td.v { font-weight: 400; font-variant-numeric: tabular-nums; }
-  table.items { width: 100%; border-collapse: collapse; border: 1px solid #000; font-size: 11px; }
-  table.items thead th { border-bottom: 1px solid #000; padding: 3.5px 5px; font-weight: 700; text-align: left; }
-  table.items thead th.col-qty, table.items thead th.col-price { text-align: right; }
-  table.items thead th.col-amt { text-align: right; border-left: 1px solid #000; }
-  table.items tbody td { padding: 3.5px 5px; vertical-align: top; font-weight: 400; line-height: 1.3; }
+  .meta td.k { font-weight: 600; width: 82px; white-space: nowrap; }
+  .meta td.v { font-weight: 400; font-variant-numeric: tabular-nums; word-break: break-word; }
+  table.items { width: 100%; border-collapse: collapse; border: 1px solid #000; font-size: 10.5px; table-layout: fixed; }
+  table.items thead th { border-bottom: 1px solid #000; padding: 3px 3.5px; font-weight: 700; text-align: left; }
+  table.items thead th.col-qty { width: 28px; text-align: right; }
+  table.items thead th.col-price { width: 42px; text-align: right; }
+  table.items thead th.col-amt { width: 52px; text-align: right; border-left: 1px solid #000; }
+  table.items tbody td { padding: 3px 3.5px; vertical-align: top; font-weight: 400; line-height: 1.28; }
+  table.items tbody td.col-item { word-break: break-word; overflow-wrap: anywhere; }
   table.items tbody td.col-qty, table.items tbody td.col-price { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
   table.items tbody td.col-amt { text-align: right; white-space: nowrap; font-weight: 400; border-left: 1px solid #000; font-variant-numeric: tabular-nums; }
-  table.items tfoot td { border-top: 1px solid #000; padding: 4px 5px; font-weight: 700; font-size: 11.5px; }
+  table.items tfoot td { border-top: 1px solid #000; padding: 3.5px 3.5px; font-weight: 700; font-size: 11px; }
   table.items tfoot td.col-amt { text-align: right; border-left: 1px solid #000; font-variant-numeric: tabular-nums; }
-  .item-note { font-size: 9.5px; font-weight: 600; margin-top: 1px; }
-  .totals { width: 100%; border-collapse: collapse; margin: 5px 0 4px; }
-  .totals td { padding: 2px 4px; font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .totals td.lbl { text-align: right; padding-right: 12px; }
-  .totals td.val { text-align: right; width: 34%; }
-  .totals tr.sub td { font-size: 11px; font-weight: 400; }
-  .rule { border-top: 1px solid #000; margin: 6px 0; }
-  .thanks { text-align: center; font-size: 11.5px; font-weight: 700; letter-spacing: 0.02em; margin-top: 2px; }
-  .contact { text-align: center; font-size: 10px; font-weight: 600; line-height: 1.45; }
-  .contact-url { text-align: center; font-size: 10.5px; font-weight: 600; line-height: 1.45; }
-  .foot-row { display: flex; justify-content: space-between; font-size: 10px; font-weight: 400; line-height: 1.35; font-variant-numeric: tabular-nums; }
+  .item-note { font-size: 9px; font-weight: 600; margin-top: 1px; }
+  .totals { width: 100%; border-collapse: collapse; margin: 4px 0; }
+  .totals td { padding: 2px 3px; font-size: 12.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .totals td.lbl { text-align: right; padding-right: 10px; }
+  .totals td.val { text-align: right; width: 34%; white-space: nowrap; }
+  .totals tr.sub td { font-size: 10.5px; font-weight: 400; }
+  .rule { border-top: 1px solid #000; margin: 5px 0; }
+  .thanks { text-align: center; font-size: 11px; font-weight: 700; letter-spacing: 0.02em; margin-top: 2px; }
+  .contact { text-align: center; font-size: 9.5px; font-weight: 600; line-height: 1.4; }
+  .contact-url { text-align: center; font-size: 10px; font-weight: 600; line-height: 1.4; }
+  .foot-row { display: flex; justify-content: space-between; font-size: 9.5px; font-weight: 400; line-height: 1.35; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -205,8 +214,9 @@ export function buildThermalTicketHtml(
     <tr><td class="k">Receipt #</td><td class="v">${esc(order.orderNumber)}</td></tr>
     <tr><td class="k">Date:</td><td class="v">${esc(stamp)}</td></tr>
     <tr><td class="k">Cashier:</td><td class="v">${esc(cashier)}</td></tr>
-    <tr><td class="k">Waiter:</td><td class="v">${esc(waiter)}</td></tr>
+    ${waiter ? `<tr><td class="k">Waiter:</td><td class="v">${esc(waiter)}</td></tr>` : ''}
     <tr><td class="k">Service Type:</td><td class="v">${esc(svcRec)}</td></tr>
+    ${order.serviceType === 'DELIVERY' && order.riderName ? `<tr><td class="k">Rider:</td><td class="v">${esc(order.riderName)}</td></tr>` : ''}
     <tr><td class="k">Customer:</td><td class="v">${esc((order.customerName || 'WALK-IN').toUpperCase())}</td></tr>
     ${order.customerPhone ? `<tr><td class="k">Phone:</td><td class="v">${esc(order.customerPhone)}</td></tr>` : ''}
     ${order.serviceType === 'DELIVERY' && order.deliveryAddress ? `<tr><td class="k">Address:</td><td class="v">${esc(order.deliveryAddress)}</td></tr>` : ''}
@@ -241,7 +251,6 @@ export function buildThermalTicketHtml(
   <div class="rule"></div>
   <div class="thanks">THANK YOU AND COME AGAIN</div>
   <div class="contact-url">https://agha.pizza</div>
-  <div class="contact">Agha Jan (Manager) WhatsApp: 0307-2840520</div>
   <div class="contact">WhatsApp: 0313-1030365</div>
   <div class="rule"></div>
   <div class="foot-row"><span>${esc(nowStamp)}</span><span>SiyanTech</span></div>

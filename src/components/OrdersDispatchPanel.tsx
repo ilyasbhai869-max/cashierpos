@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  Clock,
   Eye,
   Printer,
   Receipt,
@@ -10,6 +11,7 @@ import {
   Truck,
 } from 'lucide-react';
 import { OrderServiceType, PosOrder, RiderRecord } from '../types/pos';
+import { formatKarachiOrderTime } from '../utils/karachiTime';
 
 interface OrdersDispatchPanelProps {
   orders: PosOrder[];
@@ -335,6 +337,10 @@ export function OrdersDispatchPanel({
                     }`}
                   >
                     {order.paymentStatus} · {order.status}
+                  </div>
+                  <div className="mt-1 inline-flex items-center justify-end gap-1 font-mono text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums">
+                    <Clock className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                    <span>{formatKarachiOrderTime(order.createdAt)}</span>
                   </div>
                 </div>
               </div>

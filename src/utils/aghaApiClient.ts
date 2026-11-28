@@ -357,15 +357,27 @@ function mapApiOrders(rawOrders: unknown): PosOrder[] {
     if (!Number.isFinite(id) || id <= 0 || seenIds.has(id)) continue;
     seenIds.add(id);
 
-    const rawType = String(o.order_type || 'DINE_IN').toUpperCase();
-    const serviceType: OrderServiceType =
-      rawType === 'DELIVERY' ? 'DELIVERY' : rawType === 'PICKUP' ? 'PICKUP' : 'DINE_IN';
+    const source = normalizeSource(o.source || o.derived_source || '', o);
+    const isOnlineSource =
+      source === 'WEB' || source === 'MOBILE_APP' || source === 'WHATSAPP';
+    const rawType = String(o.order_type || o.service_type || '').trim().toUpperCase();
+    const hasAddress = Boolean(String(o.delivery_address || '').trim());
+    const hasTable = Boolean(o.table_number || Number(o.table_id || 0) > 0);
+    const serviceType: OrderServiceType = rawType.includes('DELIV')
+      ? 'DELIVERY'
+      : rawType.includes('PICK') || rawType.includes('TAKE')
+      ? 'PICKUP'
+      : rawType.includes('DINE') || hasTable
+      ? 'DINE_IN'
+      : hasAddress || isOnlineSource
+      ? 'DELIVERY'
+      : 'DINE_IN';
 
     mapped.push({
       id,
       orderNumber: String(o.order_number || `AGH-${id}`),
       serviceType,
-      source: normalizeSource(o.source || o.derived_source || '', o),
+      source,
       status: normalizeStatus(o.status),
       paymentStatus: String(o.payment_status) === 'Paid' ? 'Paid' : 'Unpaid',
       paymentMethod:
@@ -381,7 +393,7 @@ function mapApiOrders(rawOrders: unknown): PosOrder[] {
       riderId: o.rider_id ? Number(o.rider_id) : null,
       riderName: o.rider_name ? String(o.rider_name) : null,
       riderStatus: (o.rider_status as PosOrder['riderStatus']) || null,
-      waiterName: o.waiter_name ? String(o.waiter_name) : null,
+      waiterName: isOnlineSource ? null : o.waiter_name ? String(o.waiter_name).trim() || null : null,
       items: Array.isArray(o.items)
         ? (o.items as Record<string, unknown>[]).map((it) => ({
             name: String(it.item_name || it.name || 'Item'),
@@ -745,6 +757,8 @@ export async function remoteCreateOrderApi(
     customerPhone: string;
     deliveryAddress: string;
     riderId: number | null;
+    cashierId?: number;
+    source?: OrderSource;
     discount: number;
     deliveryCharge: number;
     notes: string;
@@ -760,6 +774,8 @@ export async function remoteCreateOrderApi(
     headers: buildHeaders(token),
     body: JSON.stringify({
       action: 'create_order',
+      source: payload.source || 'POS',
+      cashier_id: payload.cashierId || 0,
       service_type: payload.serviceType,
       table_number: payload.tableNumber || '',
       customer_name: payload.customerName,
@@ -799,15 +815,89 @@ export async function remoteAssignRiderApi(
   token: string,
   orderId: number,
   riderId: number
-): Promise<void> {
-  if (!token.trim()) return;
+): Promise<{ ok: boolean; riderId?: number; riderName?: string; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
   const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
-  await fetch(endpoint, {
-    method: 'POST',
-    headers: buildHeaders(token),
-    body: JSON.stringify({ action: 'assign_rider', order_id: orderId, rider_id: riderId }),
-    signal: AbortSignal.timeout(5000),
-  });
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify({ action: 'assign_rider', order_id: orderId, rider_id: riderId }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) {
+      return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: String(data.error || `Rider assign failed (${res.status})`) };
+    }
+    return {
+      ok: true,
+      riderId: data.rider_id ? Number(data.rider_id) : riderId,
+      riderName: data.rider_name ? String(data.rider_name) : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error assigning rider',
+    };
+  }
+}
+
+export async function remoteAddRiderApi(
+  serverUrl: string,
+  token: string,
+  name: string,
+  phone: string
+): Promise<{ ok: boolean; rider?: RiderRecord; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify({ action: 'add_rider', name, phone }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    if (!res.ok || !data.ok) return { ok: false, error: String(data.error || 'Could not add rider') };
+    const r = (data.rider as Record<string, unknown>) || {};
+    return {
+      ok: true,
+      rider: {
+        id: Number(r.id || Date.now()),
+        name: String(r.name || r.display_name || name),
+        phone: String(r.phone || phone),
+        active: Number(r.active ?? 1) === 1,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error adding rider' };
+  }
+}
+
+export async function remoteToggleRiderApi(
+  serverUrl: string,
+  token: string,
+  riderId: number
+): Promise<{ ok: boolean; active?: boolean; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify({ action: 'toggle_rider', rider_id: riderId }),
+      signal: AbortSignal.timeout(6000),
+    });
+    const { data } = await safeParseJsonResponse(res);
+    if (!data || !data.ok) return { ok: false, error: String(data?.error || 'Could not update rider') };
+    return { ok: true, active: Number(data.active ?? 1) === 1 };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error updating rider' };
+  }
 }
 
 export async function remoteTakePaymentApi(
