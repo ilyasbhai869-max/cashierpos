@@ -310,7 +310,8 @@ export function PrinterBridgePanel({
         settings.bridgeToken,
         primaryKitchen,
         primaryReceipt,
-        settings.autoPrintEnabled
+        settings.autoPrintEnabled,
+        settings.paperWidthMm
       );
       if (res.ok) {
         setSyncMessage({

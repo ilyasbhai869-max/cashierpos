@@ -334,16 +334,21 @@ function agha_enqueue_order_print_jobs(
     $items = $iStmt->fetchAll();
     if (!$items) return [];
 
-    $W = 38;
+    $paperWidthMm = ((int)(function_exists('setting') ? setting('paper_width_mm', '80') : '80') === 58) ? 58 : 80;
+    $W = $paperWidthMm <= 60 ? 30 : 42;
     $center = static fn(string $s) => strlen($s) >= $W ? $s : str_repeat(' ', intdiv($W - strlen($s), 2)) . $s;
     $lr = static function (string $l, string $r) use ($W): string {
         $maxL = max(8, $W - strlen($r) - 1);
         $l = substr($l, 0, $maxL);
         return $l . str_repeat(' ', max(1, $W - strlen($l) - strlen($r))) . $r;
     };
-    $kv = static fn(string $k, string $v) => str_pad($k, 13, ' ') . $v;
-    $row4 = static fn(string $a, string $b, string $c, string $d) =>
-        str_pad(substr($a, 0, 17), 17, ' ') . str_pad($b, 4, ' ', STR_PAD_LEFT) . str_pad($c, 7, ' ', STR_PAD_LEFT) . str_pad($d, 10, ' ', STR_PAD_LEFT);
+    $kv = static fn(string $k, string $v) => str_pad($k, $paperWidthMm <= 60 ? 11 : 13, ' ') . $v;
+    $nameColW = $paperWidthMm <= 60 ? 12 : 19;
+    $row4 = static fn(string $a, string $b, string $c, string $d) use ($nameColW, $paperWidthMm) =>
+        str_pad(substr($a, 0, $nameColW), $nameColW, ' ')
+        . str_pad($b, $paperWidthMm <= 60 ? 4 : 4, ' ', STR_PAD_LEFT)
+        . str_pad($c, $paperWidthMm <= 60 ? 6 : 8, ' ', STR_PAD_LEFT)
+        . str_pad($d, $paperWidthMm <= 60 ? 8 : 11, ' ', STR_PAD_LEFT);
 
     $isOnlineSource = (empty($order['waiter_id']) && empty($order['cashier_id']))
         || stripos((string)($order['source'] ?? ''), 'WEB') !== false
@@ -373,6 +378,16 @@ function agha_enqueue_order_print_jobs(
     $svcRec = $normType === 'DINE_IN' ? 'Dine-In ' . $tableLabel : ($normType === 'PICKUP' ? 'Takeaway' : 'Delivery');
     $nowPkt = (new DateTimeImmutable('now', new DateTimeZone('Asia/Karachi')))->format('d/m/Y g:i:sA');
 
+    $ticketItems = array_map(static fn($it) => [
+        'name' => (string)($it['item_name'] ?? ''),
+        'size_name' => $it['size_name'] ? (string)$it['size_name'] : null,
+        'category' => (string)($it['category_name'] ?? 'ITEMS'),
+        'qty' => (float)($it['quantity'] ?? 1),
+        'unit_price' => (float)($it['unit_price'] ?? 0),
+        'line_total' => (float)($it['line_total'] ?? 0),
+        'note' => trim((string)($it['notes'] ?? '')),
+    ], $items);
+
     $ids = [];
     $targets = $kind === 'both' ? ['kot', 'receipt'] : [$kind];
     $dupCheck = $pdo->prepare(
@@ -380,7 +395,7 @@ function agha_enqueue_order_print_jobs(
     );
     $ins = $pdo->prepare(
         "INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status)
-         VALUES(?,?,?,?,?,80,'queued')"
+         VALUES(?,?,?,?,?,?,'queued')"
     );
 
     foreach ($targets as $t) {
@@ -474,15 +489,21 @@ function agha_enqueue_order_print_jobs(
                 foreach ($items as $it) {
                     $label = strtoupper((string)$it['item_name'] . ($it['size_name'] ? ' (' . $it['size_name'] . ')' : ''));
                     $lines[] = ['text' => $row4($label, (string)(int)$it['quantity'], number_format((float)$it['unit_price'], 0), number_format((float)$it['line_total'], 0))];
-                    if (strlen($label) > 17) {
-                        $lines[] = ['text' => trim(substr($label, 17))];
+                    if (strlen($label) > $nameColW) {
+                        $lines[] = ['text' => trim(substr($label, $nameColW))];
                     }
                     if (!empty($it['notes'])) {
                         $lines[] = ['text' => '  NOTE: ' . $it['notes'], 'size' => 9];
                     }
                 }
                 $lines[] = ['text' => str_repeat('-', $W)];
-                $lines[] = ['text' => $lr('Total Items ' . number_format($totalQty, 2), number_format((float)$order['grand_total'], 2)), 'bold' => true, 'size' => 11];
+                $lines[] = ['text' => $lr('Total Items ' . number_format($totalQty, 2), number_format((float)($order['subtotal'] ?? $order['grand_total']), 2)), 'bold' => true, 'size' => 11];
+                if ((float)($order['discount'] ?? 0) > 0) {
+                    $lines[] = ['text' => $lr('Discount', '-' . number_format((float)$order['discount'], 2)), 'size' => 10];
+                }
+                if ((float)($order['delivery_charge'] ?? 0) > 0) {
+                    $lines[] = ['text' => $lr('Delivery', number_format((float)$order['delivery_charge'], 2)), 'size' => 10];
+                }
                 $lines[] = ['text' => str_repeat('-', $W)];
                 $lines[] = ['text' => $lr('Net Total', number_format((float)$order['grand_total'], 2)), 'bold' => true, 'size' => 12];
                 $lines[] = ['text' => str_repeat('-', $W)];
@@ -493,11 +514,39 @@ function agha_enqueue_order_print_jobs(
                 $lines[] = ['text' => $lr($nowPkt, 'SiyanTech'), 'size' => 9];
                 $lines[] = ['text' => $lr('Print Count: ' . $printCount, '+923098386362'), 'size' => 9];
             }
-            $payloadJson = json_encode(['title' => strtoupper($t) . ' ' . $order['order_number'], 'lines' => $lines], JSON_UNESCAPED_UNICODE);
+
+            $ticketStruct = [
+                'kind' => $t,
+                'order_number' => (string)$order['order_number'],
+                'created_at' => $nowPkt,
+                'service_type' => $normType,
+                'svc_kot' => $svcKot,
+                'svc_rec' => $svcRec,
+                'table_label' => $tableLabel,
+                'cashier_name' => 'CASHIER',
+                'waiter_name' => $waiter,
+                'rider_name' => (string)($order['rider_name'] ?? ''),
+                'customer_name' => (string)($order['customer_name'] ?: 'WALK-IN'),
+                'customer_phone' => (string)($order['phone'] ?? ''),
+                'delivery_address' => (string)($order['delivery_address'] ?? ''),
+                'subtotal' => (float)($order['subtotal'] ?? $order['grand_total']),
+                'discount' => (float)($order['discount'] ?? 0),
+                'delivery_charge' => (float)($order['delivery_charge'] ?? 0),
+                'grand_total' => (float)$order['grand_total'],
+                'notes' => trim((string)($order['notes'] ?? '')),
+                'print_count' => $printCount,
+                'items' => $ticketItems,
+            ];
+
+            $payloadJson = json_encode([
+                'title' => strtoupper($t) . ' ' . $order['order_number'],
+                'lines' => $lines,
+                'ticket' => $ticketStruct,
+            ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
         }
 
         $printerName = trim((string)setting($t === 'kot' ? 'kitchen_printer_name' : 'cashier_printer_name'));
-        $ins->execute([$orderId, $actorId, $t, $printerName, $payloadJson]);
+        $ins->execute([$orderId, $actorId, $t, $printerName, $payloadJson, $paperWidthMm]);
         $ids[] = (int)$pdo->lastInsertId();
     }
     return $ids;

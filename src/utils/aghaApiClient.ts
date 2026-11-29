@@ -683,7 +683,8 @@ export async function syncPrintersToServerApi(
   token: string,
   kitchenPrinterName: string,
   cashierPrinterName: string,
-  autoPrintEnabled: boolean
+  autoPrintEnabled: boolean,
+  paperWidthMm: 58 | 80 = 80
 ): Promise<{ ok: boolean; error?: string; message?: string }> {
   if (!token.trim()) {
     return { ok: false, error: 'Enter X-Printer-Token before syncing to agha.pizza.' };
@@ -696,6 +697,7 @@ export async function syncPrintersToServerApi(
       kitchen_printer_name: kitchenPrinterName,
       cashier_printer_name: cashierPrinterName,
       auto_print_enabled: autoPrintEnabled ? '1' : '0',
+      paper_width_mm: paperWidthMm,
     }),
     signal: AbortSignal.timeout(15000),
   });
@@ -808,6 +810,60 @@ export async function remoteCreateOrderApi(
     order_number: data.order_number ? String(data.order_number) : undefined,
     error: data.error ? String(data.error) : undefined,
   };
+}
+
+export async function remoteAddOrderItemsApi(
+  serverUrl: string,
+  token: string,
+  payload: {
+    orderId: number;
+    items: CartItem[];
+    notes?: string;
+    paidNow?: boolean;
+    autoPrint?: boolean;
+  }
+): Promise<{ ok: boolean; order?: PosOrder; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify({
+        action: 'add_order_items',
+        order_id: payload.orderId,
+        notes: payload.notes || '',
+        paid_now: Boolean(payload.paidNow),
+        auto_print: Boolean(payload.autoPrint),
+        items: payload.items.map((i) => ({
+          product_id: i.productId,
+          name: i.name,
+          size_name: i.sizeName || null,
+          qty: i.qty,
+          unit_price: i.unitPrice,
+          note: i.extraTopping ? 'Extra Cheese' : i.note || '',
+        })),
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) {
+      return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: String(data.error || `Add items failed (${res.status})`) };
+    }
+    const mapped = data.order ? mapApiOrders([data.order]) : [];
+    return {
+      ok: true,
+      order: mapped[0],
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error adding order items',
+    };
+  }
 }
 
 export async function remoteAssignRiderApi(

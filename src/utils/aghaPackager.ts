@@ -370,6 +370,7 @@ $input = is_array($json) ? $json : $_POST;
 $kitchen = trim((string)($input['kitchen_printer_name'] ?? ''));
 $cashier = trim((string)($input['cashier_printer_name'] ?? ''));
 $autoPrint = (string)($input['auto_print_enabled'] ?? '1');
+$paperWidthMm = ((int)($input['paper_width_mm'] ?? 80) === 58) ? '58' : '80';
 
 $pdo = db();
 $upsert = $pdo->prepare(
@@ -384,11 +385,13 @@ if ($cashier !== '') {
     $upsert->execute(['cashier_printer_name', $cashier]);
 }
 $upsert->execute(['auto_print_enabled', $autoPrint === '0' ? '0' : '1']);
+$upsert->execute(['paper_width_mm', $paperWidthMm]);
 
 echo json_encode([
     'ok' => true,
     'kitchen_printer_name' => $kitchen ?: trim((string)setting('kitchen_printer_name')),
     'cashier_printer_name' => $cashier ?: trim((string)setting('cashier_printer_name')),
+    'paper_width_mm' => (int)$paperWidthMm,
     'message' => 'Unified printer saved on agha.pizza for Website, Mobile App, and Desktop POS.',
 ], JSON_UNESCAPED_UNICODE);
 `;
@@ -728,16 +731,21 @@ function agha_enqueue_order_print_jobs(
     $items = $iStmt->fetchAll();
     if (!$items) return [];
 
-    $W = 38;
+    $paperWidthMm = ((int)(function_exists('setting') ? setting('paper_width_mm', '80') : '80') === 58) ? 58 : 80;
+    $W = $paperWidthMm <= 60 ? 30 : 42;
     $center = static fn(string $s) => strlen($s) >= $W ? $s : str_repeat(' ', intdiv($W - strlen($s), 2)) . $s;
     $lr = static function (string $l, string $r) use ($W): string {
         $maxL = max(8, $W - strlen($r) - 1);
         $l = substr($l, 0, $maxL);
         return $l . str_repeat(' ', max(1, $W - strlen($l) - strlen($r))) . $r;
     };
-    $kv = static fn(string $k, string $v) => str_pad($k, 13, ' ') . $v;
-    $row4 = static fn(string $a, string $b, string $c, string $d) =>
-        str_pad(substr($a, 0, 17), 17, ' ') . str_pad($b, 4, ' ', STR_PAD_LEFT) . str_pad($c, 7, ' ', STR_PAD_LEFT) . str_pad($d, 10, ' ', STR_PAD_LEFT);
+    $kv = static fn(string $k, string $v) => str_pad($k, $paperWidthMm <= 60 ? 11 : 13, ' ') . $v;
+    $nameColW = $paperWidthMm <= 60 ? 12 : 19;
+    $row4 = static fn(string $a, string $b, string $c, string $d) use ($nameColW, $paperWidthMm) =>
+        str_pad(substr($a, 0, $nameColW), $nameColW, ' ')
+        . str_pad($b, 4, ' ', STR_PAD_LEFT)
+        . str_pad($c, $paperWidthMm <= 60 ? 6 : 8, ' ', STR_PAD_LEFT)
+        . str_pad($d, $paperWidthMm <= 60 ? 8 : 11, ' ', STR_PAD_LEFT);
 
     $isOnlineSource = (empty($order['waiter_id']) && empty($order['cashier_id']))
         || stripos((string)($order['source'] ?? ''), 'WEB') !== false
@@ -767,6 +775,16 @@ function agha_enqueue_order_print_jobs(
     $svcRec = $normType === 'DINE_IN' ? 'Dine-In ' . $tableLabel : ($normType === 'PICKUP' ? 'Takeaway' : 'Delivery');
     $nowPkt = (new DateTimeImmutable('now', new DateTimeZone('Asia/Karachi')))->format('d/m/Y g:i:sA');
 
+    $ticketItems = array_map(static fn($it) => [
+        'name' => (string)($it['item_name'] ?? ''),
+        'size_name' => $it['size_name'] ? (string)$it['size_name'] : null,
+        'category' => (string)($it['category_name'] ?? 'ITEMS'),
+        'qty' => (float)($it['quantity'] ?? 1),
+        'unit_price' => (float)($it['unit_price'] ?? 0),
+        'line_total' => (float)($it['line_total'] ?? 0),
+        'note' => trim((string)($it['notes'] ?? '')),
+    ], $items);
+
     $ids = [];
     $targets = $kind === 'both' ? ['kot', 'receipt'] : [$kind];
     $dupCheck = $pdo->prepare(
@@ -774,7 +792,7 @@ function agha_enqueue_order_print_jobs(
     );
     $ins = $pdo->prepare(
         "INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status)
-         VALUES(?,?,?,?,?,80,'queued')"
+         VALUES(?,?,?,?,?,?,'queued')"
     );
 
     foreach ($targets as $t) {
@@ -866,15 +884,21 @@ function agha_enqueue_order_print_jobs(
                 foreach ($items as $it) {
                     $label = strtoupper((string)$it['item_name'] . ($it['size_name'] ? ' (' . $it['size_name'] . ')' : ''));
                     $lines[] = ['text' => $row4($label, (string)(int)$it['quantity'], number_format((float)$it['unit_price'], 0), number_format((float)$it['line_total'], 0))];
-                    if (strlen($label) > 17) {
-                        $lines[] = ['text' => trim(substr($label, 17))];
+                    if (strlen($label) > $nameColW) {
+                        $lines[] = ['text' => trim(substr($label, $nameColW))];
                     }
                     if (!empty($it['notes'])) {
                         $lines[] = ['text' => '  NOTE: ' . $it['notes'], 'size' => 9];
                     }
                 }
                 $lines[] = ['text' => str_repeat('-', $W)];
-                $lines[] = ['text' => $lr('Total Items ' . number_format($totalQty, 2), number_format((float)$order['grand_total'], 2)), 'bold' => true, 'size' => 11];
+                $lines[] = ['text' => $lr('Total Items ' . number_format($totalQty, 2), number_format((float)($order['subtotal'] ?? $order['grand_total']), 2)), 'bold' => true, 'size' => 11];
+                if ((float)($order['discount'] ?? 0) > 0) {
+                    $lines[] = ['text' => $lr('Discount', '-' . number_format((float)$order['discount'], 2)), 'size' => 10];
+                }
+                if ((float)($order['delivery_charge'] ?? 0) > 0) {
+                    $lines[] = ['text' => $lr('Delivery', number_format((float)$order['delivery_charge'], 2)), 'size' => 10];
+                }
                 $lines[] = ['text' => str_repeat('-', $W)];
                 $lines[] = ['text' => $lr('Net Total', number_format((float)$order['grand_total'], 2)), 'bold' => true, 'size' => 12];
                 $lines[] = ['text' => str_repeat('-', $W)];
@@ -885,11 +909,39 @@ function agha_enqueue_order_print_jobs(
                 $lines[] = ['text' => $lr($nowPkt, 'SiyanTech'), 'size' => 9];
                 $lines[] = ['text' => $lr('Print Count: ' . $printCount, '+923098386362'), 'size' => 9];
             }
-            $payloadJson = json_encode(['title' => strtoupper($t) . ' ' . $order['order_number'], 'lines' => $lines], JSON_UNESCAPED_UNICODE);
+
+            $ticketStruct = [
+                'kind' => $t,
+                'order_number' => (string)$order['order_number'],
+                'created_at' => $nowPkt,
+                'service_type' => $normType,
+                'svc_kot' => $svcKot,
+                'svc_rec' => $svcRec,
+                'table_label' => $tableLabel,
+                'cashier_name' => 'CASHIER',
+                'waiter_name' => $waiter,
+                'rider_name' => (string)($order['rider_name'] ?? ''),
+                'customer_name' => (string)($order['customer_name'] ?: 'WALK-IN'),
+                'customer_phone' => (string)($order['phone'] ?? ''),
+                'delivery_address' => (string)($order['delivery_address'] ?? ''),
+                'subtotal' => (float)($order['subtotal'] ?? $order['grand_total']),
+                'discount' => (float)($order['discount'] ?? 0),
+                'delivery_charge' => (float)($order['delivery_charge'] ?? 0),
+                'grand_total' => (float)$order['grand_total'],
+                'notes' => trim((string)($order['notes'] ?? '')),
+                'print_count' => $printCount,
+                'items' => $ticketItems,
+            ];
+
+            $payloadJson = json_encode([
+                'title' => strtoupper($t) . ' ' . $order['order_number'],
+                'lines' => $lines,
+                'ticket' => $ticketStruct,
+            ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
         }
 
         $printerName = trim((string)setting($t === 'kot' ? 'kitchen_printer_name' : 'cashier_printer_name'));
-        $ins->execute([$orderId, $actorId, $t, $printerName, $payloadJson]);
+        $ins->execute([$orderId, $actorId, $t, $printerName, $payloadJson, $paperWidthMm]);
         $ids[] = (int)$pdo->lastInsertId();
     }
     return $ids;
@@ -1109,8 +1161,9 @@ $aghaEnsure40Tables = static function (PDO $pdo): array {
     }
 };
 
-$aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120): array {
-    $safeLimit = max(10, min(250, $limit));
+$aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120, int $singleOrderId = 0): array {
+    $safeLimit = max(1, min(250, $limit));
+    $whereClause = $singleOrderId > 0 ? 'o.id=' . $singleOrderId : "o.status<>'Cancelled'";
     $orders = [];
     try {
         $orders = $pdo->query(
@@ -1128,7 +1181,7 @@ $aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120): array {
              LEFT JOIN ilayas_admins ca ON ca.id=o.cashier_id
              LEFT JOIN ilayas_riders r ON r.id=o.rider_id
              LEFT JOIN (SELECT order_id, MAX(sent_at) AS sent_at FROM ilayas_kitchen_orders GROUP BY order_id) k ON k.order_id=o.id
-             WHERE o.status<>'Cancelled'
+             WHERE {$whereClause}
              ORDER BY o.id DESC
              LIMIT {$safeLimit}"
         )->fetchAll();
@@ -1141,13 +1194,13 @@ $aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120): array {
                  LEFT JOIN ilayas_customers c ON c.id=o.customer_id
                  LEFT JOIN ilayas_admins w ON w.id=o.waiter_id
                  LEFT JOIN ilayas_riders r ON r.id=o.rider_id
-                 WHERE o.status<>'Cancelled'
+                 WHERE {$whereClause}
                  ORDER BY o.id DESC
                  LIMIT {$safeLimit}"
             )->fetchAll();
         } catch (Throwable $e2) {
             try {
-                $orders = $pdo->query("SELECT * FROM ilayas_orders ORDER BY id DESC LIMIT {$safeLimit}")->fetchAll();
+                $orders = $pdo->query("SELECT * FROM ilayas_orders WHERE {$whereClause} ORDER BY id DESC LIMIT {$safeLimit}")->fetchAll();
             } catch (Throwable $e3) {
                 $orders = [];
             }
@@ -1566,6 +1619,94 @@ if ($action === 'create_order') {
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
         $reply(['ok' => false, 'error' => 'Create order failed: ' . $e->getMessage()], 500);
+    }
+}
+
+// Append extra items to an existing order (e.g. open Dine-In table / active order add-on)
+if ($action === 'add_order_items') {
+    $orderId = (int)($input['order_id'] ?? 0);
+    $items = is_array($input['items'] ?? null) ? $input['items'] : [];
+    $extraNotes = trim((string)($input['notes'] ?? ''));
+    $paidNow = !empty($input['paid_now']);
+    $autoPrint = !empty($input['auto_print']) && !empty($input['remote_print']);
+
+    if ($orderId < 1 || !$items) {
+        $reply(['ok' => false, 'error' => 'Select a valid order and at least one item to add.'], 422);
+    }
+
+    $pdo->beginTransaction();
+    try {
+        $ordStmt = $pdo->prepare('SELECT id, order_number, status, discount, delivery_charge, payment_status, notes FROM ilayas_orders WHERE id=? LIMIT 1 FOR UPDATE');
+        $ordStmt->execute([$orderId]);
+        $ordRow = $ordStmt->fetch();
+        if (!$ordRow) {
+            $pdo->rollBack();
+            $reply(['ok' => false, 'error' => 'Order not found in database.'], 404);
+        }
+        if ((string)($ordRow['status'] ?? '') === 'Cancelled') {
+            $pdo->rollBack();
+            $reply(['ok' => false, 'error' => 'Cannot add items to a cancelled order.'], 422);
+        }
+
+        $itemIns = $pdo->prepare('INSERT INTO ilayas_order_items(order_id,product_id,item_name,size_name,quantity,unit_price,line_total,notes) VALUES(?,?,?,?,?,?,?,?)');
+        foreach ($items as $it) {
+            $qty = max(1, (int)($it['qty'] ?? $it['quantity'] ?? 1));
+            $unit = (float)($it['unit_price'] ?? $it['price'] ?? 0);
+            $itemName = (string)($it['name'] ?? $it['item_name'] ?? 'Item');
+            $sizeName = $it['size_name'] ?? $it['size'] ?? null;
+            $itemNote = (string)($it['note'] ?? $it['notes'] ?? '');
+            $itemIns->execute([
+                $orderId,
+                (int)($it['product_id'] ?? 0) ?: null,
+                $itemName,
+                $sizeName !== '' ? $sizeName : null,
+                $qty,
+                $unit,
+                $qty * $unit,
+                $itemNote,
+            ]);
+        }
+
+        $sumStmt = $pdo->prepare('SELECT COALESCE(SUM(line_total), 0) FROM ilayas_order_items WHERE order_id=?');
+        $sumStmt->execute([$orderId]);
+        $newSubtotal = (float)$sumStmt->fetchColumn();
+        $discountVal = max(0.0, (float)($ordRow['discount'] ?? 0));
+        $deliveryVal = max(0.0, (float)($ordRow['delivery_charge'] ?? 0));
+        $newGrandTotal = max(0.0, $newSubtotal - $discountVal) + $deliveryVal;
+
+        $existingNotes = trim((string)($ordRow['notes'] ?? ''));
+        $mergedNotes = $existingNotes;
+        if ($extraNotes !== '') {
+            $mergedNotes = $existingNotes !== '' ? ($existingNotes . ' | + ' . $extraNotes) : $extraNotes;
+        }
+        $mergedNotes = substr($mergedNotes, 0, 500);
+
+        if ($paidNow) {
+            $pdo->prepare("UPDATE ilayas_orders SET subtotal=?, grand_total=?, notes=?, payment_status='Paid', payment_method='Cash' WHERE id=?")
+                ->execute([$newSubtotal, $newGrandTotal, $mergedNotes, $orderId]);
+        } else {
+            $pdo->prepare('UPDATE ilayas_orders SET subtotal=?, grand_total=?, notes=? WHERE id=?')
+                ->execute([$newSubtotal, $newGrandTotal, $mergedNotes, $orderId]);
+        }
+
+        $pdo->commit();
+
+        if ($autoPrint && function_exists('agha_enqueue_order_print_jobs')) {
+            agha_enqueue_order_print_jobs($pdo, $orderId, 'kot', 0, '', '', true);
+        }
+
+        $updatedList = $aghaFetchRecentOrders($pdo, 1, $orderId);
+        $reply([
+            'ok' => true,
+            'order_id' => $orderId,
+            'order_number' => (string)$ordRow['order_number'],
+            'subtotal' => $newSubtotal,
+            'grand_total' => $newGrandTotal,
+            'order' => $updatedList[0] ?? null,
+        ]);
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        $reply(['ok' => false, 'error' => 'Add items failed: ' . $e->getMessage()], 500);
     }
 }
 
@@ -2354,12 +2495,152 @@ function startLocalPrinterServer() {
   server.listen(38471, '127.0.0.1');
 }
 
+function escHtml(v) {
+  return String(v || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildHtmlFromServerTicket(ticket, wMm, logoDataUrl) {
+  const is58 = wMm <= 60;
+  const sideMargin = is58 ? 3.5 : 4;
+  const printMm = is58 ? 50 : 72;
+  const kind = ticket.kind === 'kot' ? 'kot' : 'receipt';
+  const items = Array.isArray(ticket.items) ? ticket.items : [];
+
+  if (kind === 'kot') {
+    const groups = new Map();
+    for (const it of items) {
+      const cat = String(it.category || 'ITEMS').toUpperCase();
+      if (!groups.has(cat)) groups.set(cat, []);
+      groups.get(cat).push(it);
+    }
+    let catHtml = '';
+    for (const [cat, list] of groups.entries()) {
+      const rows = list
+        .map((it) => {
+          const lbl = (String(it.name || '') + (it.size_name ? ' (' + it.size_name + ')' : '')).toUpperCase();
+          const note = it.note ? '<div class="note">NOTE: ' + escHtml(it.note) + '</div>' : '';
+          return '<div class="kot-item"><div class="kot-item-row"><span class="kot-item-name">' + escHtml(lbl) + '</span><span class="kot-item-qty">x' + Math.round(Number(it.qty || 1)) + '</span></div>' + note + '</div>';
+        })
+        .join('');
+      catHtml += '<div class="cat-title">' + escHtml(cat) + '</div><div class="kot-head-box"><span>Item Name</span><span>Qty</span></div>' + rows;
+    }
+    const isDineIn = ticket.service_type === 'DINE_IN';
+    return '<!doctype html><html><head><meta charset="utf-8" /><style>' +
+      '@page{size:' + wMm + 'mm auto;margin:2mm ' + sideMargin + 'mm 4mm ' + sideMargin + 'mm;}' +
+      '*{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact;}' +
+      'html,body{margin:0 auto;padding:0;width:100%;max-width:' + printMm + 'mm;overflow-x:hidden;font-family:"Segoe UI",Arial,Helvetica,sans-serif;color:#000;background:#fff;font-size:' + (is58 ? '10px' : '11.5px') + ';line-height:1.3;}' +
+      '.kot-box{border:1.5px solid #000;text-align:center;font-size:' + (is58 ? '15px' : '18px') + ';font-weight:800;padding:3px 0;letter-spacing:.04em;}' +
+      '.svc-title{text-align:center;font-size:' + (is58 ? '12px' : '13.5px') + ';font-weight:800;margin:4px 0 2px;}' +
+      '.rule{border-top:1.5px solid #000;margin:4px 0;}.dot-rule{border-top:1px dashed #000;margin:5px 0 4px;}' +
+      '.dbl-rule{border-top:1.5px solid #000;border-bottom:1px solid #000;height:3px;margin:7px 0 4px;}' +
+      '.kv{display:flex;justify-content:space-between;padding:1px 0;font-size:' + (is58 ? '10px' : '11.5px') + ';}' +
+      '.kv-k{font-weight:600;}.kv-v{font-weight:800;font-variant-numeric:tabular-nums;}' +
+      '.cat-title{text-align:center;font-size:' + (is58 ? '11px' : '12.5px') + ';font-weight:800;margin:5px 0 2px;}' +
+      '.kot-head-box{border:1px solid #000;display:flex;justify-content:space-between;padding:2px 4px;font-size:' + (is58 ? '10px' : '11px') + ';font-weight:700;margin-bottom:4px;}' +
+      '.kot-item{padding:2.5px 0;border-bottom:1px dotted #888;}.kot-item:last-child{border-bottom:none;}' +
+      '.kot-item-row{display:flex;justify-content:space-between;gap:8px;font-size:' + (is58 ? '11px' : '12.5px') + ';font-weight:800;}' +
+      '.kot-item-name{flex:1;word-break:break-word;}.kot-item-qty{white-space:nowrap;font-variant-numeric:tabular-nums;}' +
+      '.note{font-size:' + (is58 ? '9px' : '10px') + ';font-weight:700;padding-left:4px;margin-top:1px;}' +
+      '.order-note{border:1px dashed #000;padding:3px 4px;font-size:' + (is58 ? '9.5px' : '10.5px') + ';font-weight:700;margin-top:5px;}' +
+      '.foot{display:flex;justify-content:space-between;font-size:' + (is58 ? '8.5px' : '9.5px') + ';font-weight:600;}' +
+      '</style></head><body>' +
+      '<div class="kot-box">KOT</div>' +
+      '<div class="svc-title">' + escHtml(ticket.svc_kot || 'ORDER') + '</div><div class="rule"></div>' +
+      '<div class="kv"><span class="kv-k">Order #</span><span class="kv-v">' + escHtml(ticket.order_number) + '</span></div>' +
+      '<div class="kv"><span class="kv-k">Cashier</span><span class="kv-v">' + escHtml(ticket.cashier_name || 'CASHIER') + '</span></div>' +
+      (isDineIn ? '<div class="kv"><span class="kv-k">Table #</span><span class="kv-v">' + escHtml(ticket.table_label || 'Table 1') + '</span></div>' : '') +
+      (ticket.waiter_name ? '<div class="kv"><span class="kv-k">Waiter</span><span class="kv-v">' + escHtml(ticket.waiter_name) + '</span></div>' : '') +
+      '<div class="kv"><span class="kv-k">Service</span><span class="kv-v">' + escHtml(ticket.svc_kot || '') + '</span></div>' +
+      '<div class="dot-rule"></div>' + catHtml +
+      (ticket.notes ? '<div class="order-note">NOTE: ' + escHtml(ticket.notes) + '</div>' : '') +
+      '<div class="dbl-rule"></div><div class="foot"><span>' + escHtml(ticket.created_at) + '</span><span>Print #' + (ticket.print_count || 1) + '</span></div></body></html>';
+  }
+
+  let totalQty = 0;
+  const rowsHtml = items
+    .map((it) => {
+      const q = Math.round(Number(it.qty || 1));
+      totalQty += q;
+      const lbl = (String(it.name || '') + (it.size_name ? ' (' + it.size_name + ')' : '')).toUpperCase();
+      return '<tr><td class="col-item">' + escHtml(lbl) + (it.note ? '<div class="item-note">NOTE: ' + escHtml(it.note) + '</div>' : '') + '</td>' +
+        '<td class="col-qty">' + q + '</td>' +
+        '<td class="col-price">' + Math.round(Number(it.unit_price || 0)).toLocaleString('en-US') + '</td>' +
+        '<td class="col-amt">' + Math.round(Number(it.line_total || 0)).toLocaleString('en-US') + '</td></tr>';
+    })
+    .join('');
+  const fmt2 = (n) => Number(n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const logoImg = logoDataUrl ? '<img src="' + logoDataUrl + '" class="logo" alt="Agha Pizza" />' : '';
+  return '<!doctype html><html><head><meta charset="utf-8" /><style>' +
+    '@page{size:' + wMm + 'mm auto;margin:2mm ' + sideMargin + 'mm 4mm ' + sideMargin + 'mm;}' +
+    '*{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact;}' +
+    'html,body{margin:0 auto;padding:0;width:100%;max-width:' + printMm + 'mm;overflow-x:hidden;font-family:"Segoe UI",Arial,Helvetica,sans-serif;color:#000;background:#fff;font-size:' + (is58 ? '9.5px' : '11px') + ';line-height:1.32;}' +
+    '.logo{display:block;margin:0 auto 3px;width:' + (is58 ? '46px' : '60px') + ';height:' + (is58 ? '46px' : '60px') + ';object-fit:contain;}' +
+    '.brand-name{font-size:' + (is58 ? '12.5px' : '15px') + ';font-weight:800;text-align:center;letter-spacing:.04em;}' +
+    '.addr,.phone{font-size:' + (is58 ? '8.5px' : '10px') + ';text-align:center;line-height:1.3;}' +
+    '.phone{font-weight:600;margin-bottom:4px;}' +
+    '.rec-title{font-size:' + (is58 ? '13px' : '15px') + ';font-weight:800;text-align:center;margin:4px 0 3px;border-top:1px solid #000;border-bottom:1.5px solid #000;padding:2px 0;}' +
+    '.meta{width:100%;border-collapse:collapse;margin:3px 0 5px;font-size:' + (is58 ? '9.5px' : '10.8px') + ';table-layout:fixed;}' +
+    '.meta td{padding:1px 0;vertical-align:top;}.meta td.k{font-weight:700;width:' + (is58 ? '64px' : '78px') + ';}.meta td.v{word-break:break-word;}' +
+    'table.items{width:100%;border-collapse:collapse;border:1.5px solid #000;font-size:' + (is58 ? '9px' : '10.5px') + ';table-layout:fixed;}' +
+    'table.items thead th{border-bottom:1.5px solid #000;padding:' + (is58 ? '2.5px 2px' : '3px 3px') + ';font-weight:800;text-align:left;}' +
+    'table.items thead th.col-qty{width:' + (is58 ? '22px' : '28px') + ';text-align:right;}' +
+    'table.items thead th.col-price{width:' + (is58 ? '32px' : '42px') + ';text-align:right;}' +
+    'table.items thead th.col-amt{width:' + (is58 ? '40px' : '52px') + ';text-align:right;border-left:1px solid #000;}' +
+    'table.items tbody td{padding:' + (is58 ? '2.5px 2px' : '3px 3px') + ';vertical-align:top;font-weight:600;border-bottom:1px dotted #999;}' +
+    'table.items tbody tr:last-child td{border-bottom:none;}' +
+    'table.items tbody td.col-item{word-break:break-word;overflow-wrap:anywhere;}' +
+    'table.items tbody td.col-qty,table.items tbody td.col-price{text-align:right;white-space:nowrap;font-weight:500;font-variant-numeric:tabular-nums;}' +
+    'table.items tbody td.col-amt{text-align:right;white-space:nowrap;font-weight:700;border-left:1px solid #000;font-variant-numeric:tabular-nums;}' +
+    'table.items tfoot td{border-top:1.5px solid #000;padding:' + (is58 ? '3px 2px' : '3.5px 3px') + ';font-weight:800;font-size:' + (is58 ? '9.5px' : '11px') + ';}' +
+    'table.items tfoot td.col-amt{text-align:right;border-left:1px solid #000;font-variant-numeric:tabular-nums;}' +
+    '.item-note{font-size:8.5px;font-weight:600;margin-top:1px;}' +
+    '.totals{width:100%;border-collapse:collapse;margin:4px 0;}' +
+    '.totals td{padding:2px 2px;font-variant-numeric:tabular-nums;}.totals tr.sub td{font-size:' + (is58 ? '9.5px' : '10.5px') + ';font-weight:600;}' +
+    '.totals tr.net td{font-size:' + (is58 ? '11.5px' : '13px') + ';font-weight:800;border-top:1px solid #000;border-bottom:1.5px solid #000;padding:3px 2px;}' +
+    '.totals td.lbl{text-align:right;padding-right:8px;}.totals td.val{text-align:right;width:' + (is58 ? '42%' : '36%') + ';white-space:nowrap;}' +
+    '.rule{border-top:1px solid #000;margin:4px 0;}.thanks{text-align:center;font-size:' + (is58 ? '9.5px' : '11px') + ';font-weight:800;}' +
+    '.contact,.contact-url{text-align:center;font-size:' + (is58 ? '8.5px' : '9.5px') + ';font-weight:600;line-height:1.35;}' +
+    '.foot-row{display:flex;justify-content:space-between;font-size:' + (is58 ? '8px' : '9px') + ';font-weight:600;font-variant-numeric:tabular-nums;}' +
+    '</style></head><body>' + logoImg +
+    '<div class="brand-name">AGHA PIZZA</div>' +
+    '<div class="addr">Main RCD Road, Near Lucky Medical, Hub</div>' +
+    '<div class="phone">085-3371312 / 085-3371313</div>' +
+    '<div class="rec-title">Receipt</div><table class="meta">' +
+    '<tr><td class="k">Receipt #</td><td class="v"><strong>' + escHtml(ticket.order_number) + '</strong></td></tr>' +
+    '<tr><td class="k">Date:</td><td class="v">' + escHtml(ticket.created_at) + '</td></tr>' +
+    '<tr><td class="k">Cashier:</td><td class="v">' + escHtml(ticket.cashier_name || 'CASHIER') + '</td></tr>' +
+    (ticket.waiter_name ? '<tr><td class="k">Waiter:</td><td class="v">' + escHtml(ticket.waiter_name) + '</td></tr>' : '') +
+    '<tr><td class="k">Service Type:</td><td class="v">' + escHtml(ticket.svc_rec || '') + '</td></tr>' +
+    (ticket.service_type === 'DELIVERY' && ticket.rider_name ? '<tr><td class="k">Rider:</td><td class="v">' + escHtml(ticket.rider_name) + '</td></tr>' : '') +
+    '<tr><td class="k">Customer:</td><td class="v">' + escHtml(String(ticket.customer_name || 'WALK-IN').toUpperCase()) + '</td></tr>' +
+    (ticket.customer_phone ? '<tr><td class="k">Phone:</td><td class="v">' + escHtml(ticket.customer_phone) + '</td></tr>' : '') +
+    (ticket.service_type === 'DELIVERY' && ticket.delivery_address ? '<tr><td class="k">Address:</td><td class="v">' + escHtml(ticket.delivery_address) + '</td></tr>' : '') +
+    '</table><table class="items"><thead><tr><th class="col-item">Item Name</th><th class="col-qty">Qty</th><th class="col-price">Price</th><th class="col-amt">Amount</th></tr></thead>' +
+    '<tbody>' + rowsHtml + '</tbody><tfoot><tr><td colspan="3">Total Items ' + totalQty + '</td><td class="col-amt">' + fmt2(ticket.subtotal || ticket.grand_total) + '</td></tr></tfoot></table>' +
+    '<table class="totals">' +
+    (Number(ticket.discount || 0) > 0 ? '<tr class="sub"><td class="lbl">Discount</td><td class="val">-' + fmt2(ticket.discount) + '</td></tr>' : '') +
+    (Number(ticket.delivery_charge || 0) > 0 ? '<tr class="sub"><td class="lbl">Delivery</td><td class="val">' + fmt2(ticket.delivery_charge) + '</td></tr>' : '') +
+    '<tr class="net"><td class="lbl">Net Total</td><td class="val">Rs. ' + fmt2(ticket.grand_total) + '</td></tr></table>' +
+    '<div class="rule"></div><div class="thanks">THANK YOU AND COME AGAIN</div><div class="contact-url">https://agha.pizza</div><div class="contact">WhatsApp: 0313-1030365</div><div class="rule"></div>' +
+    '<div class="foot-row"><span>' + escHtml(ticket.created_at) + '</span><span>SiyanTech</span></div>' +
+    '<div class="foot-row"><span>Print Count: ' + (ticket.print_count || 1) + '</span><span>+923098386362</span></div></body></html>';
+}
+
 async function printThermalLinesSilent(job) {
+  const rawW = Number(bridgeConfig.paperWidthMm || job.paper_width_mm || 80);
+  const wMm = rawW <= 60 ? 58 : 80;
+  const is58 = wMm === 58;
+
   const win = new BrowserWindow({
     show: false,
-    width: 340,
-    height: 700,
-    webPreferences: { offscreen: true }
+    width: is58 ? 220 : 320,
+    height: 820,
+    backgroundColor: '#ffffff',
+    webPreferences: { sandbox: false }
   });
 
   const logoPath = path.join(__dirname, 'assets', 'agha-logo.webp');
@@ -2374,22 +2655,24 @@ async function printThermalLinesSilent(job) {
     html = logoDataUrl
       ? job.html.replace(/__AGHA_LOGO__/g, logoDataUrl)
       : job.html.replace(/<img[^>]*__AGHA_LOGO__[^>]*>/g, '');
+  } else if (job.ticket && typeof job.ticket === 'object') {
+    html = buildHtmlFromServerTicket(job.ticket, wMm, logoDataUrl);
   } else {
     const logoTag = job.kind !== 'kot' && logoDataUrl
-      ? '<img src="' + logoDataUrl + '" style="width:76px;height:76px;object-fit:contain;display:block;margin:0 auto 4px;" />'
+      ? '<img src="' + logoDataUrl + '" style="width:' + (is58 ? '48px;height:48px' : '64px;height:64px') + ';object-fit:contain;display:block;margin:0 auto 4px;" />'
       : '';
-    const wMm = Number(job.paper_width_mm || 80);
-    const printMm = wMm >= 78 ? 72 : Math.max(48, wMm - 4);
+    const sideMargin = is58 ? 3.5 : 4;
+    const printMm = is58 ? 50 : 72;
     const linesHtml = (job.lines || []).map(l => {
       const text = String(l.text || '');
-      const rawSz = Number(l.size || 10.5);
-      const sz = text.length > 26 ? Math.min(rawSz, 10.5) : Math.min(rawSz, 13.5);
-      const fw = l.bold ? '700' : '400';
+      const rawSz = Number(l.size || (is58 ? 9.5 : 10.5));
+      const sz = is58 ? Math.min(rawSz, 11.5) : text.length > 26 ? Math.min(rawSz, 10.5) : Math.min(rawSz, 13.5);
+      const fw = l.bold ? '800' : '600';
       return '<div style="font-size:' + sz + 'px;font-weight:' + fw + ';line-height:1.28;margin:1px 0;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;">' +
-        text.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</div>';
+        escHtml(text) + '</div>';
     }).join('');
-    html = '<!doctype html><html><head><meta charset="utf-8" /><style>@page{size:' + wMm + 'mm auto;margin:0;}*{box-sizing:border-box;}html,body{margin:0;padding:2mm 1.5mm 4mm;width:' +
-      printMm + 'mm;max-width:' + printMm + 'mm;overflow-x:hidden;font-family:Consolas,"Courier New",monospace;color:#000;background:#fff;-webkit-font-smoothing:antialiased;}</style></head><body>' +
+    html = '<!doctype html><html><head><meta charset="utf-8" /><style>@page{size:' + wMm + 'mm auto;margin:2mm ' + sideMargin + 'mm 4mm ' + sideMargin + 'mm;}*{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact;}html,body{margin:0 auto;padding:0;width:100%;max-width:' +
+      printMm + 'mm;overflow-x:hidden;font-family:Consolas,"Lucida Console","Courier New",monospace;color:#000;background:#fff;}</style></head><body>' +
       logoTag + linesHtml + '</body></html>';
   }
 
@@ -2480,8 +2763,9 @@ async function pollPhpPrinterQueue() {
     const result = await printThermalLinesSilent({
       kind: data.job.kind,
       printer_name: data.job.printer_name,
-      paper_width_mm: data.job.paper_width_mm,
-      lines: data.job.job?.lines || []
+      paper_width_mm: bridgeConfig.paperWidthMm || data.job.paper_width_mm,
+      lines: data.job.job?.lines || [],
+      ticket: data.job.job?.ticket || null
     });
 
     if (result.ok) recordPrintedJobId(jobId);

@@ -49,6 +49,7 @@ import {
   fetchMenuApi,
   fetchRiderLocationsApi,
   remoteAddRiderApi,
+  remoteAddOrderItemsApi,
   remoteAssignRiderApi,
   remoteCreateOrderApi,
   remoteCreateStaffApi,
@@ -147,7 +148,8 @@ function buildTicketLines(
   order: PosOrder,
   kind: 'kot' | 'receipt',
   settings: PrinterBridgeSettings,
-  cashierName = 'CASHIER'
+  cashierName = 'CASHIER',
+  kotBadge?: string
 ): { text: string; bold?: boolean; size?: number }[] {
   const tableLabel = order.tableNumber ? `Table ${order.tableNumber}` : 'Table 1';
   const svcKot =
@@ -171,27 +173,37 @@ function buildTicketLines(
     order.source === 'WHATSAPP';
   const waiter = !isOnlineSource ? (order.waiterName || '').trim() : '';
 
-  const W = 38;
+  const is58 = Number(settings.paperWidthMm || 80) <= 60;
+  const W = is58 ? 30 : 42;
   const centerLine = (text: string): string =>
     text.length >= W ? text : ' '.repeat(Math.floor((W - text.length) / 2)) + text;
+  const lr = (left: string, right: string): string => {
+    const maxL = Math.max(8, W - right.length - 1);
+    const l = left.slice(0, maxL);
+    return l + ' '.repeat(Math.max(1, W - l.length - right.length)) + right;
+  };
   const divider = '-'.repeat(W);
 
   if (kind === 'kot') {
+    const kotTitle = kotBadge ? `KOT · ${kotBadge}` : 'KOT';
+    const padTitleLen = Math.max(2, Math.floor((W - kotTitle.length - 2) / 2));
+    const kotBanner =
+      '='.repeat(padTitleLen) + ` ${kotTitle} ` + '='.repeat(Math.max(2, W - padTitleLen - kotTitle.length - 2));
+
     const lines: { text: string; bold?: boolean; size?: number }[] = [
-      { text: '============== KOT ===============', bold: true, size: 12 },
-      { text: centerLine(svcKot), bold: true, size: 12 },
+      { text: kotBanner, bold: true, size: is58 ? 11 : 12 },
+      { text: centerLine(svcKot), bold: true, size: is58 ? 11 : 12 },
       { text: divider },
-      { text: `Order #        ${order.orderNumber}`, bold: true },
-      { text: `Cashier        ${cashierName.toUpperCase()}`, bold: true },
+      { text: lr('Order #', order.orderNumber), bold: true },
+      { text: lr('Cashier', cashierName.toUpperCase()), bold: true },
     ];
     if (order.serviceType === 'DINE_IN') {
-      lines.push({ text: `Table #        ${tableLabel}`, bold: true });
+      lines.push({ text: lr('Table #', tableLabel), bold: true });
     }
     if (waiter) {
-      lines.push({ text: `Waiter         ${waiter}`, bold: true });
+      lines.push({ text: lr('Waiter', waiter), bold: true });
     }
-    lines.push({ text: `Persons        0`, bold: true });
-    lines.push({ text: `Service Type   ${svcKot}`, bold: true });
+    lines.push({ text: lr('Service', svcKot), bold: true });
     lines.push({ text: '.'.repeat(W) });
 
     const grouped = new Map<string, PosOrder['items']>();
@@ -201,18 +213,22 @@ function buildTicketLines(
       grouped.get(cat)!.push(item);
     }
     for (const [cat, items] of grouped.entries()) {
-      lines.push({ text: centerLine(`--- ${cat} ---`), bold: true, size: 11 });
-      lines.push({ text: 'Item Name                          Qty', bold: true });
+      lines.push({ text: centerLine(`--- ${cat} ---`), bold: true, size: is58 ? 10 : 11 });
+      lines.push({ text: lr('Item Name', 'Qty'), bold: true });
       lines.push({ text: divider });
       for (const item of items) {
         const label = `${item.name}${item.sizeName ? ` (${item.sizeName})` : ''}`.toUpperCase();
         lines.push({
-          text: `${label}  x ${Number(item.qty || 1).toFixed(2)}`,
+          text: lr(label, `x${Math.round(Number(item.qty || 1))}`),
           bold: true,
-          size: 10.5,
+          size: is58 ? 10 : 11,
         });
         if (item.note || item.options) {
-          lines.push({ text: `  NOTE: ${[item.options, item.note].filter(Boolean).join(' · ')}`, bold: true, size: 9.5 });
+          lines.push({
+            text: `  NOTE: ${[item.options, item.note].filter(Boolean).join(' · ')}`,
+            bold: true,
+            size: 9,
+          });
         }
       }
     }
@@ -220,66 +236,84 @@ function buildTicketLines(
       lines.push({ text: `NOTE: ${order.notes}`, bold: true });
     }
     lines.push({ text: '='.repeat(W) });
-    lines.push({ text: `${nowStamp} Print Count:${Math.max(1, order.kotPrintCount || 1)}`, size: 9 });
+    lines.push({ text: lr(nowStamp, `Print #${Math.max(1, order.kotPrintCount || 1)}`), size: 9 });
     return lines;
   }
 
   const totalQty = order.items.reduce((s, it) => s + Number(it.qty || 1), 0);
+  const kv = (label: string, value: string): string =>
+    label.padEnd(is58 ? 11 : 13, ' ') + value;
+  const nameColW = is58 ? 12 : 19;
+  const row4 = (a: string, b: string, c: string, d: string): string =>
+    a.slice(0, nameColW).padEnd(nameColW, ' ') +
+    b.padStart(4, ' ') +
+    c.padStart(is58 ? 6 : 8, ' ') +
+    d.padStart(is58 ? 8 : 11, ' ');
+
   const lines: { text: string; bold?: boolean; size?: number }[] = [
+    { text: centerLine((settings.restaurantName || 'AGHA PIZZA').toUpperCase()), bold: true, size: is58 ? 12 : 14 },
     { text: centerLine(settings.restaurantAddress || 'Main RCD Road, Near Lucky Medical, Hub'), size: 9 },
     { text: centerLine(settings.restaurantPhone || '085-3371312 / 085-3371313'), size: 9 },
-    { text: centerLine('Receipt'), bold: true, size: 13 },
+    { text: centerLine('Receipt'), bold: true, size: is58 ? 12 : 13 },
     { text: divider },
-    { text: `Receipt #     ${order.orderNumber}`, bold: true },
-    { text: `Date:         ${stamp}` },
-    { text: `Cashier:      ${cashierName.toUpperCase()}` },
+    { text: kv('Receipt #', order.orderNumber), bold: true },
+    { text: kv('Date:', stamp) },
+    { text: kv('Cashier:', cashierName.toUpperCase()) },
   ];
   if (waiter) {
-    lines.push({ text: `Waiter:       ${waiter}` });
+    lines.push({ text: kv('Waiter:', waiter) });
   }
-  lines.push({ text: `Service Type: ${svcRec}` });
+  lines.push({ text: kv('Service:', svcRec) });
   if (order.serviceType === 'DELIVERY' && order.riderName) {
-    lines.push({ text: `Rider:        ${order.riderName}` });
+    lines.push({ text: kv('Rider:', order.riderName) });
   }
-  lines.push({ text: `Customer:     ${(order.customerName || 'WALK-IN').toUpperCase()}` });
-  if (order.customerPhone) lines.push({ text: `Phone:        ${order.customerPhone}` });
+  lines.push({ text: kv('Customer:', (order.customerName || 'WALK-IN').toUpperCase()) });
+  if (order.customerPhone) lines.push({ text: kv('Phone:', order.customerPhone) });
   if (order.serviceType === 'DELIVERY' && order.deliveryAddress) {
-    lines.push({ text: `Address:      ${order.deliveryAddress}` });
+    lines.push({ text: `Address: ${order.deliveryAddress}`, size: 9 });
   }
   lines.push({ text: divider });
-  lines.push({ text: 'Item Name         Qty   Price   Amount', bold: true });
+  lines.push({ text: row4('Item Name', 'Qty', 'Price', 'Amount'), bold: true });
   lines.push({ text: divider });
   for (const item of order.items) {
     const label = `${item.name}${item.sizeName ? ` (${item.sizeName})` : ''}`.toUpperCase();
     lines.push({
-      text: `${label}  ${item.qty} x ${Math.round(item.unitPrice)} = ${Math.round(item.lineTotal)}`,
+      text: row4(
+        label,
+        String(Math.round(Number(item.qty || 1))),
+        String(Math.round(item.unitPrice)),
+        String(Math.round(item.lineTotal))
+      ),
       bold: true,
-      size: 10,
+      size: is58 ? 9.5 : 10,
     });
+    if (label.length > nameColW) {
+      lines.push({ text: label.slice(nameColW).trim(), size: 9 });
+    }
   }
   lines.push({ text: divider });
   lines.push({
-    text: `Total Items ${totalQty.toFixed(2)}   ${Number(order.subtotal || order.grandTotal).toFixed(2)}`,
+    text: lr(`Total Items ${totalQty.toFixed(0)}`, Number(order.subtotal || order.grandTotal).toFixed(2)),
     bold: true,
   });
   if (order.discount > 0) {
-    lines.push({ text: `Discount           -${order.discount.toFixed(2)}` });
+    lines.push({ text: lr('Discount', `-${order.discount.toFixed(2)}`) });
   }
   if (order.deliveryCharge > 0) {
-    lines.push({ text: `Delivery            ${order.deliveryCharge.toFixed(2)}` });
+    lines.push({ text: lr('Delivery', order.deliveryCharge.toFixed(2)) });
   }
   lines.push({
-    text: `Net Total           ${order.grandTotal.toFixed(2)}`,
+    text: lr('Net Total', `Rs. ${order.grandTotal.toFixed(2)}`),
     bold: true,
-    size: 11.5,
+    size: is58 ? 11 : 12,
   });
   lines.push({ text: divider });
   lines.push({ text: centerLine('THANK YOU AND COME AGAIN'), bold: true });
   lines.push({ text: centerLine('https://agha.pizza'), size: 9 });
   lines.push({ text: centerLine('WhatsApp: 0313-1030365'), size: 9 });
   lines.push({ text: divider });
-  lines.push({ text: `${nowStamp}      SiyanTech`, size: 9 });
-  lines.push({ text: `Print Count: ${Math.max(1, order.receiptPrintCount || 1)}   +923098386362`, size: 9 });
+  lines.push({ text: lr(nowStamp, 'SiyanTech'), size: 9 });
+  lines.push({ text: lr(`Print Count: ${Math.max(1, order.receiptPrintCount || 1)}`, '+923098386362'), size: 9 });
   return lines;
 }
 
@@ -348,6 +382,7 @@ export default function App() {
     };
   });
   const [prefillCustomer, setPrefillCustomer] = useState<CustomerRecord | null>(null);
+  const [addingToOrderId, setAddingToOrderId] = useState<number | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [menuRefreshing, setMenuRefreshing] = useState(false);
@@ -563,7 +598,10 @@ export default function App() {
                 abortedOnNetwork = true;
               }
             } else if (item.type === 'assign_rider') {
-              const targetOrderId = localToRemoteOrderId.get(item.orderId) ?? item.orderId;
+              const targetOrderId =
+                localToRemoteOrderId.get(item.orderId) ??
+                localToRemoteIdRef.current.get(item.orderId) ??
+                item.orderId;
               const aRes = await remoteAssignRiderApi(
                 targetUrl,
                 targetToken,
@@ -575,11 +613,32 @@ export default function App() {
                 setSyncError(aRes.error || 'Could not assign rider on server.');
               }
             } else if (item.type === 'take_payment') {
-              const targetOrderId = localToRemoteOrderId.get(item.orderId) ?? item.orderId;
+              const targetOrderId =
+                localToRemoteOrderId.get(item.orderId) ??
+                localToRemoteIdRef.current.get(item.orderId) ??
+                item.orderId;
               await remoteTakePaymentApi(targetUrl, targetToken, targetOrderId);
             } else if (item.type === 'update_status') {
-              const targetOrderId = localToRemoteOrderId.get(item.orderId) ?? item.orderId;
+              const targetOrderId =
+                localToRemoteOrderId.get(item.orderId) ??
+                localToRemoteIdRef.current.get(item.orderId) ??
+                item.orderId;
               await remoteUpdateStatusApi(targetUrl, targetToken, targetOrderId, item.status);
+            } else if (item.type === 'add_order_items') {
+              const targetOrderId =
+                localToRemoteOrderId.get(item.orderId) ??
+                localToRemoteIdRef.current.get(item.orderId) ??
+                item.orderId;
+              const addRes = await remoteAddOrderItemsApi(targetUrl, targetToken, {
+                orderId: targetOrderId,
+                items: item.items,
+                notes: item.notes,
+                paidNow: item.paidNow,
+                autoPrint: false,
+              });
+              if (!addRes.ok) {
+                remaining.push({ ...item, orderId: targetOrderId });
+              }
             }
           } catch {
             remaining.push(item);
@@ -823,7 +882,7 @@ export default function App() {
     }
   }, [bridgeSettings.serverUrl, bridgeSettings.bridgeToken, menu]);
 
-  const enqueuePrintJob = (order: PosOrder, kind: 'kot' | 'receipt') => {
+  const enqueuePrintJob = (order: PosOrder, kind: 'kot' | 'receipt', kotBadge?: string) => {
     const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
     const enrichedOrder: PosOrder = {
       ...order,
@@ -851,11 +910,12 @@ export default function App() {
 
     const targetLabel = rolePrinters.length > 0 ? rolePrinters.join(', ') : 'Windows Default';
     const cashier = session?.username || 'CASHIER';
-    const lines = buildTicketLines(enrichedOrder, kind, bridgeSettings, cashier);
+    const lines = buildTicketLines(enrichedOrder, kind, bridgeSettings, cashier, kotBadge);
     const html = buildThermalTicketHtml(enrichedOrder, kind, bridgeSettings, {
       cashierName: cashier,
       logoDataUrl: '__AGHA_LOGO__',
       paperWidthMm: bridgeSettings.paperWidthMm,
+      kotBadge,
     });
 
     const job: PrintQueueJob = {
@@ -1069,6 +1129,119 @@ export default function App() {
     }
 
     return newOrder;
+  };
+
+  const handleAddItemsToOrder = (
+    orderId: number,
+    payload: {
+      items: CartItem[];
+      notes: string;
+      paidNow: boolean;
+      printMode: 'kot' | 'receipt';
+    }
+  ): PosOrder | null => {
+    const resolvedId = localToRemoteIdRef.current.get(orderId) ?? orderId;
+    const target = orders.find((o) => o.id === resolvedId || o.id === orderId);
+    if (!target || payload.items.length === 0) return null;
+
+    const addedOrderItems = payload.items.map((i) => ({
+      name: i.name,
+      category: menu.find((m) => m.id === i.productId)?.category || 'ITEMS',
+      sizeName: i.sizeName,
+      qty: i.qty,
+      unitPrice: i.unitPrice,
+      lineTotal: i.unitPrice * i.qty,
+      options: i.extraTopping ? 'Extra Cheese' : undefined,
+      note: i.note,
+    }));
+    const addedSubtotal = addedOrderItems.reduce((s, it) => s + it.lineTotal, 0);
+    const nextSubtotal = (target.subtotal || target.grandTotal) + addedSubtotal;
+    const nextGrandTotal = Math.max(0, nextSubtotal - target.discount) + target.deliveryCharge;
+    const mergedNotes = payload.notes
+      ? target.notes
+        ? `${target.notes} | + ${payload.notes}`
+        : payload.notes
+      : target.notes;
+
+    const updatedOrder: PosOrder = {
+      ...target,
+      items: [...target.items, ...addedOrderItems],
+      subtotal: nextSubtotal,
+      grandTotal: nextGrandTotal,
+      notes: mergedNotes,
+      paymentStatus: payload.paidNow ? 'Paid' : target.paymentStatus,
+      paymentMethod: payload.paidNow ? 'Cash' : target.paymentMethod,
+      kotPrintCount:
+        payload.printMode === 'kot' ? target.kotPrintCount + 1 : target.kotPrintCount,
+      receiptPrintCount:
+        payload.printMode === 'receipt'
+          ? target.receiptPrintCount + 1
+          : target.receiptPrintCount,
+    };
+
+    setOrders((prev) =>
+      prev.map((o) => (o.id === resolvedId || o.id === orderId ? updatedOrder : o))
+    );
+
+    if (payload.printMode === 'kot') {
+      enqueuePrintJob(
+        {
+          ...updatedOrder,
+          items: addedOrderItems,
+          notes: payload.notes || updatedOrder.notes,
+        },
+        'kot',
+        'ADD-ON'
+      );
+    } else {
+      enqueuePrintJob(updatedOrder, 'receipt');
+    }
+
+    if (bridgeSettings.bridgeToken) {
+      const queueEntry: OfflineSyncItem = {
+        id: `add-items-${resolvedId}-${Date.now()}`,
+        type: 'add_order_items',
+        createdAt: formatKarachiBillStamp(),
+        orderId: resolvedId,
+        items: payload.items,
+        notes: payload.notes,
+        paidNow: payload.paidNow,
+        autoPrint: false,
+      };
+      if (!navigator.onLine || resolvedId > 2147483647) {
+        enqueueOfflineAction(queueEntry);
+      } else {
+        mutatingOrdersRef.current = true;
+        remoteAddOrderItemsApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, {
+          orderId: resolvedId,
+          items: payload.items,
+          notes: payload.notes,
+          paidNow: payload.paidNow,
+          autoPrint: false,
+        })
+          .then((res) => {
+            if (res.ok && res.order) {
+              setSyncError(null);
+              setOrders((prev) =>
+                prev.map((o) =>
+                  o.id === resolvedId || o.id === orderId ? res.order! : o
+                )
+              );
+            } else if (!res.ok) {
+              setSyncError(res.error || 'Could not update order on server — queued.');
+              enqueueOfflineAction(queueEntry);
+            }
+          })
+          .catch(() => {
+            enqueueOfflineAction(queueEntry);
+          })
+          .finally(() => {
+            mutatingOrdersRef.current = false;
+          });
+      }
+    }
+
+    return updatedOrder;
   };
 
   const handleAssignRider = (orderId: number, riderId: number) => {
@@ -1819,10 +1992,7 @@ export default function App() {
             <span className="font-display text-[15px] font-bold tracking-[-0.02em] text-slate-900 dark:text-zinc-50 truncate">
               {activeNavLabel}
             </span>
-            <span className="text-slate-300 dark:text-zinc-700" aria-hidden="true">
-              /
-            </span>
-            <span className="text-xs text-slate-500 dark:text-zinc-400 tabular-nums whitespace-nowrap">
+            <span className="border-l border-slate-200 dark:border-zinc-800 pl-3 text-xs text-slate-500 dark:text-zinc-400 tabular-nums whitespace-nowrap">
               <span className="font-mono font-semibold text-slate-700 dark:text-zinc-300">
                 {orders.length}
               </span>{' '}
@@ -1889,6 +2059,23 @@ export default function App() {
               pendingSyncCount={pendingSyncQueue.length}
               prefillCustomer={prefillCustomer}
               onClearPrefill={() => setPrefillCustomer(null)}
+              activeOrders={orders.filter(
+                (o) => o.status !== 'Cancelled' && o.status !== 'Delivered'
+              )}
+              addingToOrder={
+                addingToOrderId !== null
+                  ? orders.find(
+                      (o) =>
+                        o.id ===
+                        (localToRemoteIdRef.current.get(addingToOrderId) ??
+                          addingToOrderId)
+                    ) ?? null
+                  : null
+              }
+              onSelectAddingOrder={(ord) =>
+                setAddingToOrderId(ord ? ord.id : null)
+              }
+              onAddItemsToOrder={handleAddItemsToOrder}
               onSyncMenu={() => void refreshMenuAndImages()}
               syncingMenu={menuRefreshing}
               lastSyncedLabel={lastMenuSync}
@@ -1911,6 +2098,10 @@ export default function App() {
               onPreviewBill={(o) => setPreviewOrder(o)}
               onTakePayment={handleTakePayment}
               onUpdateStatus={handleUpdateStatus}
+              onAddItemsToOrder={(o) => {
+                setAddingToOrderId(o.id);
+                setActiveTab('pos');
+              }}
               onOpenBills={() => setActiveTab('bills')}
             />
           )}

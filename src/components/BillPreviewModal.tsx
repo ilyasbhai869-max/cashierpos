@@ -47,10 +47,10 @@ export function BillPreviewModal({
             </span>
             <div>
               <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-zinc-100">
-                {isDraft ? 'Preview Bill / KOT' : `Print Preview · ${order.orderNumber}`}
+                {isDraft ? 'Preview Bill & KOT' : `Print Preview · ${order.orderNumber}`}
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-                80mm thermal slip · {order.items.reduce((s, i) => s + i.qty, 0)} items
+                {settings.paperWidthMm || 80}mm thermal slip · {order.items.reduce((s, i) => s + i.qty, 0)} items
               </p>
             </div>
           </div>
@@ -137,7 +137,7 @@ export function BillPreviewModal({
               className="btn-success btn-md"
             >
               <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>Print 80mm Receipt</span>
+              <span>Print {settings.paperWidthMm || 80}mm Receipt</span>
             </button>
           )}
 

@@ -9,6 +9,7 @@ import {
   Minus,
   Pizza,
   Plus,
+  PlusCircle,
   Printer,
   Receipt,
   RefreshCw,
@@ -158,6 +159,18 @@ interface PosTerminalPanelProps {
   pendingSyncCount?: number;
   prefillCustomer?: CustomerRecord | null;
   onClearPrefill?: () => void;
+  activeOrders?: PosOrder[];
+  addingToOrder?: PosOrder | null;
+  onSelectAddingOrder?: (order: PosOrder | null) => void;
+  onAddItemsToOrder?: (
+    orderId: number,
+    payload: {
+      items: CartItem[];
+      notes: string;
+      paidNow: boolean;
+      printMode: 'kot' | 'receipt';
+    }
+  ) => PosOrder | null;
   onSyncMenu?: () => void;
   syncingMenu?: boolean;
   lastSyncedLabel?: string | null;
@@ -188,6 +201,10 @@ export function PosTerminalPanel({
   pendingSyncCount = 0,
   prefillCustomer,
   onClearPrefill,
+  activeOrders = [],
+  addingToOrder = null,
+  onSelectAddingOrder,
+  onAddItemsToOrder,
   onSyncMenu,
   syncingMenu,
   lastSyncedLabel,
@@ -216,6 +233,7 @@ export function PosTerminalPanel({
   const [previewOpen, setPreviewOpen] = useState(false);
   const [lastKotOrder, setLastKotOrder] = useState<PosOrder | null>(null);
   const cachedLogo = useCachedLogo();
+  const paperMm = Number(settings.paperWidthMm || 80) <= 60 ? 58 : 80;
 
   const categoryList = useMemo(() => {
     const counts = new Map<string, number>();
@@ -364,22 +382,84 @@ export function PosTerminalPanel({
       setFeedback(
         !isOnline
           ? `Bill printed & saved offline (${created.orderNumber}).`
-          : `Paid & 80mm Customer Bill printed (${created.orderNumber}).`
+          : `Paid & ${paperMm}mm Customer Bill printed (${created.orderNumber}).`
       );
     }
     setTimeout(() => setFeedback(null), 3800);
   };
 
+  const submitAddItems = (mode: 'kot' | 'receipt') => {
+    if (!addingToOrder) return;
+    if (!cart.length) {
+      setFeedback('Add at least one extra menu item first.');
+      setTimeout(() => setFeedback(null), 2600);
+      return;
+    }
+    const updated = onAddItemsToOrder?.(addingToOrder.id, {
+      items: cart,
+      notes: notes.trim(),
+      paidNow: mode === 'receipt',
+      printMode: mode,
+    });
+    setCart([]);
+    setNotes('');
+    onSelectAddingOrder?.(null);
+
+    if (updated) {
+      if (mode === 'kot') {
+        setLastKotOrder(updated);
+        setFeedback(
+          `Added ${cart.reduce((s, i) => s + i.qty, 0)} item(s) to ${updated.orderNumber} & printed Add-On KOT.`
+        );
+      } else {
+        setLastKotOrder(null);
+        setFeedback(
+          `Added items to ${updated.orderNumber}, marked Paid & printed ${paperMm}mm updated bill.`
+        );
+      }
+      setTimeout(() => setFeedback(null), 4000);
+    }
+  };
+
   const handleSettleLastKot = () => {
     if (!lastKotOrder) return;
     onSettleAndPrintBill?.(lastKotOrder.id);
-    setFeedback(`Order ${lastKotOrder.orderNumber} marked Paid & 80mm Customer Bill printed.`);
+    setFeedback(`Order ${lastKotOrder.orderNumber} marked Paid & ${paperMm}mm Customer Bill printed.`);
     setLastKotOrder(null);
     setTimeout(() => setFeedback(null), 3500);
   };
 
   const draftBillOrder = useMemo<PosOrder | null>(() => {
     if (!cart.length) return null;
+    const mappedNewItems = cart.map((i) => ({
+      name: i.name,
+      category: menu.find((m) => m.id === i.productId)?.category || 'ITEMS',
+      sizeName: i.sizeName,
+      qty: i.qty,
+      unitPrice: i.unitPrice,
+      lineTotal: i.unitPrice * i.qty,
+      options: i.extraTopping ? 'Extra Cheese' : undefined,
+      note: i.note,
+    }));
+
+    if (addingToOrder) {
+      const mergedItems = [...addingToOrder.items, ...mappedNewItems];
+      const nextSub = (addingToOrder.subtotal || addingToOrder.grandTotal) + subtotal;
+      const nextGrand =
+        Math.max(0, nextSub - addingToOrder.discount) + addingToOrder.deliveryCharge;
+      return {
+        ...addingToOrder,
+        items: mergedItems,
+        subtotal: nextSub,
+        grandTotal: nextGrand,
+        notes: notes.trim()
+          ? addingToOrder.notes
+            ? `${addingToOrder.notes} | + ${notes.trim()}`
+            : notes.trim()
+          : addingToOrder.notes,
+      };
+    }
+
     const riderObj = riderId !== '' ? riders.find((r) => r.id === Number(riderId)) || null : null;
     return {
       id: 0,
@@ -396,16 +476,7 @@ export function PosTerminalPanel({
       riderId: riderObj ? riderObj.id : null,
       riderName: riderObj ? riderObj.name : null,
       riderStatus: riderObj ? 'Assigned' : null,
-      items: cart.map((i) => ({
-        name: i.name,
-        category: menu.find((m) => m.id === i.productId)?.category || 'ITEMS',
-        sizeName: i.sizeName,
-        qty: i.qty,
-        unitPrice: i.unitPrice,
-        lineTotal: i.unitPrice * i.qty,
-        options: i.extraTopping ? 'Extra Cheese' : undefined,
-        note: i.note,
-      })),
+      items: mappedNewItems,
       subtotal,
       discount: safeDiscount,
       deliveryCharge: safeDelivery,
@@ -417,6 +488,7 @@ export function PosTerminalPanel({
       createdAt: formatKarachiBillStamp(),
     };
   }, [
+    addingToOrder,
     cart,
     menu,
     riderId,
@@ -687,12 +759,19 @@ export function PosTerminalPanel({
             </span>
             <div className="min-w-0">
               <h2 className="font-display text-[15px] font-bold text-slate-900 dark:text-zinc-50 leading-tight">
-                Bill Ticket
+                {addingToOrder ? `Add to ${addingToOrder.orderNumber}` : 'Bill Ticket'}
               </h2>
               <p className="text-[11.5px] text-slate-500 dark:text-zinc-400 tabular-nums truncate">
-                <span className="font-mono font-medium">{totalItemQty}</span> item
+                <span className="font-mono font-medium">{totalItemQty}</span>{' '}
+                {addingToOrder ? 'new item' : 'item'}
                 {totalItemQty === 1 ? '' : 's'} ·{' '}
-                {serviceType === 'DINE_IN'
+                {addingToOrder
+                  ? addingToOrder.serviceType === 'DINE_IN'
+                    ? `Table ${addingToOrder.tableNumber || '1'}`
+                    : addingToOrder.serviceType === 'PICKUP'
+                    ? 'Takeaway'
+                    : 'Delivery'
+                  : serviceType === 'DINE_IN'
                   ? `Table ${tableNumber}`
                   : serviceType === 'PICKUP'
                   ? 'Takeaway'
@@ -707,7 +786,7 @@ export function PosTerminalPanel({
                 <button
                   type="button"
                   onClick={() => setPreviewOpen(true)}
-                  title="Preview 80mm Bill"
+                  title={`Preview ${paperMm}mm Bill`}
                   className="btn-secondary btn-sm px-2.5"
                 >
                   <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -727,8 +806,48 @@ export function PosTerminalPanel({
         </div>
 
         <div className="p-5 space-y-4">
+          {/* Adding to Existing Order Banner */}
+          {addingToOrder && (
+            <div className="rounded-xl border border-[#c8172c]/35 bg-[#c8172c]/[0.06] dark:bg-[#c8172c]/15 p-3 space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#c8172c] dark:text-red-300">
+                    <PlusCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    <span className="truncate">
+                      Adding Items to {addingToOrder.orderNumber}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-700 dark:text-zinc-300 tabular-nums">
+                    {addingToOrder.serviceType === 'DINE_IN'
+                      ? `Table ${addingToOrder.tableNumber || '1'}`
+                      : addingToOrder.serviceType === 'PICKUP'
+                      ? 'Takeaway'
+                      : 'Delivery'}{' '}
+                    · {addingToOrder.customerName} · Existing:{' '}
+                    <span className="font-mono font-semibold">
+                      {addingToOrder.items.length} item(s) (Rs. {addingToOrder.grandTotal.toLocaleString()})
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSelectAddingOrder?.(null)}
+                  className="btn-secondary btn-sm px-2 py-1 text-[11px] shrink-0"
+                >
+                  Cancel
+                </button>
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-zinc-400 line-clamp-2 border-t border-[#c8172c]/15 pt-1.5">
+                Current:{' '}
+                {addingToOrder.items
+                  .map((it) => `${it.qty}x ${it.name}${it.sizeName ? ` (${it.sizeName})` : ''}`)
+                  .join(', ')}
+              </div>
+            </div>
+          )}
+
           {/* Active KOT Quick-Settle Banner (Bill later without duplicate DB save) */}
-          {lastKotOrder && (
+          {!addingToOrder && lastKotOrder && (
             <div className="rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/40 p-3 space-y-2.5">
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
@@ -759,14 +878,27 @@ export function PosTerminalPanel({
                   <X className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>
               </div>
-              <button
-                type="button"
-                onClick={handleSettleLastKot}
-                className="btn-primary btn-sm w-full"
-              >
-                <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>Print Bill &amp; Mark Paid ({lastKotOrder.orderNumber})</span>
-              </button>
+              <div className="grid grid-cols-[1fr_auto] gap-2">
+                <button
+                  type="button"
+                  onClick={handleSettleLastKot}
+                  className="btn-primary btn-sm w-full"
+                >
+                  <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>Mark Paid &amp; Print ({lastKotOrder.orderNumber})</span>
+                </button>
+                {onSelectAddingOrder && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectAddingOrder(lastKotOrder)}
+                    className="btn-secondary btn-sm px-2.5"
+                    title="Add more products to this order"
+                  >
+                    <PlusCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>Add Items</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -777,107 +909,135 @@ export function PosTerminalPanel({
             </div>
           )}
 
-          {/* Service Type & Customer Controls */}
-          <div className="space-y-2.5">
-            <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-950 p-1">
-              {([
-                ['DINE_IN', 'Dine-in'],
-                ['PICKUP', 'Takeaway'],
-                ['DELIVERY', 'Delivery'],
-              ] as [OrderServiceType, string][]).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setServiceType(id)}
-                  className={`rounded-md py-1.5 text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
-                    serviceType === id
-                      ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs'
-                      : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
-                  }`}
+          {/* Service Type & Customer Controls (hidden when adding items to an existing order) */}
+          {!addingToOrder && (
+            <div className="space-y-2.5">
+              {activeOrders.length > 0 && onSelectAddingOrder && (
+                <select
+                  value=""
+                  onChange={(e) => {
+                    const id = Number(e.target.value);
+                    const target = activeOrders.find((o) => o.id === id) || null;
+                    if (target) onSelectAddingOrder(target);
+                  }}
+                  aria-label="Add items to an existing open order"
+                  className="input-clean py-1.5 text-xs bg-slate-50/80 dark:bg-zinc-900"
                 >
-                  {label}
-                </button>
-              ))}
-            </div>
+                  <option value="">+ Add items to an existing order ({activeOrders.length} active)...</option>
+                  {activeOrders.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.orderNumber} ·{' '}
+                      {o.serviceType === 'DINE_IN'
+                        ? `Table ${o.tableNumber || '1'}`
+                        : o.serviceType === 'PICKUP'
+                        ? 'Takeaway'
+                        : 'Delivery'}{' '}
+                      · {o.customerName} (Rs. {o.grandTotal.toLocaleString()})
+                    </option>
+                  ))}
+                </select>
+              )}
 
-            {serviceType === 'DINE_IN' && (
-              <select
-                value={tableNumber}
-                onChange={(e) => setTableNumber(e.target.value)}
-                aria-label="Table Number"
-                className="input-clean py-1.5 text-xs"
-              >
-                {AGHA_TABLES.map((t) => (
-                  <option key={t} value={t}>
-                    Table {t}
-                  </option>
+              <div className="grid grid-cols-3 gap-1 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-950 p-1">
+                {([
+                  ['DINE_IN', 'Dine-in'],
+                  ['PICKUP', 'Takeaway'],
+                  ['DELIVERY', 'Delivery'],
+                ] as [OrderServiceType, string][]).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setServiceType(id)}
+                    className={`rounded-md py-1.5 text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
+                      serviceType === id
+                        ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs'
+                        : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
                 ))}
-              </select>
-            )}
+              </div>
 
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="tel"
-                value={customerPhone}
-                onChange={(e) => setCustomerPhone(e.target.value)}
-                placeholder="Phone (0318...)"
-                aria-label="Customer phone"
-                className="input-clean py-1.5 font-mono text-xs"
-              />
-              <input
-                type="text"
-                value={customerName}
-                onChange={(e) => setCustomerName(e.target.value)}
-                placeholder="Customer name"
-                aria-label="Customer name"
-                className="input-clean py-1.5 text-xs"
-              />
-            </div>
+              {serviceType === 'DINE_IN' && (
+                <select
+                  value={tableNumber}
+                  onChange={(e) => setTableNumber(e.target.value)}
+                  aria-label="Table Number"
+                  className="input-clean py-1.5 text-xs"
+                >
+                  {AGHA_TABLES.map((t) => (
+                    <option key={t} value={t}>
+                      Table {t}
+                    </option>
+                  ))}
+                </select>
+              )}
 
-            {matchedCustomer && matchedCustomer.name !== customerName && (
-              <button
-                type="button"
-                onClick={() => handlePickupCustomer(matchedCustomer)}
-                className="flex w-full items-center justify-between rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/50 px-3 py-2 text-left text-xs text-blue-900 dark:text-blue-200 cursor-pointer"
-              >
-                <span className="inline-flex items-center gap-1.5 font-medium truncate">
-                  <UserCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  Use saved: {matchedCustomer.name}
-                </span>
-                <span className="font-mono shrink-0 ml-2">Pick Address</span>
-              </button>
-            )}
-
-            {serviceType === 'DELIVERY' && (
-              <div className="space-y-2">
-                <textarea
-                  rows={2}
-                  value={deliveryAddress}
-                  onChange={(e) => setDeliveryAddress(e.target.value)}
-                  placeholder="Delivery address (auto-saved)..."
-                  aria-label="Delivery address"
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="tel"
+                  value={customerPhone}
+                  onChange={(e) => setCustomerPhone(e.target.value)}
+                  placeholder="Phone (0318...)"
+                  aria-label="Customer phone"
+                  className="input-clean py-1.5 font-mono text-xs"
+                />
+                <input
+                  type="text"
+                  value={customerName}
+                  onChange={(e) => setCustomerName(e.target.value)}
+                  placeholder="Customer name"
+                  aria-label="Customer name"
                   className="input-clean py-1.5 text-xs"
                 />
-                <select
-                  value={riderId}
-                  onChange={(e) =>
-                    setRiderId(e.target.value === '' ? '' : Number(e.target.value))
-                  }
-                  aria-label="Assign Delivery Rider"
-                  className="input-clean py-1.5 text-xs"
-                >
-                  <option value="">Assign rider now or later in Queue</option>
-                  {riders
-                    .filter((r) => r.active)
-                    .map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.name} · {r.phone}
-                      </option>
-                    ))}
-                </select>
               </div>
-            )}
-          </div>
+
+              {matchedCustomer && matchedCustomer.name !== customerName && (
+                <button
+                  type="button"
+                  onClick={() => handlePickupCustomer(matchedCustomer)}
+                  className="flex w-full items-center justify-between rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/50 px-3 py-2 text-left text-xs text-blue-900 dark:text-blue-200 cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-medium truncate">
+                    <UserCheck className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    Use saved: {matchedCustomer.name}
+                  </span>
+                  <span className="font-mono shrink-0 ml-2">Pick Address</span>
+                </button>
+              )}
+
+              {serviceType === 'DELIVERY' && (
+                <div className="space-y-2">
+                  <textarea
+                    rows={2}
+                    value={deliveryAddress}
+                    onChange={(e) => setDeliveryAddress(e.target.value)}
+                    placeholder="Delivery address (auto-saved)..."
+                    aria-label="Delivery address"
+                    className="input-clean py-1.5 text-xs"
+                  />
+                  <select
+                    value={riderId}
+                    onChange={(e) =>
+                      setRiderId(e.target.value === '' ? '' : Number(e.target.value))
+                    }
+                    aria-label="Assign Delivery Rider"
+                    className="input-clean py-1.5 text-xs"
+                  >
+                    <option value="">Assign rider now or later in Queue</option>
+                    {riders
+                      .filter((r) => r.active)
+                      .map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} · {r.phone}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Hairline-Separated Cart Items (Clean, Zero Nested Boxes) */}
           <div className="border-t border-slate-100 dark:border-zinc-800 pt-3">
@@ -946,107 +1106,174 @@ export function PosTerminalPanel({
 
           {/* Compact Discount, Delivery Fee & Kitchen Note */}
           <div className="border-t border-slate-100 dark:border-zinc-800 pt-3 space-y-2.5">
-            <div className="grid grid-cols-2 gap-2">
+            {addingToOrder ? (
               <div>
                 <label className="block text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
-                  Discount (Rs.)
+                  Add-On Kitchen Note (optional)
                 </label>
                 <input
-                  type="number"
-                  min={0}
-                  value={discount}
-                  onChange={(e) => setDiscount(Number(e.target.value) || 0)}
-                  className="input-clean py-1.5 font-mono text-xs tabular-nums"
+                  type="text"
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="Extra spicy, serve fast..."
+                  className="input-clean py-1.5 text-xs"
                 />
               </div>
-              {serviceType === 'DELIVERY' ? (
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
-                    Delivery Fee (Rs.)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={deliveryCharge}
-                    onChange={(e) => setDeliveryCharge(Number(e.target.value) || 0)}
-                    className="input-clean py-1.5 font-mono text-xs tabular-nums"
-                  />
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
+                      Discount (Rs.)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={discount}
+                      onChange={(e) => setDiscount(Number(e.target.value) || 0)}
+                      className="input-clean py-1.5 font-mono text-xs tabular-nums"
+                    />
+                  </div>
+                  {serviceType === 'DELIVERY' ? (
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
+                        Delivery Fee (Rs.)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={deliveryCharge}
+                        onChange={(e) => setDeliveryCharge(Number(e.target.value) || 0)}
+                        className="input-clean py-1.5 font-mono text-xs tabular-nums"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
+                        Kitchen Note
+                      </label>
+                      <input
+                        type="text"
+                        value={notes}
+                        onChange={(e) => setNotes(e.target.value)}
+                        placeholder="Spicy, no onion..."
+                        className="input-clean py-1.5 text-xs"
+                      />
+                    </div>
+                  )}
                 </div>
-              ) : (
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-500 dark:text-zinc-400 mb-1">
-                    Kitchen Note
-                  </label>
+
+                {serviceType === 'DELIVERY' && (
                   <input
                     type="text"
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
-                    placeholder="Spicy, no onion..."
+                    placeholder="Kitchen / rider note (optional)"
+                    aria-label="Kitchen or rider note"
                     className="input-clean py-1.5 text-xs"
                   />
-                </div>
-              )}
-            </div>
-
-            {serviceType === 'DELIVERY' && (
-              <input
-                type="text"
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder="Kitchen / rider note (optional)"
-                aria-label="Kitchen or rider note"
-                className="input-clean py-1.5 text-xs"
-              />
+                )}
+              </>
             )}
 
             <div className="surface-subtle px-3.5 py-3 space-y-1.5 text-xs">
-              <div className="flex justify-between text-slate-600 dark:text-zinc-400">
-                <span>Subtotal</span>
-                <span className="font-mono tabular-nums">Rs. {subtotal.toLocaleString()}</span>
-              </div>
-              {safeDiscount > 0 && (
-                <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
-                  <span>Discount</span>
-                  <span className="font-mono tabular-nums">
-                    -Rs. {safeDiscount.toLocaleString()}
-                  </span>
-                </div>
+              {addingToOrder ? (
+                <>
+                  <div className="flex justify-between text-slate-600 dark:text-zinc-400">
+                    <span>Existing Bill ({addingToOrder.orderNumber})</span>
+                    <span className="font-mono tabular-nums">
+                      Rs. {addingToOrder.grandTotal.toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-[#c8172c] dark:text-red-400 font-medium">
+                    <span>Adding New Items</span>
+                    <span className="font-mono tabular-nums">
+                      +Rs. {subtotal.toLocaleString()}
+                    </span>
+                  </div>
+                  <div className="flex justify-between border-t border-slate-200/80 dark:border-zinc-800 pt-2 text-base font-bold text-slate-900 dark:text-zinc-50">
+                    <span>Updated Net Total</span>
+                    <span className="font-mono tabular-nums">
+                      Rs. {(addingToOrder.grandTotal + subtotal).toLocaleString()}
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex justify-between text-slate-600 dark:text-zinc-400">
+                    <span>Subtotal</span>
+                    <span className="font-mono tabular-nums">Rs. {subtotal.toLocaleString()}</span>
+                  </div>
+                  {safeDiscount > 0 && (
+                    <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
+                      <span>Discount</span>
+                      <span className="font-mono tabular-nums">
+                        -Rs. {safeDiscount.toLocaleString()}
+                      </span>
+                    </div>
+                  )}
+                  {safeDelivery > 0 && (
+                    <div className="flex justify-between text-slate-600 dark:text-zinc-400">
+                      <span>Delivery</span>
+                      <span className="font-mono tabular-nums">
+                        Rs. {safeDelivery.toLocaleString()}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between border-t border-slate-200/80 dark:border-zinc-800 pt-2 text-base font-bold text-slate-900 dark:text-zinc-50">
+                    <span>Net Total</span>
+                    <span className="font-mono tabular-nums">Rs. {grandTotal.toLocaleString()}</span>
+                  </div>
+                </>
               )}
-              {safeDelivery > 0 && (
-                <div className="flex justify-between text-slate-600 dark:text-zinc-400">
-                  <span>Delivery</span>
-                  <span className="font-mono tabular-nums">
-                    Rs. {safeDelivery.toLocaleString()}
-                  </span>
-                </div>
-              )}
-              <div className="flex justify-between border-t border-slate-200/80 dark:border-zinc-800 pt-2 text-base font-bold text-slate-900 dark:text-zinc-50">
-                <span>Net Total</span>
-                <span className="font-mono tabular-nums">Rs. {grandTotal.toLocaleString()}</span>
-              </div>
             </div>
           </div>
 
-          {/* Separate Action Buttons: Send KOT (Save Order + Print KOT) vs Print Bill (Save Paid + Print 80mm Bill) */}
+          {/* Separate Action Buttons: Send KOT vs Print Bill (or Add Items mode) */}
           <div className="grid grid-cols-2 gap-2.5 pt-0.5">
-            <button
-              type="button"
-              disabled={!cart.length}
-              onClick={() => submitOrderWithMode('kot')}
-              className="btn-kitchen h-11 px-3 text-xs sm:text-[13px] w-full"
-            >
-              <ChefHat className="h-4 w-4" strokeWidth={1.75} />
-              <span>Send KOT</span>
-            </button>
-            <button
-              type="button"
-              disabled={!cart.length}
-              onClick={() => submitOrderWithMode('receipt')}
-              className="btn-primary h-11 px-3 text-xs sm:text-[13px] w-full"
-            >
-              <Printer className="h-4 w-4" strokeWidth={1.75} />
-              <span>Print Bill</span>
-            </button>
+            {addingToOrder ? (
+              <>
+                <button
+                  type="button"
+                  disabled={!cart.length}
+                  onClick={() => submitAddItems('kot')}
+                  className="btn-kitchen h-11 px-3 text-xs sm:text-[13px] w-full"
+                >
+                  <ChefHat className="h-4 w-4" strokeWidth={1.75} />
+                  <span>Add &amp; Print KOT</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!cart.length}
+                  onClick={() => submitAddItems('receipt')}
+                  className="btn-primary h-11 px-3 text-xs sm:text-[13px] w-full"
+                >
+                  <Printer className="h-4 w-4" strokeWidth={1.75} />
+                  <span>Add &amp; Print Bill</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={!cart.length}
+                  onClick={() => submitOrderWithMode('kot')}
+                  className="btn-kitchen h-11 px-3 text-xs sm:text-[13px] w-full"
+                >
+                  <ChefHat className="h-4 w-4" strokeWidth={1.75} />
+                  <span>Send KOT</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!cart.length}
+                  onClick={() => submitOrderWithMode('receipt')}
+                  className="btn-primary h-11 px-3 text-xs sm:text-[13px] w-full"
+                >
+                  <Printer className="h-4 w-4" strokeWidth={1.75} />
+                  <span>Print Bill</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
       </aside>
@@ -1056,7 +1283,9 @@ export function PosTerminalPanel({
         settings={settings}
         isDraft
         onClose={() => setPreviewOpen(false)}
-        onConfirmAndPrint={() => submitOrderWithMode('receipt')}
+        onConfirmAndPrint={() =>
+          addingToOrder ? submitAddItems('receipt') : submitOrderWithMode('receipt')
+        }
       />
     </div>
   );

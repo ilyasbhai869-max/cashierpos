@@ -39,6 +39,7 @@ $input = is_array($json) ? $json : $_POST;
 $kitchen = trim((string)($input['kitchen_printer_name'] ?? ''));
 $cashier = trim((string)($input['cashier_printer_name'] ?? ''));
 $autoPrint = (string)($input['auto_print_enabled'] ?? '1');
+$paperWidthMm = ((int)($input['paper_width_mm'] ?? 80) === 58) ? '58' : '80';
 
 $pdo = db();
 $upsert = $pdo->prepare(
@@ -53,10 +54,12 @@ if ($cashier !== '') {
     $upsert->execute(['cashier_printer_name', $cashier]);
 }
 $upsert->execute(['auto_print_enabled', $autoPrint === '0' ? '0' : '1']);
+$upsert->execute(['paper_width_mm', $paperWidthMm]);
 
 echo json_encode([
     'ok' => true,
     'kitchen_printer_name' => $kitchen ?: trim((string)setting('kitchen_printer_name')),
     'cashier_printer_name' => $cashier ?: trim((string)setting('cashier_printer_name')),
+    'paper_width_mm' => (int)$paperWidthMm,
     'message' => 'Unified printer saved on agha.pizza for Website, Mobile App, and Desktop POS.',
 ], JSON_UNESCAPED_UNICODE);

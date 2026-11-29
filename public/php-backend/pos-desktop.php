@@ -209,8 +209,9 @@ $aghaEnsure40Tables = static function (PDO $pdo): array {
     }
 };
 
-$aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120): array {
-    $safeLimit = max(10, min(250, $limit));
+$aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120, int $singleOrderId = 0): array {
+    $safeLimit = max(1, min(250, $limit));
+    $whereClause = $singleOrderId > 0 ? 'o.id=' . $singleOrderId : "o.status<>'Cancelled'";
     $orders = [];
     try {
         $orders = $pdo->query(
@@ -228,7 +229,7 @@ $aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120): array {
              LEFT JOIN ilayas_admins ca ON ca.id=o.cashier_id
              LEFT JOIN ilayas_riders r ON r.id=o.rider_id
              LEFT JOIN (SELECT order_id, MAX(sent_at) AS sent_at FROM ilayas_kitchen_orders GROUP BY order_id) k ON k.order_id=o.id
-             WHERE o.status<>'Cancelled'
+             WHERE {$whereClause}
              ORDER BY o.id DESC
              LIMIT {$safeLimit}"
         )->fetchAll();
@@ -242,13 +243,13 @@ $aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120): array {
                  LEFT JOIN ilayas_customers c ON c.id=o.customer_id
                  LEFT JOIN ilayas_admins w ON w.id=o.waiter_id
                  LEFT JOIN ilayas_riders r ON r.id=o.rider_id
-                 WHERE o.status<>'Cancelled'
+                 WHERE {$whereClause}
                  ORDER BY o.id DESC
                  LIMIT {$safeLimit}"
             )->fetchAll();
         } catch (Throwable $e2) {
             try {
-                $orders = $pdo->query("SELECT * FROM ilayas_orders ORDER BY id DESC LIMIT {$safeLimit}")->fetchAll();
+                $orders = $pdo->query("SELECT * FROM ilayas_orders WHERE {$whereClause} ORDER BY id DESC LIMIT {$safeLimit}")->fetchAll();
             } catch (Throwable $e3) {
                 $orders = [];
             }
@@ -675,6 +676,94 @@ if ($action === 'create_order') {
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
         $reply(['ok' => false, 'error' => 'Create order failed: ' . $e->getMessage()], 500);
+    }
+}
+
+// Append extra items to an existing order (e.g. open Dine-In table / active order add-on)
+if ($action === 'add_order_items') {
+    $orderId = (int)($input['order_id'] ?? 0);
+    $items = is_array($input['items'] ?? null) ? $input['items'] : [];
+    $extraNotes = trim((string)($input['notes'] ?? ''));
+    $paidNow = !empty($input['paid_now']);
+    $autoPrint = !empty($input['auto_print']) && !empty($input['remote_print']);
+
+    if ($orderId < 1 || !$items) {
+        $reply(['ok' => false, 'error' => 'Select a valid order and at least one item to add.'], 422);
+    }
+
+    $pdo->beginTransaction();
+    try {
+        $ordStmt = $pdo->prepare('SELECT id, order_number, status, discount, delivery_charge, payment_status, notes FROM ilayas_orders WHERE id=? LIMIT 1 FOR UPDATE');
+        $ordStmt->execute([$orderId]);
+        $ordRow = $ordStmt->fetch();
+        if (!$ordRow) {
+            $pdo->rollBack();
+            $reply(['ok' => false, 'error' => 'Order not found in database.'], 404);
+        }
+        if ((string)($ordRow['status'] ?? '') === 'Cancelled') {
+            $pdo->rollBack();
+            $reply(['ok' => false, 'error' => 'Cannot add items to a cancelled order.'], 422);
+        }
+
+        $itemIns = $pdo->prepare('INSERT INTO ilayas_order_items(order_id,product_id,item_name,size_name,quantity,unit_price,line_total,notes) VALUES(?,?,?,?,?,?,?,?)');
+        foreach ($items as $it) {
+            $qty = max(1, (int)($it['qty'] ?? $it['quantity'] ?? 1));
+            $unit = (float)($it['unit_price'] ?? $it['price'] ?? 0);
+            $itemName = (string)($it['name'] ?? $it['item_name'] ?? 'Item');
+            $sizeName = $it['size_name'] ?? $it['size'] ?? null;
+            $itemNote = (string)($it['note'] ?? $it['notes'] ?? '');
+            $itemIns->execute([
+                $orderId,
+                (int)($it['product_id'] ?? 0) ?: null,
+                $itemName,
+                $sizeName !== '' ? $sizeName : null,
+                $qty,
+                $unit,
+                $qty * $unit,
+                $itemNote,
+            ]);
+        }
+
+        $sumStmt = $pdo->prepare('SELECT COALESCE(SUM(line_total), 0) FROM ilayas_order_items WHERE order_id=?');
+        $sumStmt->execute([$orderId]);
+        $newSubtotal = (float)$sumStmt->fetchColumn();
+        $discountVal = max(0.0, (float)($ordRow['discount'] ?? 0));
+        $deliveryVal = max(0.0, (float)($ordRow['delivery_charge'] ?? 0));
+        $newGrandTotal = max(0.0, $newSubtotal - $discountVal) + $deliveryVal;
+
+        $existingNotes = trim((string)($ordRow['notes'] ?? ''));
+        $mergedNotes = $existingNotes;
+        if ($extraNotes !== '') {
+            $mergedNotes = $existingNotes !== '' ? ($existingNotes . ' | + ' . $extraNotes) : $extraNotes;
+        }
+        $mergedNotes = substr($mergedNotes, 0, 500);
+
+        if ($paidNow) {
+            $pdo->prepare("UPDATE ilayas_orders SET subtotal=?, grand_total=?, notes=?, payment_status='Paid', payment_method='Cash' WHERE id=?")
+                ->execute([$newSubtotal, $newGrandTotal, $mergedNotes, $orderId]);
+        } else {
+            $pdo->prepare('UPDATE ilayas_orders SET subtotal=?, grand_total=?, notes=? WHERE id=?')
+                ->execute([$newSubtotal, $newGrandTotal, $mergedNotes, $orderId]);
+        }
+
+        $pdo->commit();
+
+        if ($autoPrint && function_exists('agha_enqueue_order_print_jobs')) {
+            agha_enqueue_order_print_jobs($pdo, $orderId, 'kot', 0, '', '', true);
+        }
+
+        $updatedList = $aghaFetchRecentOrders($pdo, 1, $orderId);
+        $reply([
+            'ok' => true,
+            'order_id' => $orderId,
+            'order_number' => (string)$ordRow['order_number'],
+            'subtotal' => $newSubtotal,
+            'grand_total' => $newGrandTotal,
+            'order' => $updatedList[0] ?? null,
+        ]);
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        $reply(['ok' => false, 'error' => 'Add items failed: ' . $e->getMessage()], 500);
     }
 }
 

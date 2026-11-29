@@ -44,6 +44,16 @@ export type OfflineSyncItem =
       createdAt: string;
       orderId: number;
       status: OrderStatus;
+    }
+  | {
+      id: string;
+      type: 'add_order_items';
+      createdAt: string;
+      orderId: number;
+      items: CartItem[];
+      notes?: string;
+      paidNow?: boolean;
+      autoPrint?: boolean;
     };
 
 export function readOfflineSyncQueue(): OfflineSyncItem[] {
