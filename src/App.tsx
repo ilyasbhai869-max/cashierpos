@@ -44,6 +44,7 @@ import {
   StaffSession,
 } from './types/pos';
 import {
+  checkSessionApi,
   fetchBootstrapApi,
   fetchLiveOrdersApi,
   fetchMenuApi,
@@ -55,6 +56,7 @@ import {
   remoteCreateStaffApi,
   remoteNightCloseApi,
   remoteSaveProductApi,
+  remoteSetShopStatusApi,
   remoteTakePaymentApi,
   remoteToggleRiderApi,
   remoteToggleStaffApi,
@@ -342,9 +344,13 @@ export default function App() {
   const [customers, setCustomers] = useState<CustomerRecord[]>(() =>
     readPersisted('agha_pos_customers_v1', INITIAL_CUSTOMERS)
   );
-  const [riders, setRiders] = useState<RiderRecord[]>(() =>
-    readPersisted('agha_pos_riders_v1', INITIAL_RIDERS)
-  );
+  const [riders, setRiders] = useState<RiderRecord[]>(() => {
+    const saved = readPersisted<RiderRecord[]>('agha_pos_riders_v1', INITIAL_RIDERS);
+    const demoNames = new Set(['kamran rider', 'salman ali', 'zain abbas']);
+    return saved.filter(
+      (r) => !demoNames.has((r.name || '').trim().toLowerCase())
+    );
+  });
   const [printQueue, setPrintQueue] = useState<PrintQueueJob[]>(() =>
     readPersisted('agha_pos_queue_v1', INITIAL_PRINT_QUEUE)
   );
@@ -401,6 +407,8 @@ export default function App() {
   const [riderLocations, setRiderLocations] = useState<RiderLocationRecord[]>([]);
   const [staffList, setStaffList] = useState<StaffAccountRecord[]>([]);
   const [refreshingLocations, setRefreshingLocations] = useState(false);
+  const [shopIsOpen, setShopIsOpen] = useState<boolean>(true);
+  const [loginBannerError, setLoginBannerError] = useState<string | null>(null);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const mutatingOrdersRef = useRef(false);
   const seenOrderIdsRef = useRef<Set<number>>(new Set(orders.map((o) => o.id)));
@@ -487,6 +495,44 @@ export default function App() {
       window.removeEventListener('focus', onFocus);
     };
   }, [session, bridgeSettings.bridgeToken, bridgeSettings.serverUrl]);
+
+  // Poll pos-auth.php?action=session_check every 20s + on resume/focus for Manager Shop Lock
+  useEffect(() => {
+    if (!session || !bridgeSettings.serverUrl) return;
+    const isManager = /^(manager|super\s*admin|superadmin|admin)$/i.test(session.role.trim());
+    let active = true;
+
+    const verifySessionLock = async () => {
+      if (!navigator.onLine) return;
+      const res = await checkSessionApi(bridgeSettings.serverUrl, session.id, session.role);
+      if (!active) return;
+      setShopIsOpen(res.shopIsOpen);
+      if (res.accountDisabled || (res.shopClosed && !isManager)) {
+        setLoginBannerError(res.error || 'Shop is closed by Manager.');
+        setSession(null);
+      }
+    };
+
+    void verifySessionLock();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void verifySessionLock();
+      }
+    }, 20000);
+    const onResume = () => {
+      if (document.visibilityState === 'visible') {
+        void verifySessionLock();
+      }
+    };
+    window.addEventListener('focus', onResume);
+    document.addEventListener('visibilitychange', onResume);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onResume);
+      document.removeEventListener('visibilitychange', onResume);
+    };
+  }, [session, bridgeSettings.serverUrl]);
 
   // Sync printer configuration with Electron Desktop (.EXE) background poller
   useEffect(() => {
@@ -759,7 +805,11 @@ export default function App() {
       setSyncing(true);
       try {
         await flushOfflineQueue(targetUrl, targetToken);
-        const skipMenu = menuDownloadedRef.current && menu.length > 0;
+        const hasDealsInCache = menu.some(
+          (m) => m.isDeal || m.category.toLowerCase() === 'deals'
+        );
+        const skipMenu =
+          menuDownloadedRef.current && menu.length > 0 && hasDealsInCache;
         const res = await fetchBootstrapApi(targetUrl, targetToken, false, skipMenu);
         if (res.ok) {
           setIsOnline(true);
@@ -770,13 +820,14 @@ export default function App() {
             applyRemoteOrdersSnapshot(res.orders, activeMenuList);
           }
           if (res.customers) setCustomers(res.customers);
-          if (res.riders && res.riders.length > 0) setRiders(res.riders);
+          if (res.riders) setRiders(res.riders);
           if (res.riderLocations) setRiderLocations(res.riderLocations);
           if (res.staff) setStaffList(res.staff);
+          if (typeof res.shopIsOpen === 'boolean') setShopIsOpen(res.shopIsOpen);
           if (
             res.products &&
             res.products.length > 0 &&
-            (!menuDownloadedRef.current || menu.length === 0)
+            (!menuDownloadedRef.current || menu.length === 0 || !hasDealsInCache)
           ) {
             setMenu(res.products);
             warmProductImageUrls(
@@ -786,6 +837,11 @@ export default function App() {
             try {
               localStorage.setItem('agha_pos_menu_downloaded_v1', 'true');
             } catch {}
+          } else if (res.deals && res.deals.length > 0) {
+            setMenu((prev) => {
+              const nonDeals = prev.filter((p) => !p.isDeal);
+              return [...nonDeals, ...res.deals!];
+            });
           }
           if (res.printQueue) setPrintQueue(res.printQueue);
           // Only adopt server printer names if no local printers have been chosen on this PC
@@ -1027,12 +1083,13 @@ export default function App() {
       riderStatus: riderObj ? 'Assigned' : null,
       items: payload.items.map((i) => ({
         name: i.name,
-        category: menu.find((m) => m.id === i.productId)?.category || 'ITEMS',
+        category: i.isDeal ? 'Deals' : menu.find((m) => m.id === i.productId)?.category || 'ITEMS',
         sizeName: i.sizeName,
         qty: i.qty,
         unitPrice: i.unitPrice,
         lineTotal: i.unitPrice * i.qty,
         options: i.extraTopping ? 'Extra Cheese' : undefined,
+        note: i.note,
       })),
       subtotal,
       discount: payload.discount,
@@ -1146,7 +1203,7 @@ export default function App() {
 
     const addedOrderItems = payload.items.map((i) => ({
       name: i.name,
-      category: menu.find((m) => m.id === i.productId)?.category || 'ITEMS',
+      category: i.isDeal ? 'Deals' : menu.find((m) => m.id === i.productId)?.category || 'ITEMS',
       sizeName: i.sizeName,
       qty: i.qty,
       unitPrice: i.unitPrice,
@@ -1565,6 +1622,8 @@ export default function App() {
 
   const handleSaveProduct = async (payload: {
     productId?: number;
+    dealId?: number;
+    isDeal?: boolean;
     name: string;
     category: string;
     description: string;
@@ -1593,6 +1652,30 @@ export default function App() {
     };
   };
 
+  const handleToggleShopOpen = async (
+    nextOpen: boolean
+  ): Promise<{ ok: boolean; message: string }> => {
+    const res = await remoteSetShopStatusApi(
+      bridgeSettings.serverUrl,
+      bridgeSettings.bridgeToken,
+      nextOpen
+    );
+    if (res.ok) {
+      const resolved = res.shopIsOpen ?? nextOpen;
+      setShopIsOpen(resolved);
+      return {
+        ok: true,
+        message: resolved
+          ? 'Shop is now OPEN — Waiter, Cashier, and Rider apps can sign in.'
+          : 'Shop is now CLOSED — all Waiter, Cashier, and Rider apps will sign out.',
+      };
+    }
+    return {
+      ok: false,
+      message: res.error || 'Could not update shop lock status.',
+    };
+  };
+
   const refreshRiderLocations = useCallback(async () => {
     if (!bridgeSettings.serverUrl || !bridgeSettings.bridgeToken || !navigator.onLine) return;
     setRefreshingLocations(true);
@@ -1616,7 +1699,7 @@ export default function App() {
       if (document.visibilityState === 'visible' && navigator.onLine) {
         void refreshRiderLocations();
       }
-    }, 15000);
+    }, 5000);
     return () => window.clearInterval(timer);
   }, [session, activeTab, bridgeSettings.bridgeToken, refreshRiderLocations]);
 
@@ -1625,6 +1708,7 @@ export default function App() {
       <LoginPage
         defaultServerUrl={bridgeSettings.serverUrl}
         theme={theme}
+        initialError={loginBannerError}
         onSetTheme={setTheme}
         onLoginSuccess={({
           session: nextSession,
@@ -1632,6 +1716,7 @@ export default function App() {
           kitchenPrinterName,
           cashierPrinterName,
         }) => {
+          setLoginBannerError(null);
           setSession(nextSession);
           const nextSettings: PrinterBridgeSettings = {
             ...bridgeSettings,
@@ -2152,6 +2237,8 @@ export default function App() {
               serverUrl={bridgeSettings.serverUrl}
               bridgeToken={bridgeSettings.bridgeToken}
               currentRole={session.role}
+              shopIsOpen={shopIsOpen}
+              onToggleShopOpen={handleToggleShopOpen}
               onCreateStaff={handleCreateStaff}
               onToggleStaff={handleToggleStaff}
               onUploadProductImage={handleUploadProductImage}

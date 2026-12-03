@@ -44,6 +44,10 @@ export interface MenuProduct {
   categorySlug?: string;
   description?: string;
   isPizza: boolean;
+  isDeal?: boolean;
+  dealId?: number;
+  pizzaCount?: number;
+  pizzaSize?: string;
   basePrice: number;
   image?: string;
   fallbackImage?: string;
@@ -57,6 +61,8 @@ export interface CartItem {
   name: string;
   sizeName?: string;
   extraTopping?: boolean;
+  isDeal?: boolean;
+  dealId?: number;
   unitPrice: number;
   qty: number;
   note?: string;
@@ -84,12 +90,16 @@ export interface RiderLocationRecord {
   riderPhone?: string;
   orderId?: number | null;
   orderNumber?: string | null;
+  orderStatus?: string | null;
+  deliveryAddress?: string | null;
+  customerName?: string | null;
   latitude: number;
   longitude: number;
   speedKmh?: number | null;
   heading?: number | null;
+  accuracyM?: number | null;
+  batteryPct?: number | null;
   recordedAt: string;
-  isSimulated?: boolean;
 }
 
 export interface PosOrder {

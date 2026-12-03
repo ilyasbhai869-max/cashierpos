@@ -32,10 +32,19 @@ function buildHeaders(token?: string): HeadersInit {
 export interface StaffLoginResponse {
   ok: boolean;
   error?: string;
+  shopClosed?: boolean;
   user?: StaffSession;
   bridge_token?: string;
   kitchen_printer_name?: string;
   cashier_printer_name?: string;
+}
+
+export interface SessionCheckResponse {
+  ok: boolean;
+  shopClosed: boolean;
+  shopIsOpen: boolean;
+  accountDisabled?: boolean;
+  error?: string;
 }
 
 export interface BootstrapResponse {
@@ -48,6 +57,9 @@ export interface BootstrapResponse {
   staff?: StaffAccountRecord[];
   categories?: string[];
   products?: MenuProduct[];
+  deals?: MenuProduct[];
+  toppingExtraBySize?: Record<string, number>;
+  shopIsOpen?: boolean;
   printQueue?: PrintQueueJob[];
   kitchenPrinterName?: string;
   cashierPrinterName?: string;
@@ -186,11 +198,16 @@ export async function loginStaffApi(
       return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
     }
     if (!res.ok || !data.ok) {
-      return { ok: false, error: String(data.error || `Login rejected (HTTP ${res.status})`) };
+      return {
+        ok: false,
+        shopClosed: Boolean(data.shop_closed) || Number(data.shop_is_open) === 0,
+        error: String(data.error || `Login rejected (HTTP ${res.status})`),
+      };
     }
     const userObj = (data.user as Record<string, unknown>) || {};
     return {
       ok: true,
+      shopClosed: false,
       user: {
         id: Number(userObj.id || 1),
         username: String(userObj.username || username),
@@ -207,6 +224,86 @@ export async function loginStaffApi(
     return {
       ok: false,
       error: `Request failed (${msg}). Click "Test API Connection" below to inspect exact status.`,
+    };
+  }
+}
+
+export async function checkSessionApi(
+  serverUrl: string,
+  userId: number,
+  role: string
+): Promise<SessionCheckResponse> {
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-auth.php?action=session_check&user_id=${encodeURIComponent(
+    String(userId)
+  )}&role=${encodeURIComponent(role)}&_t=${Date.now()}`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
+    });
+    const { data } = await safeParseJsonResponse(res);
+    if (!data) {
+      return { ok: true, shopClosed: false, shopIsOpen: true };
+    }
+    const isClosed =
+      Boolean(data.shop_closed) ||
+      (data.shop_is_open !== undefined && Number(data.shop_is_open) === 0 && res.status === 403);
+    const isDisabled = Boolean(data.account_disabled);
+    if (res.status === 403 || !data.ok) {
+      return {
+        ok: false,
+        shopClosed: isClosed,
+        shopIsOpen: !isClosed,
+        accountDisabled: isDisabled,
+        error: String(data.error || (isClosed ? 'Shop is closed by Manager' : 'Session expired')),
+      };
+    }
+    return {
+      ok: true,
+      shopClosed: false,
+      shopIsOpen:
+        data.actual_shop_is_open !== undefined
+          ? Number(data.actual_shop_is_open) !== 0
+          : data.shop_is_open === undefined || Number(data.shop_is_open) !== 0,
+    };
+  } catch {
+    // Keep offline session alive if server is temporarily unreachable
+    return { ok: true, shopClosed: false, shopIsOpen: true };
+  }
+}
+
+export async function remoteSetShopStatusApi(
+  serverUrl: string,
+  token: string,
+  isOpen: boolean
+): Promise<{ ok: boolean; shopIsOpen?: boolean; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Missing X-Printer-Token.' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify({
+        action: 'set_shop_status',
+        shop_is_open: isOpen ? 1 : 0,
+        is_open: isOpen,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: String(data.error || `Failed (${res.status})`) };
+    }
+    return {
+      ok: true,
+      shopIsOpen: Number(data.shop_is_open ?? (isOpen ? 1 : 0)) !== 0,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error updating shop status',
     };
   }
 }
@@ -256,19 +353,26 @@ function resolveServerAssetUrl(
   return fullUrl;
 }
 
+function parseToppingMap(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const entries = Object.entries(raw as Record<string, unknown>).map(([k, v]) => [k, Number(v) || 0]);
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
 function mapApiProducts(
   rawList: unknown,
   serverUrl: string,
-  cacheBustToken?: string
+  cacheBustToken?: string,
+  globalToppings?: Record<string, number>
 ): MenuProduct[] | undefined {
   if (!Array.isArray(rawList) || rawList.length === 0) return undefined;
   return rawList.map((item) => {
     const p = item as Record<string, unknown>;
-    const resolvedImg = resolveServerAssetUrl(
-      p.image_url ?? p.image ?? '',
-      serverUrl,
-      cacheBustToken
-    );
+    const rawPrimaryImg = String(p.image_url ?? p.image ?? '').trim();
+    const cleanPrimary = rawPrimaryImg.toLowerCase().endsWith('.svg') ? '' : rawPrimaryImg;
+    const resolvedImg = cleanPrimary
+      ? resolveServerAssetUrl(cleanPrimary, serverUrl, cacheBustToken)
+      : undefined;
     const resolvedFallback = resolveServerAssetUrl(
       p.fallback_image ?? '',
       serverUrl,
@@ -280,13 +384,9 @@ function mapApiProducts(
           price: Number(s.price ?? 0),
         }))
       : undefined;
-    const toppingRaw = p.topping_extra_by_size as Record<string, unknown> | undefined;
+    const isPizza = Boolean(Number(p.is_pizza || 0));
     const toppingExtraBySize =
-      toppingRaw && typeof toppingRaw === 'object' && !Array.isArray(toppingRaw)
-        ? Object.fromEntries(
-            Object.entries(toppingRaw).map(([k, v]) => [k, Number(v) || 0])
-          )
-        : undefined;
+      parseToppingMap(p.topping_extra_by_size) || (isPizza ? globalToppings : undefined);
 
     return {
       id: Number(p.id),
@@ -294,7 +394,7 @@ function mapApiProducts(
       category: String(p.category || 'Pizza'),
       categorySlug: p.category_slug ? String(p.category_slug) : undefined,
       description: p.description ? String(p.description) : undefined,
-      isPizza: Boolean(Number(p.is_pizza || 0)),
+      isPizza,
       basePrice: Number(p.base_price || p.price || 0),
       image: resolvedImg,
       fallbackImage: resolvedFallback,
@@ -304,10 +404,56 @@ function mapApiProducts(
   });
 }
 
+function mapApiDeals(
+  rawDeals: unknown,
+  serverUrl: string,
+  cacheBustToken?: string
+): MenuProduct[] {
+  if (!Array.isArray(rawDeals) || rawDeals.length === 0) return [];
+  return rawDeals
+    .map((item) => {
+      const d = item as Record<string, unknown>;
+      const active = d.active === undefined ? true : Number(d.active) === 1;
+      if (!active) return null;
+      const dealId = Number(d.deal_id ?? d.id ?? 0);
+      if (!Number.isFinite(dealId) || dealId <= 0) return null;
+      const rawPrimaryImg = String(d.image_url ?? d.image ?? '').trim();
+      const cleanPrimary = rawPrimaryImg.toLowerCase().endsWith('.svg') ? '' : rawPrimaryImg;
+      const resolvedImg = cleanPrimary
+        ? resolveServerAssetUrl(cleanPrimary, serverUrl, cacheBustToken)
+        : undefined;
+      const name = String(d.name ?? d.title ?? '').trim();
+      if (!name) return null;
+      const desc = d.description ? String(d.description).trim() : '';
+      let pizzaCount = Number(d.pizza_count ?? 0) || 0;
+      if (pizzaCount <= 0 && /pizza/i.test(`${name} ${desc}`)) {
+        const m = `${name} ${desc}`.match(/(\d+)\s*(?:x\s*)?(?:small|medium|large|jumbo|regular|family)?\s*pizzas?/i);
+        pizzaCount = m && Number(m[1]) > 0 ? Number(m[1]) : 1;
+      }
+      return {
+        id: -(100000 + dealId),
+        dealId,
+        isDeal: true,
+        name,
+        category: 'Deals',
+        categorySlug: 'deals',
+        description: desc || undefined,
+        isPizza: false,
+        pizzaCount,
+        pizzaSize: d.pizza_size ? String(d.pizza_size) : undefined,
+        basePrice: Number(d.price ?? d.base_price ?? 0),
+        image: resolvedImg,
+      } as MenuProduct;
+    })
+    .filter((x): x is MenuProduct => Boolean(x));
+}
+
 export interface MenuRefreshResponse {
   ok: boolean;
   error?: string;
   products?: MenuProduct[];
+  deals?: MenuProduct[];
+  toppingExtraBySize?: Record<string, number>;
 }
 
 export async function fetchMenuApi(
@@ -334,9 +480,14 @@ export async function fetchMenuApi(
     if (!res.ok || !data.ok) {
       return { ok: false, error: String(data.error || `Menu refresh failed (${res.status})`) };
     }
+    const globalToppings = parseToppingMap(data.topping_extra_by_size);
+    const products = mapApiProducts(data.products, serverUrl, bust, globalToppings) || [];
+    const deals = mapApiDeals(data.deals, serverUrl, bust);
     return {
       ok: true,
-      products: mapApiProducts(data.products, serverUrl, bust) || [],
+      products: [...products, ...deals],
+      deals,
+      toppingExtraBySize: globalToppings,
     };
   } catch (err) {
     return {
@@ -571,13 +722,26 @@ export async function fetchBootstrapApi(
     ? (data.categories as Record<string, unknown>[]).map((c) => String(c.name || '')).filter(Boolean)
     : undefined;
 
-  const products = mapApiProducts(data.products, serverUrl, bust);
+  const globalToppings = parseToppingMap(data.topping_extra_by_size);
+  const mappedProducts = mapApiProducts(data.products, serverUrl, bust, globalToppings);
+  const mappedDeals = mapApiDeals(data.deals, serverUrl, bust);
+  const mergedProducts =
+    mappedProducts || mappedDeals.length > 0
+      ? [...(mappedProducts || []), ...mappedDeals]
+      : undefined;
   const printQueue = mapApiPrintQueue(data.printer_queue);
 
   const settingsObj =
     data.settings && typeof data.settings === 'object'
       ? (data.settings as Record<string, unknown>)
       : {};
+
+  const shopIsOpenVal =
+    data.shop_is_open !== undefined
+      ? Number(data.shop_is_open) !== 0
+      : settingsObj.shop_is_open !== undefined
+      ? Number(settingsObj.shop_is_open) !== 0
+      : true;
 
   const riderLocations: RiderLocationRecord[] = Array.isArray(data.rider_locations)
     ? (data.rider_locations as Record<string, unknown>[])
@@ -587,10 +751,15 @@ export async function fetchBootstrapApi(
           riderPhone: loc.rider_phone ? String(loc.rider_phone) : undefined,
           orderId: loc.order_id ? Number(loc.order_id) : null,
           orderNumber: loc.order_number ? String(loc.order_number) : null,
+          orderStatus: loc.order_status ? String(loc.order_status) : null,
+          deliveryAddress: loc.delivery_address ? String(loc.delivery_address) : null,
+          customerName: loc.customer_name ? String(loc.customer_name) : null,
           latitude: Number(loc.latitude),
           longitude: Number(loc.longitude),
           speedKmh: loc.speed_kmh !== undefined && loc.speed_kmh !== null ? Number(loc.speed_kmh) : null,
           heading: loc.heading !== undefined && loc.heading !== null ? Number(loc.heading) : null,
+          accuracyM: loc.accuracy_m !== undefined && loc.accuracy_m !== null ? Number(loc.accuracy_m) : null,
+          batteryPct: loc.battery_pct !== undefined && loc.battery_pct !== null ? Number(loc.battery_pct) : null,
           recordedAt: String(loc.recorded_at || new Date().toISOString()),
         }))
         .filter(
@@ -612,7 +781,10 @@ export async function fetchBootstrapApi(
     riderLocations,
     staff,
     categories,
-    products,
+    products: mergedProducts,
+    deals: mappedDeals,
+    toppingExtraBySize: globalToppings,
+    shopIsOpen: shopIsOpenVal,
     printQueue,
     kitchenPrinterName: String(settingsObj.kitchen_printer_name || ''),
     cashierPrinterName: String(settingsObj.cashier_printer_name || ''),
@@ -653,10 +825,15 @@ export async function fetchRiderLocationsApi(
         riderPhone: loc.rider_phone ? String(loc.rider_phone) : undefined,
         orderId: loc.order_id ? Number(loc.order_id) : null,
         orderNumber: loc.order_number ? String(loc.order_number) : null,
+        orderStatus: loc.order_status ? String(loc.order_status) : null,
+        deliveryAddress: loc.delivery_address ? String(loc.delivery_address) : null,
+        customerName: loc.customer_name ? String(loc.customer_name) : null,
         latitude: Number(loc.latitude),
         longitude: Number(loc.longitude),
         speedKmh: loc.speed_kmh !== undefined && loc.speed_kmh !== null ? Number(loc.speed_kmh) : null,
         heading: loc.heading !== undefined && loc.heading !== null ? Number(loc.heading) : null,
+        accuracyM: loc.accuracy_m !== undefined && loc.accuracy_m !== null ? Number(loc.accuracy_m) : null,
+        batteryPct: loc.battery_pct !== undefined && loc.battery_pct !== null ? Number(loc.battery_pct) : null,
         recordedAt: String(loc.recorded_at || new Date().toISOString()),
       }))
       .filter(
@@ -789,14 +966,22 @@ export async function remoteCreateOrderApi(
       notes: payload.notes,
       paid_now: payload.paidNow,
       auto_print: payload.autoPrint,
-      items: payload.items.map((i) => ({
-        product_id: i.productId,
-        name: i.name,
-        size_name: i.sizeName || null,
-        qty: i.qty,
-        unit_price: i.unitPrice,
-        note: i.extraTopping ? 'Extra Cheese' : i.note || '',
-      })),
+      items: payload.items.map((i) => {
+        const noteParts = [i.extraTopping ? 'Extra Cheese' : '', i.note || ''].filter(Boolean);
+        const noteStr = noteParts.join(' · ');
+        return {
+          is_deal: i.isDeal ? 1 : 0,
+          deal_id: i.isDeal ? (i.dealId || Math.abs(i.productId)) : null,
+          product_id: i.isDeal ? null : i.productId,
+          item_name: i.name,
+          name: i.name,
+          size_name: i.sizeName || null,
+          qty: i.qty,
+          unit_price: i.unitPrice,
+          note: noteStr,
+          notes: noteStr,
+        };
+      }),
     }),
     signal: AbortSignal.timeout(10000),
   });
@@ -835,14 +1020,22 @@ export async function remoteAddOrderItemsApi(
         notes: payload.notes || '',
         paid_now: Boolean(payload.paidNow),
         auto_print: Boolean(payload.autoPrint),
-        items: payload.items.map((i) => ({
-          product_id: i.productId,
-          name: i.name,
-          size_name: i.sizeName || null,
-          qty: i.qty,
-          unit_price: i.unitPrice,
-          note: i.extraTopping ? 'Extra Cheese' : i.note || '',
-        })),
+        items: payload.items.map((i) => {
+          const noteParts = [i.extraTopping ? 'Extra Cheese' : '', i.note || ''].filter(Boolean);
+          const noteStr = noteParts.join(' · ');
+          return {
+            is_deal: i.isDeal ? 1 : 0,
+            deal_id: i.isDeal ? (i.dealId || Math.abs(i.productId)) : null,
+            product_id: i.isDeal ? null : i.productId,
+            item_name: i.name,
+            name: i.name,
+            size_name: i.sizeName || null,
+            qty: i.qty,
+            unit_price: i.unitPrice,
+            note: noteStr,
+            notes: noteStr,
+          };
+        }),
       }),
       signal: AbortSignal.timeout(10000),
     });
@@ -1135,6 +1328,8 @@ export async function remoteSaveProductApi(
   token: string,
   payload: {
     productId?: number;
+    dealId?: number;
+    isDeal?: boolean;
     name: string;
     category: string;
     description?: string;
@@ -1143,20 +1338,33 @@ export async function remoteSaveProductApi(
     image?: string;
     sizes?: ProductSize[];
   }
-): Promise<{ ok: boolean; productId?: number; products?: MenuProduct[]; error?: string }> {
+): Promise<{
+  ok: boolean;
+  productId?: number;
+  dealId?: number;
+  products?: MenuProduct[];
+  error?: string;
+}> {
   if (!token.trim()) return { ok: false, error: 'Saved locally (offline mode)' };
   const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
+  const isDeal =
+    Boolean(payload.isDeal) ||
+    Boolean(payload.dealId) ||
+    payload.category.trim().toLowerCase() === 'deals';
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: buildHeaders(token),
       body: JSON.stringify({
-        action: 'save_product',
-        product_id: payload.productId || 0,
+        action: isDeal ? 'save_deal' : 'save_product',
+        product_id: isDeal ? 0 : payload.productId || 0,
+        deal_id: isDeal ? payload.dealId || 0 : 0,
+        is_deal: isDeal ? 1 : 0,
         name: payload.name,
         category: payload.category,
         description: payload.description || '',
         base_price: payload.basePrice,
+        price: payload.basePrice,
         is_pizza: payload.isPizza ? 1 : 0,
         image: payload.image || '',
         sizes: payload.sizes || [],
@@ -1166,10 +1374,18 @@ export async function remoteSaveProductApi(
     const { data, rawText } = await safeParseJsonResponse(res);
     if (!data) return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
     if (!res.ok || !data.ok) return { ok: false, error: String(data.error || 'Could not save item') };
+    const bust = String(Date.now());
+    const mappedProducts = mapApiProducts(data.products, serverUrl, bust) || [];
+    const mappedDeals = mapApiDeals(data.deals, serverUrl, bust);
+    const merged =
+      mappedProducts.length > 0 || mappedDeals.length > 0
+        ? [...mappedProducts, ...mappedDeals]
+        : undefined;
     return {
       ok: true,
       productId: Number(data.product_id || payload.productId || 0),
-      products: mapApiProducts(data.products, serverUrl, String(Date.now())),
+      dealId: data.deal_id ? Number(data.deal_id) : payload.dealId,
+      products: merged,
     };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Network error saving product' };

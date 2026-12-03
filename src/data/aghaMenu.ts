@@ -25,6 +25,7 @@ export const AGHA_PRODUCT_IMAGES = {
 
 export const AGHA_CATEGORIES = [
   'All',
+  'Deals',
   'Pizza',
   'Sandwich & Burger',
   'Appetizers',
@@ -189,11 +190,7 @@ export const INITIAL_CUSTOMERS: CustomerRecord[] = [
   },
 ];
 
-export const INITIAL_RIDERS: RiderRecord[] = [
-  { id: 1, name: 'Kamran Rider', phone: '0315-9920112', active: true },
-  { id: 2, name: 'Salman Ali', phone: '0301-4478219', active: true },
-  { id: 3, name: 'Zain Abbas', phone: '0333-8129044', active: true },
-];
+export const INITIAL_RIDERS: RiderRecord[] = [];
 
 export const INITIAL_ORDERS: PosOrder[] = [
   {

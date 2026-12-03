@@ -1,4 +1,4 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   Activity,
@@ -20,6 +20,7 @@ import { useCachedLogo } from '../utils/imageCache';
 interface LoginPageProps {
   defaultServerUrl: string;
   theme: 'light' | 'dark';
+  initialError?: string | null;
   onSetTheme: (next: 'light' | 'dark') => void;
   onLoginSuccess: (payload: {
     session: StaffSession;
@@ -50,6 +51,7 @@ const HIGHLIGHTS = [
 export function LoginPage({
   defaultServerUrl,
   theme,
+  initialError,
   onSetTheme,
   onLoginSuccess,
 }: LoginPageProps) {
@@ -59,8 +61,14 @@ export function LoginPage({
   const [busy, setBusy] = useState(false);
   const [testingApi, setTestingApi] = useState(false);
   const [apiTest, setApiTest] = useState<ApiTestResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(initialError || null);
   const serverUrl = defaultServerUrl || 'https://agha.pizza';
+
+  useEffect(() => {
+    if (initialError) {
+      setError(initialError);
+    }
+  }, [initialError]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();

@@ -2,10 +2,11 @@
 declare(strict_types=1);
 
 /**
- * Agha POS Desktop Login & API Health Test Endpoint
+ * Agha POS Desktop, Waiter & Rider Login + Session Lock Endpoint
  * Place at: /admin/api/pos-auth.php
- * - GET  ?action=ping : Tests PHP + MySQL db() + tables + settings (no login needed)
- * - POST              : Verifies staff login against ilayas_admins and returns bridge_token
+ * - GET  ?action=ping          : Tests PHP + MySQL db() + tables + settings + shop_is_open
+ * - GET  ?action=session_check : Checks active status + shop_is_open (returns 403 if closed for Waiter/Cashier/Rider)
+ * - POST                       : Verifies staff login against ilayas_admins and returns bridge_token
  */
 
 @ini_set('display_errors', '0');
@@ -91,13 +92,85 @@ $readSetting = static function (string $key): string {
     return '';
 };
 
+$isShopOpenFn = static function (PDO $pdo) use ($readSetting): bool {
+    try {
+        $st = $pdo->prepare("SELECT setting_value FROM ilayas_settings WHERE setting_key='shop_is_open' LIMIT 1");
+        $st->execute();
+        $val = $st->fetchColumn();
+        if ($val !== false) {
+            return trim((string)$val) !== '0';
+        }
+    } catch (Throwable $ignore) {
+    }
+    $fallback = $readSetting('shop_is_open');
+    return $fallback === '' || $fallback !== '0';
+};
+
+$isManagerOrSuperAdmin = static function (string $role): bool {
+    return in_array(strtolower(trim($role)), ['manager', 'super admin', 'superadmin', 'admin'], true);
+};
+
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET') {
+    $action = trim((string)($_GET['action'] ?? 'ping'));
     try {
         if (!function_exists('db')) {
             $aghaSend(['ok' => false, 'error' => 'db() helper not defined in bootstrap.php or db.php.'], 500);
         }
         $pdo = db();
         $pdo->query('SELECT 1');
+        $shopOpen = $isShopOpenFn($pdo);
+
+        if ($action === 'session_check') {
+            $userId = (int)($_GET['user_id'] ?? 0);
+            $roleParam = trim((string)($_GET['role'] ?? ''));
+            $effectiveRole = $roleParam;
+            $accountActive = true;
+
+            if ($userId > 0) {
+                try {
+                    $uStmt = $pdo->prepare('SELECT id, role, active FROM ilayas_admins WHERE id=? LIMIT 1');
+                    $uStmt->execute([$userId]);
+                    $uRow = $uStmt->fetch();
+                    if (!$uRow || !(int)$uRow['active']) {
+                        $accountActive = false;
+                    } elseif (!empty($uRow['role'])) {
+                        $effectiveRole = (string)$uRow['role'];
+                    }
+                } catch (Throwable $ignore) {
+                }
+            }
+
+            if (!$accountActive) {
+                $aghaSend([
+                    'ok' => false,
+                    'account_disabled' => true,
+                    'shop_closed' => false,
+                    'shop_is_open' => $shopOpen ? 1 : 0,
+                    'error' => 'Account has been disabled by Manager.',
+                ], 403);
+            }
+
+            if (!$shopOpen && !$isManagerOrSuperAdmin($effectiveRole)) {
+                $aghaSend([
+                    'ok' => false,
+                    'shop_closed' => true,
+                    'shop_is_open' => 0,
+                    'error' => 'Shop is closed by Manager.',
+                ], 403);
+            }
+
+            $aghaSend([
+                'ok' => true,
+                'shop_closed' => false,
+                'shop_is_open' => $shopOpen ? 1 : 0,
+                'actual_shop_is_open' => $shopOpen ? 1 : 0,
+                'user_id' => $userId,
+                'role' => $effectiveRole,
+                'active' => 1,
+                'server_time' => date('Y-m-d H:i:s'),
+            ]);
+        }
+
         $tablesToCheck = [
             'ilayas_admins',
             'ilayas_settings',
@@ -122,6 +195,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET') {
             'db_connected' => true,
             'tables' => $tablesStatus,
             'active_staff_count' => $adminCount,
+            'shop_is_open' => $shopOpen ? 1 : 0,
+            'shop_closed' => !$shopOpen,
             'has_bridge_token' => $readSetting('cashier_printer_bridge_token') !== '',
             'kitchen_printer_name' => $readSetting('kitchen_printer_name'),
             'cashier_printer_name' => $readSetting('cashier_printer_name'),
@@ -156,8 +231,19 @@ try {
         $aghaSend(['ok' => false, 'error' => 'Invalid username or password.'], 401);
     }
 
-    if (!in_array((string)$admin['role'], ['Cashier', 'Manager', 'Super Admin', 'Waiter', 'Rider'], true)) {
+    $roleStr = (string)$admin['role'];
+    if (!in_array($roleStr, ['Cashier', 'Manager', 'Super Admin', 'Waiter', 'Rider'], true)) {
         $aghaSend(['ok' => false, 'error' => 'This account does not have POS or App access.'], 403);
+    }
+
+    $shopOpen = $isShopOpenFn($pdo);
+    if (!$shopOpen && !$isManagerOrSuperAdmin($roleStr)) {
+        $aghaSend([
+            'ok' => false,
+            'shop_closed' => true,
+            'shop_is_open' => 0,
+            'error' => 'Shop is closed by Manager.',
+        ], 403);
     }
 
     $bridgeToken = $readSetting('cashier_printer_bridge_token');
@@ -168,7 +254,7 @@ try {
     }
 
     $riderId = null;
-    if ((string)$admin['role'] === 'Rider') {
+    if ($roleStr === 'Rider') {
         $rStmt = $pdo->prepare('SELECT id FROM ilayas_riders WHERE admin_id=? LIMIT 1');
         $rStmt->execute([(int)$admin['id']]);
         $rCol = $rStmt->fetchColumn();
@@ -180,10 +266,12 @@ try {
         'user' => [
             'id' => (int)$admin['id'],
             'username' => (string)$admin['username'],
-            'role' => (string)$admin['role'],
+            'role' => $roleStr,
             'rider_id' => $riderId,
         ],
         'bridge_token' => $bridgeToken,
+        'shop_is_open' => $shopOpen ? 1 : 0,
+        'shop_closed' => !$shopOpen,
         'kitchen_printer_name' => $readSetting('kitchen_printer_name'),
         'cashier_printer_name' => $readSetting('cashier_printer_name'),
     ]);

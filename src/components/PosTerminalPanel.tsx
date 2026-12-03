@@ -16,6 +16,7 @@ import {
   Sandwich,
   Search,
   Soup,
+  Tag,
   Trash2,
   UserCheck,
   UtensilsCrossed,
@@ -42,6 +43,7 @@ import { BillPreviewModal } from './BillPreviewModal';
 function getCategoryIcon(cat: string) {
   const c = cat.toLowerCase();
   if (c === 'all') return UtensilsCrossed;
+  if (c.includes('deal')) return Tag;
   if (c.includes('pizza')) return Pizza;
   if (c.includes('burger') || c.includes('sandwich')) return Sandwich;
   if (c.includes('fries') || c.includes('appetizer')) return Flame;
@@ -49,6 +51,19 @@ function getCategoryIcon(cat: string) {
   if (c.includes('tea') || c.includes('chai')) return Coffee;
   if (c.includes('beverage') || c.includes('drink')) return CupSoda;
   return UtensilsCrossed;
+}
+
+function getDealPizzaCount(product: MenuProduct): number {
+  const isDealLike = Boolean(product.isDeal) || product.category.toLowerCase() === 'deals';
+  if (!isDealLike) return 0;
+  if ((product.pizzaCount ?? 0) > 0) return product.pizzaCount!;
+  const text = `${product.name} ${product.description || ''}`;
+  if (!/pizza/i.test(text)) return 0;
+  const m = text.match(
+    /(\d+)\s*(?:x\s*)?(?:small|medium|large|jumbo|regular|family|pan|thin)?\s*pizzas?/i
+  );
+  if (m && Number(m[1]) > 0) return Math.min(6, Number(m[1]));
+  return 1;
 }
 
 function ProductCardImage({
@@ -232,17 +247,36 @@ export function PosTerminalPanel({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [lastKotOrder, setLastKotOrder] = useState<PosOrder | null>(null);
+  const [flavourPicker, setFlavourPicker] = useState<{
+    product: MenuProduct;
+    count: number;
+    chosen: string[];
+  } | null>(null);
   const cachedLogo = useCachedLogo();
   const paperMm = Number(settings.paperWidthMm || 80) <= 60 ? 58 : 80;
+
+  const pizzaFlavours = useMemo(() => {
+    return menu.filter(
+      (m) =>
+        m.isPizza &&
+        !m.isDeal &&
+        !/(agha\s*specialist|super\s*supremo)/i.test(m.name)
+    );
+  }, [menu]);
 
   const categoryList = useMemo(() => {
     const counts = new Map<string, number>();
     for (const item of menu) {
       counts.set(item.category, (counts.get(item.category) || 0) + 1);
     }
+    const entries = Array.from(counts.entries()).sort(([a], [b]) => {
+      if (a.toLowerCase() === 'deals') return -1;
+      if (b.toLowerCase() === 'deals') return 1;
+      return 0;
+    });
     return [
       { name: 'All', count: menu.length },
-      ...Array.from(counts.entries()).map(([name, count]) => ({ name, count })),
+      ...entries.map(([name, count]) => ({ name, count })),
     ];
   }, [menu]);
 
@@ -282,9 +316,11 @@ export function PosTerminalPanel({
     setTimeout(() => setFeedback(null), 2500);
   };
 
-  const addProductToCart = (product: MenuProduct) => {
+  const commitProductToCart = (product: MenuProduct, dealFlavourNote?: string) => {
     const sizeName = product.isPizza
       ? selectedSizes[product.id] || product.sizes?.[0]?.sizeName || 'Small'
+      : product.isDeal && product.pizzaSize
+      ? product.pizzaSize
       : undefined;
     const sizeObj = product.isPizza
       ? product.sizes?.find((s) => s.sizeName === sizeName)
@@ -295,7 +331,8 @@ export function PosTerminalPanel({
         ? product.toppingExtraBySize[sizeName] || 0
         : 0;
     const unitPrice = (sizeObj ? sizeObj.price : product.basePrice) + toppingPrice;
-    const key = `${product.id}-${sizeName || 'std'}-${hasTopping ? 'top' : 'plain'}`;
+    const noteSuffix = dealFlavourNote ? `-${dealFlavourNote}` : '';
+    const key = `${product.id}-${sizeName || 'std'}-${hasTopping ? 'top' : 'plain'}${noteSuffix}`;
 
     setCart((prev) => {
       const existing = prev.find((i) => i.key === key);
@@ -310,11 +347,28 @@ export function PosTerminalPanel({
           name: product.name,
           sizeName,
           extraTopping: hasTopping,
+          isDeal: product.isDeal,
+          dealId: product.dealId,
           unitPrice,
           qty: 1,
+          note: dealFlavourNote,
         },
       ];
     });
+  };
+
+  const addProductToCart = (product: MenuProduct) => {
+    const dealPizzaCount = getDealPizzaCount(product);
+    if (dealPizzaCount > 0 && pizzaFlavours.length > 0) {
+      const defaultFlavour = pizzaFlavours[0].name;
+      setFlavourPicker({
+        product,
+        count: dealPizzaCount,
+        chosen: Array.from({ length: dealPizzaCount }, () => defaultFlavour),
+      });
+      return;
+    }
+    commitProductToCart(product);
   };
 
   const updateCartQty = (key: string, delta: number) => {
@@ -684,9 +738,30 @@ export function PosTerminalPanel({
                         {product.name}
                       </h3>
                       {product.description && (
-                        <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-zinc-400 line-clamp-1">
-                          {product.description}
-                        </p>
+                        product.isDeal || product.category.toLowerCase() === 'deals' ? (
+                          <div className="mt-1 space-y-0.5 text-[11px] text-slate-600 dark:text-zinc-400">
+                            {product.description
+                              .split(/[,;\n]+|\s*\+\s*/u)
+                              .map((seg) => seg.trim())
+                              .filter(Boolean)
+                              .slice(0, 5)
+                              .map((seg, sIdx) => (
+                                <div key={sIdx} className="truncate">
+                                  · {seg}
+                                </div>
+                              ))}
+                            {getDealPizzaCount(product) > 0 && (
+                              <div className="pt-0.5 text-[10.5px] font-medium text-[#c8172c] dark:text-red-400">
+                                Choose {getDealPizzaCount(product)} pizza flavour
+                                {getDealPizzaCount(product) > 1 ? 's' : ''} on add
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-zinc-400 line-clamp-1">
+                            {product.description}
+                          </p>
+                        )
                       )}
 
                       {product.isPizza && product.sizes && (
@@ -1065,6 +1140,11 @@ export function PosTerminalPanel({
                           .filter(Boolean)
                           .join(' · ')}
                       </div>
+                      {item.note && (
+                        <div className="mt-0.5 text-[10.5px] font-medium text-[#c8172c] dark:text-red-400 truncate">
+                          {item.note}
+                        </div>
+                      )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       <button
@@ -1287,6 +1367,83 @@ export function PosTerminalPanel({
           addingToOrder ? submitAddItems('receipt') : submitOrderWithMode('receipt')
         }
       />
+
+      {flavourPicker && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]">
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900 dark:text-zinc-50">
+                  Select Deal Pizza Flavours
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
+                  {flavourPicker.product.name} · Choose {flavourPicker.count} pizza flavour
+                  {flavourPicker.count > 1 ? 's' : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFlavourPicker(null)}
+                aria-label="Close flavour selector"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                <X className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+            </div>
+
+            <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
+              {flavourPicker.chosen.map((selectedName, idx) => (
+                <div key={idx}>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-zinc-300 mb-1">
+                    Pizza {idx + 1} Flavour
+                  </label>
+                  <select
+                    value={selectedName}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setFlavourPicker((prev) => {
+                        if (!prev) return null;
+                        const next = [...prev.chosen];
+                        next[idx] = val;
+                        return { ...prev, chosen: next };
+                      });
+                    }}
+                    className="input-clean py-2 text-xs"
+                  >
+                    {pizzaFlavours.map((pf) => (
+                      <option key={pf.id} value={pf.name}>
+                        {pf.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-slate-100 dark:border-zinc-800 pt-3">
+              <button
+                type="button"
+                onClick={() => setFlavourPicker(null)}
+                className="btn-secondary btn-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const note = `Flavours: ${flavourPicker.chosen.join(', ')}`;
+                  commitProductToCart(flavourPicker.product, note);
+                  setFlavourPicker(null);
+                }}
+                className="btn-primary btn-md"
+              >
+                <Plus className="h-4 w-4" strokeWidth={1.75} />
+                <span>Add Deal to Bill</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

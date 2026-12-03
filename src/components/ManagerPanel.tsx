@@ -6,12 +6,14 @@ import {
   Coins,
   Eye,
   ImagePlus,
+  Lock,
   Plus,
   Printer,
   Search,
   ShieldCheck,
   Tag,
   TrendingUp,
+  Unlock,
   UserPlus,
   Users,
   Utensils,
@@ -47,6 +49,8 @@ interface ManagerPanelProps {
   ) => Promise<{ ok: boolean; imagePath?: string; imageUrl?: string; error?: string }>;
   onSaveProduct: (payload: {
     productId?: number;
+    dealId?: number;
+    isDeal?: boolean;
     name: string;
     category: string;
     description: string;
@@ -57,6 +61,8 @@ interface ManagerPanelProps {
   }) => Promise<{ ok: boolean; message: string }>;
   onPreviewBill?: (order: PosOrder) => void;
   onPrintOrder?: (order: PosOrder, kind: 'kot' | 'receipt') => void;
+  shopIsOpen?: boolean;
+  onToggleShopOpen?: (nextOpen: boolean) => Promise<{ ok: boolean; message: string }>;
 }
 
 type ManagerSubTab = 'earnings' | 'staff' | 'menu';
@@ -105,10 +111,14 @@ export function ManagerPanel({
   onSaveProduct,
   onPreviewBill,
   onPrintOrder,
+  shopIsOpen = true,
+  onToggleShopOpen,
 }: ManagerPanelProps) {
   const logoSrc = useCachedLogo();
   const [subTab, setSubTab] = useState<ManagerSubTab>('earnings');
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [shopLockBusy, setShopLockBusy] = useState(false);
+  const isManagerRole = /^(manager|super\s*admin|admin)$/i.test(currentRole.trim());
 
   // Channel earnings breakdown
   const [earningsChannelFilter, setEarningsChannelFilter] = useState<
@@ -225,8 +235,10 @@ export function ManagerPanel({
       setNotice({ ok: false, text: 'Enter deal title and a valid price (Rs.).' });
       return;
     }
+    const isDeal = dealCategory.trim().toLowerCase() === 'deals';
     setDealBusy(true);
     const res = await onSaveProduct({
+      isDeal,
       name: dealName.trim(),
       category: dealCategory.trim() || 'Deals',
       description: dealDescription.trim(),
@@ -245,10 +257,11 @@ export function ManagerPanel({
     }
   };
 
-  // Menu Price & Image Editor State
+  // Menu & Deals Price & Image Editor State
   const [menuSearch, setMenuSearch] = useState('');
   const [menuCategoryFilter, setMenuCategoryFilter] = useState('All');
   const [editedPrices, setEditedPrices] = useState<Record<number, string>>({});
+  const [editedDescriptions, setEditedDescriptions] = useState<Record<number, string>>({});
   const [editedSizes, setEditedSizes] = useState<Record<number, ProductSize[]>>({});
   const [savingProductId, setSavingProductId] = useState<number | null>(null);
   const [uploadingProductId, setUploadingProductId] = useState<number | null>(null);
@@ -266,7 +279,8 @@ export function ManagerPanel({
       const qOk =
         !q ||
         p.name.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q);
+        p.category.toLowerCase().includes(q) ||
+        (p.description && p.description.toLowerCase().includes(q));
       return catOk && qOk;
     });
   }, [menu, menuSearch, menuCategoryFilter]);
@@ -274,15 +288,18 @@ export function ManagerPanel({
   const handleSaveProductEdits = async (product: MenuProduct) => {
     setSavingProductId(product.id);
     const nextBase = Number(editedPrices[product.id] ?? product.basePrice) || product.basePrice;
+    const nextDesc = editedDescriptions[product.id] ?? (product.description || '');
     const nextSizes = product.isPizza
       ? editedSizes[product.id] ?? product.sizes
       : undefined;
 
     const res = await onSaveProduct({
-      productId: product.id,
+      productId: product.isDeal ? undefined : product.id,
+      dealId: product.isDeal ? (product.dealId || Math.abs(product.id)) : undefined,
+      isDeal: Boolean(product.isDeal),
       name: product.name,
       category: product.category,
-      description: product.description || '',
+      description: nextDesc,
       basePrice: product.isPizza && nextSizes?.length ? nextSizes[0].price : nextBase,
       isPizza: product.isPizza,
       sizes: nextSizes,
@@ -304,10 +321,12 @@ export function ManagerPanel({
       const savedImg = up.ok && (up.imagePath || up.imageUrl) ? up.imagePath || up.imageUrl : dataUrl;
 
       const saveRes = await onSaveProduct({
-        productId: product.id,
+        productId: product.isDeal ? undefined : product.id,
+        dealId: product.isDeal ? (product.dealId || Math.abs(product.id)) : undefined,
+        isDeal: Boolean(product.isDeal),
         name: product.name,
         category: product.category,
-        description: product.description || '',
+        description: editedDescriptions[product.id] ?? (product.description || ''),
         basePrice: Number(editedPrices[product.id] ?? product.basePrice) || product.basePrice,
         isPizza: product.isPizza,
         image: savedImg,
@@ -364,6 +383,68 @@ export function ManagerPanel({
           })}
         </div>
       </div>
+
+      {onToggleShopOpen && (
+        <section
+          className={`surface-card p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4 border ${
+            shopIsOpen
+              ? 'border-emerald-200/80 dark:border-emerald-900/60'
+              : 'border-red-300 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30'
+          }`}
+        >
+          <div className="flex items-start gap-3 min-w-0">
+            <span
+              className={`mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${
+                shopIsOpen
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-[#c8172c] text-white'
+              }`}
+            >
+              {shopIsOpen ? (
+                <Unlock className="h-4 w-4" strokeWidth={1.75} />
+              ) : (
+                <Lock className="h-4 w-4" strokeWidth={1.75} />
+              )}
+            </span>
+            <div className="min-w-0">
+              <div className="font-display text-sm font-bold text-slate-900 dark:text-zinc-50">
+                Shop Shift Lock: {shopIsOpen ? 'OPEN (Staff Apps Active)' : 'CLOSED BY MANAGER'}
+              </div>
+              <p className="mt-0.5 text-xs text-slate-600 dark:text-zinc-400">
+                {shopIsOpen
+                  ? 'Waiter, Cashier POS, and Rider logins are active. Close shop at night to sign out all staff terminals automatically.'
+                  : 'All Waiter, Cashier, and Rider terminals are locked and signed out within 20 seconds until Manager reopens the shop.'}
+              </p>
+            </div>
+          </div>
+
+          {isManagerRole && (
+            <button
+              type="button"
+              disabled={shopLockBusy}
+              onClick={async () => {
+                setShopLockBusy(true);
+                const res = await onToggleShopOpen(!shopIsOpen);
+                setShopLockBusy(false);
+                setNotice({ ok: res.ok, text: res.message });
+              }}
+              className={`btn-md shrink-0 ${shopIsOpen ? 'btn-primary' : 'btn-success'}`}
+            >
+              {shopIsOpen ? (
+                <>
+                  <Lock className="h-4 w-4" strokeWidth={1.75} />
+                  <span>{shopLockBusy ? 'Closing...' : 'Close Shop (Lock Staff)'}</span>
+                </>
+              ) : (
+                <>
+                  <Unlock className="h-4 w-4" strokeWidth={1.75} />
+                  <span>{shopLockBusy ? 'Opening...' : 'Open Shop (Allow Staff)'}</span>
+                </>
+              )}
+            </button>
+          )}
+        </section>
+      )}
 
       {notice && (
         <div
@@ -854,7 +935,7 @@ export function ManagerPanel({
                 Create New Deal or Menu Item
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
-                Publishes directly to <span className="font-mono">ilayas_products</span> so POS Billing, Waiter Mobile App, and Website show it right away.
+                Publishes Deals to <span className="font-mono">ilayas_deals</span> and Menu Items to <span className="font-mono">ilayas_products</span> so Website, POS Billing, and Waiter App show them right away.
               </p>
             </div>
 
@@ -1071,21 +1152,39 @@ export function ManagerPanel({
                           ))}
                         </div>
                       ) : (
-                        <label className="block text-[11px] text-slate-600 dark:text-zinc-400">
-                          <span>Price (Rs.)</span>
-                          <input
-                            type="number"
-                            min={0}
-                            value={currentPrice}
-                            onChange={(e) =>
-                              setEditedPrices((prev) => ({
-                                ...prev,
-                                [product.id]: e.target.value,
-                              }))
-                            }
-                            className="input-clean mt-0.5 py-1 font-mono text-xs tabular-nums"
-                          />
-                        </label>
+                        <div className="space-y-2">
+                          <label className="block text-[11px] text-slate-600 dark:text-zinc-400">
+                            <span>Price (Rs.)</span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={currentPrice}
+                              onChange={(e) =>
+                                setEditedPrices((prev) => ({
+                                  ...prev,
+                                  [product.id]: e.target.value,
+                                }))
+                              }
+                              className="input-clean mt-0.5 py-1 font-mono text-xs tabular-nums"
+                            />
+                          </label>
+                          {product.isDeal && (
+                            <label className="block text-[11px] text-slate-600 dark:text-zinc-400">
+                              <span>Deal Includes</span>
+                              <input
+                                type="text"
+                                value={editedDescriptions[product.id] ?? (product.description || '')}
+                                onChange={(e) =>
+                                  setEditedDescriptions((prev) => ({
+                                    ...prev,
+                                    [product.id]: e.target.value,
+                                  }))
+                                }
+                                className="input-clean mt-0.5 py-1 text-xs"
+                              />
+                            </label>
+                          )}
+                        </div>
                       )}
 
                       <div className="flex justify-end pt-1">

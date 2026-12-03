@@ -86,7 +86,100 @@ $aghaDetectOrigin = static function (): string {
     return ($isHttps ? 'https' : 'http') . '://' . $host;
 };
 
-$aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin): array {
+$aghaIsShopOpen = static function (PDO $pdo): bool {
+    try {
+        $st = $pdo->prepare("SELECT setting_value FROM ilayas_settings WHERE setting_key='shop_is_open' LIMIT 1");
+        $st->execute();
+        $val = $st->fetchColumn();
+        if ($val !== false) {
+            return trim((string)$val) !== '0';
+        }
+    } catch (Throwable $ignore) {
+    }
+    if (function_exists('setting')) {
+        $v = trim((string)setting('shop_is_open'));
+        if ($v !== '') return $v !== '0';
+    }
+    return true;
+};
+
+$aghaLoadToppings = static function (PDO $pdo): array {
+    $toppingBySize = [];
+    try {
+        foreach ($pdo->query("SELECT size_name, price FROM ilayas_product_toppings WHERE active=1 ORDER BY id") as $tp) {
+            $toppingBySize[(string)$tp['size_name']] = (float)$tp['price'];
+        }
+    } catch (Throwable $e) {
+    }
+    return $toppingBySize;
+};
+
+$aghaLoadDeals = static function (PDO $pdo) use ($aghaDetectOrigin): array {
+    $deals = [];
+    try {
+        try {
+            $rawDeals = $pdo->query("SELECT * FROM ilayas_deals WHERE active=1 ORDER BY COALESCE(sort_order, 999), id")->fetchAll();
+        } catch (Throwable $e1) {
+            $rawDeals = $pdo->query("SELECT * FROM ilayas_deals WHERE active=1 ORDER BY id")->fetchAll();
+        }
+        $origin = $aghaDetectOrigin();
+        foreach ($rawDeals as $rd) {
+            $did = (int)($rd['id'] ?? 0);
+            if ($did <= 0) continue;
+            $name = trim((string)($rd['name'] ?? $rd['title'] ?? ''));
+            if ($name === '') continue;
+            $desc = trim((string)($rd['description'] ?? $rd['items'] ?? ''));
+            $price = (float)($rd['price'] ?? $rd['base_price'] ?? 0);
+
+            $rawImg = '';
+            if (function_exists('menu_deal_image')) {
+                $rawImg = trim((string)menu_deal_image($rd['image'] ?? null, (int)($rd['sort_order'] ?? 0), $name));
+            }
+            if ($rawImg === '') {
+                $rawImg = trim((string)($rd['image_url'] ?? $rd['image'] ?? ''));
+            }
+            if (strtolower(substr($rawImg, -4)) === '.svg') {
+                $rawImg = '';
+            }
+            if ($rawImg !== '' && !preg_match('#^(https?:)?//#i', $rawImg) && strpos($rawImg, 'data:') !== 0) {
+                $rawImg = $origin . '/' . ltrim($rawImg, '/');
+            }
+
+            $pizzaCount = (int)($rd['pizza_count'] ?? 0);
+            if ($pizzaCount <= 0 && function_exists('deal_pizza_count')) {
+                $pizzaCount = (int)deal_pizza_count($desc);
+            }
+            if ($pizzaCount <= 0 && preg_match('/(\d+)\s*(?:x\s*)?(?:small|medium|large|jumbo|regular|family|pan|thin)?\s*pizzas?\b/i', $name . ' ' . $desc, $pm)) {
+                $pizzaCount = (int)$pm[1];
+            } elseif ($pizzaCount <= 0 && stripos($name . ' ' . $desc, 'pizza') !== false) {
+                $pizzaCount = 1;
+            }
+
+            $deals[] = [
+                'id' => $did,
+                'deal_id' => $did,
+                'is_deal' => 1,
+                'name' => $name,
+                'title' => $name,
+                'category' => 'Deals',
+                'description' => $desc,
+                'price' => $price,
+                'base_price' => $price,
+                'pizza_count' => $pizzaCount,
+                'pizza_size' => trim((string)($rd['pizza_size'] ?? '')),
+                'sort_order' => (int)($rd['sort_order'] ?? 0),
+                'active' => (int)($rd['active'] ?? 1),
+                'image' => $rawImg !== '' ? $rawImg : null,
+                'image_url' => $rawImg !== '' ? $rawImg : null,
+            ];
+        }
+    } catch (Throwable $e) {
+        return [];
+    }
+    return $deals;
+};
+
+$aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin, $aghaLoadToppings): array {
     $sizesByProduct = [];
     try {
         foreach ($pdo->query("SELECT product_id, size_name, price FROM ilayas_product_sizes ORDER BY price") as $sz) {
@@ -98,13 +191,7 @@ $aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin): arra
     } catch (Throwable $e) {
     }
 
-    $toppingBySize = [];
-    try {
-        foreach ($pdo->query("SELECT size_name, price FROM ilayas_product_toppings WHERE active=1 ORDER BY id") as $tp) {
-            $toppingBySize[(string)$tp['size_name']] = (float)$tp['price'];
-        }
-    } catch (Throwable $e) {
-    }
+    $toppingBySize = $aghaLoadToppings($pdo);
 
     $catsById = [];
     try {
@@ -141,7 +228,10 @@ $aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin): arra
                 $rawImg = trim((string)menu_product_image($rp['image'] ?? null, (string)($rp['name'] ?? '')));
             }
             if ($rawImg === '') {
-                $rawImg = trim((string)($rp['image'] ?? $rp['image_url'] ?? ''));
+                $rawImg = trim((string)($rp['image_url'] ?? $rp['image'] ?? ''));
+            }
+            if (strtolower(substr($rawImg, -4)) === '.svg') {
+                $rawImg = '';
             }
             if ($rawImg !== '' && !preg_match('#^(https?:)?//#i', $rawImg) && strpos($rawImg, 'data:') !== 0) {
                 $rawImg = $origin . '/' . ltrim($rawImg, '/');
@@ -163,7 +253,8 @@ $aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin): arra
                 'description' => $desc,
                 'is_pizza' => $isPizza ? 1 : 0,
                 'base_price' => (float)($rp['base_price'] ?? $rp['price'] ?? 0),
-                'image_url' => $rawImg !== '' ? $rawImg : $fallbackUrl,
+                'image' => $rawImg !== '' ? $rawImg : null,
+                'image_url' => $rawImg !== '' ? $rawImg : null,
                 'fallback_image' => $fallbackUrl,
                 'sizes' => $sizesByProduct[$pid] ?? [],
                 'topping_extra_by_size' => $isPizza ? $toppingBySize : (object)[],
@@ -262,7 +353,7 @@ $aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120, int $singl
         if ($ids) {
             $marks = implode(',', array_fill(0, count($ids), '?'));
             try {
-                $itemStmt = $pdo->prepare("SELECT i.order_id,i.item_name,i.size_name,i.quantity,i.unit_price,i.line_total,i.notes,COALESCE(cat.name,'ITEMS') AS category_name FROM ilayas_order_items i LEFT JOIN ilayas_products p ON p.id=i.product_id LEFT JOIN ilayas_categories cat ON cat.id=p.category_id WHERE i.order_id IN ($marks) ORDER BY i.id");
+                $itemStmt = $pdo->prepare("SELECT i.order_id,i.product_id,i.item_name,i.size_name,i.quantity,i.unit_price,i.line_total,i.notes,COALESCE(cat.name, CASE WHEN i.product_id IS NULL THEN 'Deals' ELSE 'ITEMS' END) AS category_name FROM ilayas_order_items i LEFT JOIN ilayas_products p ON p.id=i.product_id LEFT JOIN ilayas_categories cat ON cat.id=p.category_id WHERE i.order_id IN ($marks) ORDER BY i.id");
                 $itemStmt->execute($ids);
                 foreach ($itemStmt->fetchAll() as $it) {
                     $byOrder[(int)$it['order_id']][] = $it;
@@ -347,11 +438,41 @@ if ($action === 'tables') {
     ]);
 }
 
+if ($action === 'shop_status') {
+    $isOpen = $aghaIsShopOpen($pdo);
+    $reply([
+        'ok' => true,
+        'shop_is_open' => $isOpen ? 1 : 0,
+        'shop_closed' => !$isOpen,
+    ]);
+}
+
+if ($action === 'set_shop_status') {
+    $rawOpen = $input['shop_is_open'] ?? $input['is_open'] ?? null;
+    if ($rawOpen === null) {
+        $reply(['ok' => false, 'error' => 'Specify shop_is_open (1 or 0).'], 422);
+    }
+    $boolParsed = filter_var($rawOpen, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+    $isOpen = $boolParsed !== null ? $boolParsed : ((int)$rawOpen === 1);
+    $nextVal = $isOpen ? '1' : '0';
+    $pdo->prepare("INSERT INTO ilayas_settings(setting_key, setting_value) VALUES('shop_is_open', ?) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)")
+        ->execute([$nextVal]);
+    $reply([
+        'ok' => true,
+        'shop_is_open' => (int)$nextVal,
+        'shop_closed' => $nextVal === '0',
+    ]);
+}
+
 if ($action === 'menu') {
+    $shopOpen = $aghaIsShopOpen($pdo);
     $reply([
         'ok' => true,
         'products' => $aghaLoadMenuProducts($pdo),
+        'deals' => $aghaLoadDeals($pdo),
+        'topping_extra_by_size' => $aghaLoadToppings($pdo),
         'tables' => $aghaEnsure40Tables($pdo),
+        'shop_is_open' => $shopOpen ? 1 : 0,
         'synced_at' => date('Y-m-d H:i:s'),
     ]);
 }
@@ -401,12 +522,15 @@ if ($action === 'bootstrap') {
     }
     $categories = [];
     $products = [];
+    $deals = [];
+    $toppingBySize = $aghaLoadToppings($pdo);
     if (!$skipMenu) {
         try {
             $categories = $pdo->query("SELECT id,name,slug FROM ilayas_categories WHERE active=1 ORDER BY sort_order,name")->fetchAll();
         } catch (Throwable $e) {
         }
         $products = $aghaLoadMenuProducts($pdo);
+        $deals = $aghaLoadDeals($pdo);
     }
     $tables = $aghaEnsure40Tables($pdo);
     $queue = [];
@@ -416,9 +540,14 @@ if ($action === 'bootstrap') {
     }
     $riderLocations = [];
     try {
-        $riderLocations = $pdo->query("SELECT l.rider_id,l.order_id,l.latitude,l.longitude,l.recorded_at,r.display_name AS rider_name,o.order_number FROM ilayas_rider_locations l INNER JOIN (SELECT rider_id, MAX(recorded_at) AS max_ts FROM ilayas_rider_locations GROUP BY rider_id) latest ON latest.rider_id=l.rider_id AND latest.max_ts=l.recorded_at LEFT JOIN ilayas_riders r ON r.id=l.rider_id LEFT JOIN ilayas_orders o ON o.id=l.order_id ORDER BY l.recorded_at DESC LIMIT 50")->fetchAll();
+        $riderLocations = $pdo->query("SELECT l.rider_id,l.order_id,l.latitude,l.longitude,l.speed_kmh,l.heading,l.accuracy_m,l.battery_pct,l.recorded_at,r.display_name AS rider_name,COALESCE(r.phone,'') AS rider_phone,o.order_number,o.status AS order_status,o.delivery_address,c.name AS customer_name FROM ilayas_rider_locations l INNER JOIN (SELECT rider_id, MAX(recorded_at) AS max_ts FROM ilayas_rider_locations GROUP BY rider_id) latest ON latest.rider_id=l.rider_id AND latest.max_ts=l.recorded_at INNER JOIN ilayas_riders r ON r.id=l.rider_id AND r.active=1 LEFT JOIN ilayas_orders o ON o.id=l.order_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id ORDER BY l.recorded_at DESC LIMIT 50")->fetchAll();
     } catch (Throwable $e) {
+        try {
+            $riderLocations = $pdo->query("SELECT l.rider_id,l.order_id,l.latitude,l.longitude,l.recorded_at,r.display_name AS rider_name,o.order_number FROM ilayas_rider_locations l INNER JOIN (SELECT rider_id, MAX(recorded_at) AS max_ts FROM ilayas_rider_locations GROUP BY rider_id) latest ON latest.rider_id=l.rider_id AND latest.max_ts=l.recorded_at INNER JOIN ilayas_riders r ON r.id=l.rider_id AND r.active=1 LEFT JOIN ilayas_orders o ON o.id=l.order_id ORDER BY l.recorded_at DESC LIMIT 50")->fetchAll();
+        } catch (Throwable $e2) {
+        }
     }
+    $shopOpen = $aghaIsShopOpen($pdo);
 
     $reply([
         'ok' => true,
@@ -430,10 +559,15 @@ if ($action === 'bootstrap') {
         'categories' => $categories,
         'tables' => $tables,
         'products' => $products,
+        'deals' => $deals,
+        'topping_extra_by_size' => $toppingBySize,
         'printer_queue' => $queue,
+        'shop_is_open' => $shopOpen ? 1 : 0,
+        'shop_closed' => !$shopOpen,
         'settings' => [
             'kitchen_printer_name' => function_exists('setting') ? trim((string)setting('kitchen_printer_name')) : '',
             'cashier_printer_name' => function_exists('setting') ? trim((string)setting('cashier_printer_name')) : '',
+            'shop_is_open' => $shopOpen ? 1 : 0,
         ],
     ]);
 }
@@ -626,23 +760,42 @@ if ($action === 'create_order') {
         } catch (Throwable $ignore) {
         }
 
-        $itemIns = $pdo->prepare("INSERT INTO ilayas_order_items(order_id,product_id,item_name,size_name,quantity,unit_price,line_total,notes) VALUES(?,?,?,?,?,?,?,?)");
+        $hasItemIsDeal = false;
+        $hasItemDealId = false;
+        try {
+            $itemCols = $pdo->query("SHOW COLUMNS FROM ilayas_order_items")->fetchAll(PDO::FETCH_COLUMN);
+            $hasItemIsDeal = in_array('is_deal', $itemCols, true);
+            $hasItemDealId = in_array('deal_id', $itemCols, true);
+        } catch (Throwable $ignore) {
+        }
+
+        $extraItemColsSql = ($hasItemIsDeal ? ',is_deal' : '') . ($hasItemDealId ? ',deal_id' : '');
+        $extraItemValsSql = ($hasItemIsDeal ? ',?' : '') . ($hasItemDealId ? ',?' : '');
+        $itemIns = $pdo->prepare("INSERT INTO ilayas_order_items(order_id,product_id,item_name,size_name,quantity,unit_price,line_total,notes{$extraItemColsSql}) VALUES(?,?,?,?,?,?,?,?{$extraItemValsSql})");
         foreach ($items as $it) {
             $qty = max(1, (int)($it['qty'] ?? $it['quantity'] ?? 1));
             $unit = (float)($it['unit_price'] ?? $it['price'] ?? 0);
-            $itemName = (string)($it['name'] ?? $it['item_name'] ?? 'Item');
+            $itemName = (string)($it['item_name'] ?? $it['name'] ?? 'Item');
             $sizeName = $it['size_name'] ?? $it['size'] ?? null;
             $itemNote = (string)($it['note'] ?? $it['notes'] ?? '');
-            $itemIns->execute([
+            $isDealItem = !empty($it['is_deal']) ? 1 : 0;
+            $dealIdVal = (int)($it['deal_id'] ?? 0) ?: null;
+            // Never write deal IDs into product_id to prevent ilayas_products FK / ID collisions
+            $productIdVal = $isDealItem ? null : ((int)($it['product_id'] ?? 0) ?: null);
+
+            $rowParams = [
                 $orderId,
-                (int)($it['product_id'] ?? 0) ?: null,
+                $productIdVal,
                 $itemName,
-                $sizeName !== '' ? $sizeName : null,
+                ($sizeName !== null && $sizeName !== '') ? $sizeName : null,
                 $qty,
                 $unit,
                 $qty * $unit,
                 $itemNote,
-            ]);
+            ];
+            if ($hasItemIsDeal) $rowParams[] = $isDealItem;
+            if ($hasItemDealId) $rowParams[] = $dealIdVal;
+            $itemIns->execute($rowParams);
         }
 
         try {
@@ -705,23 +858,41 @@ if ($action === 'add_order_items') {
             $reply(['ok' => false, 'error' => 'Cannot add items to a cancelled order.'], 422);
         }
 
-        $itemIns = $pdo->prepare('INSERT INTO ilayas_order_items(order_id,product_id,item_name,size_name,quantity,unit_price,line_total,notes) VALUES(?,?,?,?,?,?,?,?)');
+        $hasAddIsDeal = false;
+        $hasAddDealId = false;
+        try {
+            $itemCols = $pdo->query("SHOW COLUMNS FROM ilayas_order_items")->fetchAll(PDO::FETCH_COLUMN);
+            $hasAddIsDeal = in_array('is_deal', $itemCols, true);
+            $hasAddDealId = in_array('deal_id', $itemCols, true);
+        } catch (Throwable $ignore) {
+        }
+
+        $extraAddColsSql = ($hasAddIsDeal ? ',is_deal' : '') . ($hasAddDealId ? ',deal_id' : '');
+        $extraAddValsSql = ($hasAddIsDeal ? ',?' : '') . ($hasAddDealId ? ',?' : '');
+        $itemIns = $pdo->prepare("INSERT INTO ilayas_order_items(order_id,product_id,item_name,size_name,quantity,unit_price,line_total,notes{$extraAddColsSql}) VALUES(?,?,?,?,?,?,?,?{$extraAddValsSql})");
         foreach ($items as $it) {
             $qty = max(1, (int)($it['qty'] ?? $it['quantity'] ?? 1));
             $unit = (float)($it['unit_price'] ?? $it['price'] ?? 0);
-            $itemName = (string)($it['name'] ?? $it['item_name'] ?? 'Item');
+            $itemName = (string)($it['item_name'] ?? $it['name'] ?? 'Item');
             $sizeName = $it['size_name'] ?? $it['size'] ?? null;
             $itemNote = (string)($it['note'] ?? $it['notes'] ?? '');
-            $itemIns->execute([
+            $isDealItem = !empty($it['is_deal']) ? 1 : 0;
+            $dealIdVal = (int)($it['deal_id'] ?? 0) ?: null;
+            $productIdVal = $isDealItem ? null : ((int)($it['product_id'] ?? 0) ?: null);
+
+            $rowParams = [
                 $orderId,
-                (int)($it['product_id'] ?? 0) ?: null,
+                $productIdVal,
                 $itemName,
-                $sizeName !== '' ? $sizeName : null,
+                ($sizeName !== null && $sizeName !== '') ? $sizeName : null,
                 $qty,
                 $unit,
                 $qty * $unit,
                 $itemNote,
-            ]);
+            ];
+            if ($hasAddIsDeal) $rowParams[] = $isDealItem;
+            if ($hasAddDealId) $rowParams[] = $dealIdVal;
+            $itemIns->execute($rowParams);
         }
 
         $sumStmt = $pdo->prepare('SELECT COALESCE(SUM(line_total), 0) FROM ilayas_order_items WHERE order_id=?');
@@ -901,19 +1072,51 @@ if ($action === 'upload_product_image') {
     $reply(['ok' => true, 'image_path' => $relPath, 'image_url' => $fullUrl]);
 }
 
-// Manager: Edit Price / Picture / Description OR Create New Deal
-if ($action === 'save_product') {
+// Manager: Edit Price / Picture / Description OR Create New Deal (syncs ilayas_deals when Deal, ilayas_products otherwise)
+if ($action === 'save_deal' || $action === 'save_product') {
+    $isDealSave = $action === 'save_deal'
+        || !empty($input['is_deal'])
+        || (int)($input['deal_id'] ?? 0) > 0
+        || strcasecmp(trim((string)($input['category'] ?? '')), 'Deals') === 0;
+    $dealId = max(0, (int)($input['deal_id'] ?? ($isDealSave ? ($input['product_id'] ?? 0) : 0)));
     $productId = (int)($input['product_id'] ?? 0);
     $name = trim((string)($input['name'] ?? ''));
     $categoryName = trim((string)($input['category'] ?? 'Deals')) ?: 'Deals';
     $description = trim((string)($input['description'] ?? ''));
-    $basePrice = max(0.0, (float)($input['base_price'] ?? 0));
+    $basePrice = max(0.0, (float)($input['base_price'] ?? $input['price'] ?? 0));
     $isPizza = !empty($input['is_pizza']) ? 1 : 0;
     $imagePath = trim((string)($input['image'] ?? ''));
+    $active = isset($input['active']) ? ((int)$input['active'] === 1 ? 1 : 0) : 1;
     $sizes = is_array($input['sizes'] ?? null) ? $input['sizes'] : [];
 
     if ($name === '') {
         $reply(['ok' => false, 'error' => 'Product or deal name is required.'], 422);
+    }
+
+    if ($isDealSave) {
+        try {
+            if ($dealId > 0) {
+                if ($imagePath !== '') {
+                    $pdo->prepare('UPDATE ilayas_deals SET name=?,description=?,price=?,active=?,image=? WHERE id=?')
+                        ->execute([$name, $description !== '' ? $description : $name, $basePrice, $active, $imagePath, $dealId]);
+                } else {
+                    $pdo->prepare('UPDATE ilayas_deals SET name=?,description=?,price=?,active=? WHERE id=?')
+                        ->execute([$name, $description !== '' ? $description : $name, $basePrice, $active, $dealId]);
+                }
+            } else {
+                $pdo->prepare('INSERT INTO ilayas_deals(name,description,price,active,image) VALUES(?,?,?,?,?)')
+                    ->execute([$name, $description !== '' ? $description : $name, $basePrice, $active, $imagePath !== '' ? $imagePath : null]);
+                $dealId = (int)$pdo->lastInsertId();
+            }
+            $reply([
+                'ok' => true,
+                'deal_id' => $dealId,
+                'products' => $aghaLoadMenuProducts($pdo),
+                'deals' => $aghaLoadDeals($pdo),
+            ]);
+        } catch (Throwable $e) {
+            $reply(['ok' => false, 'error' => 'Could not save deal: ' . $e->getMessage()], 500);
+        }
     }
 
     $pdo->beginTransaction();
@@ -961,12 +1164,44 @@ if ($action === 'save_product') {
             'ok' => true,
             'product_id' => $productId,
             'products' => $aghaLoadMenuProducts($pdo),
+            'deals' => $aghaLoadDeals($pdo),
         ]);
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
         $reply(['ok' => false, 'error' => 'Could not save product/deal: ' . $e->getMessage()], 500);
     }
 }
+
+$aghaEnsureRiderLocationSchema = static function (PDO $pdo): void {
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS ilayas_rider_locations (
+            rider_id INT NOT NULL,
+            order_id INT NOT NULL DEFAULT 0,
+            latitude DECIMAL(10,7) NOT NULL,
+            longitude DECIMAL(10,7) NOT NULL,
+            speed_kmh DECIMAL(6,2) NULL,
+            heading DECIMAL(6,2) NULL,
+            accuracy_m DECIMAL(7,2) NULL,
+            battery_pct TINYINT UNSIGNED NULL,
+            recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (rider_id, order_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+        $cols = $pdo->query("SHOW COLUMNS FROM ilayas_rider_locations")->fetchAll(PDO::FETCH_COLUMN);
+        if (!in_array('speed_kmh', $cols, true)) {
+            $pdo->exec("ALTER TABLE ilayas_rider_locations ADD COLUMN speed_kmh DECIMAL(6,2) NULL");
+        }
+        if (!in_array('heading', $cols, true)) {
+            $pdo->exec("ALTER TABLE ilayas_rider_locations ADD COLUMN heading DECIMAL(6,2) NULL");
+        }
+        if (!in_array('accuracy_m', $cols, true)) {
+            $pdo->exec("ALTER TABLE ilayas_rider_locations ADD COLUMN accuracy_m DECIMAL(7,2) NULL");
+        }
+        if (!in_array('battery_pct', $cols, true)) {
+            $pdo->exec("ALTER TABLE ilayas_rider_locations ADD COLUMN battery_pct TINYINT UNSIGNED NULL");
+        }
+    } catch (Throwable $ignore) {
+    }
+};
 
 // Rider App Endpoints
 if ($action === 'rider_orders') {
@@ -1008,10 +1243,14 @@ if ($action === 'rider_update_status') {
 if ($action === 'rider_locations') {
     $rows = [];
     try {
-        $rows = $pdo->query("SELECT l.rider_id,l.order_id,l.latitude,l.longitude,l.recorded_at,r.display_name AS rider_name,o.order_number FROM ilayas_rider_locations l INNER JOIN (SELECT rider_id, MAX(recorded_at) AS max_ts FROM ilayas_rider_locations GROUP BY rider_id) latest ON latest.rider_id=l.rider_id AND latest.max_ts=l.recorded_at LEFT JOIN ilayas_riders r ON r.id=l.rider_id LEFT JOIN ilayas_orders o ON o.id=l.order_id ORDER BY l.recorded_at DESC LIMIT 50")->fetchAll();
+        $rows = $pdo->query("SELECT l.rider_id,l.order_id,l.latitude,l.longitude,l.speed_kmh,l.heading,l.accuracy_m,l.battery_pct,l.recorded_at,r.display_name AS rider_name,COALESCE(r.phone,'') AS rider_phone,o.order_number,o.status AS order_status,o.delivery_address,c.name AS customer_name FROM ilayas_rider_locations l INNER JOIN (SELECT rider_id, MAX(recorded_at) AS max_ts FROM ilayas_rider_locations GROUP BY rider_id) latest ON latest.rider_id=l.rider_id AND latest.max_ts=l.recorded_at INNER JOIN ilayas_riders r ON r.id=l.rider_id AND r.active=1 LEFT JOIN ilayas_orders o ON o.id=l.order_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id ORDER BY l.recorded_at DESC LIMIT 50")->fetchAll();
     } catch (Throwable $e) {
+        try {
+            $rows = $pdo->query("SELECT l.rider_id,l.order_id,l.latitude,l.longitude,l.recorded_at,r.display_name AS rider_name,o.order_number FROM ilayas_rider_locations l INNER JOIN (SELECT rider_id, MAX(recorded_at) AS max_ts FROM ilayas_rider_locations GROUP BY rider_id) latest ON latest.rider_id=l.rider_id AND latest.max_ts=l.recorded_at INNER JOIN ilayas_riders r ON r.id=l.rider_id AND r.active=1 LEFT JOIN ilayas_orders o ON o.id=l.order_id ORDER BY l.recorded_at DESC LIMIT 50")->fetchAll();
+        } catch (Throwable $e2) {
+        }
     }
-    $reply(['ok' => true, 'locations' => $rows]);
+    $reply(['ok' => true, 'locations' => $rows, 'server_time' => date('Y-m-d H:i:s')]);
 }
 
 if ($action === 'rider_location') {
@@ -1028,13 +1267,85 @@ if ($action === 'rider_location') {
     if ($riderId < 1 || abs($lat) > 90 || abs($lng) > 180 || ($lat == 0.0 && $lng == 0.0)) {
         $reply(['ok' => false, 'error' => 'Invalid rider GPS coordinates.'], 422);
     }
-    try {
-        $pdo->exec("CREATE TABLE IF NOT EXISTS ilayas_rider_locations (rider_id INT NOT NULL, order_id INT NOT NULL DEFAULT 0, latitude DECIMAL(10,7) NOT NULL, longitude DECIMAL(10,7) NOT NULL, recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (rider_id, order_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-    } catch (Throwable $e) {
+
+    $aghaEnsureRiderLocationSchema($pdo);
+
+    $speedKmh = null;
+    if (isset($input['speed_kmh']) && is_numeric($input['speed_kmh'])) {
+        $speedKmh = max(0.0, min(160.0, round((float)$input['speed_kmh'], 2)));
+    } elseif (isset($input['speed_mps']) && is_numeric($input['speed_mps'])) {
+        $speedKmh = max(0.0, min(160.0, round((float)$input['speed_mps'] * 3.6, 2)));
+    } elseif (isset($input['speed']) && is_numeric($input['speed'])) {
+        $rawSpd = (float)$input['speed'];
+        $unit = strtolower(trim((string)($input['speed_unit'] ?? 'mps')));
+        $speedKmh = $unit === 'kmh' || $unit === 'km/h'
+            ? max(0.0, min(160.0, round($rawSpd, 2)))
+            : max(0.0, min(160.0, round($rawSpd * 3.6, 2)));
     }
-    $pdo->prepare('INSERT INTO ilayas_rider_locations(rider_id,order_id,latitude,longitude) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE latitude=VALUES(latitude),longitude=VALUES(longitude),recorded_at=CURRENT_TIMESTAMP')
-        ->execute([$riderId, $orderId, $lat, $lng]);
-    $reply(['ok' => true, 'rider_id' => $riderId, 'order_id' => $orderId]);
+
+    $heading = null;
+    if (isset($input['heading']) && is_numeric($input['heading'])) {
+        $heading = round(fmod(((float)$input['heading']) + 360.0, 360.0), 1);
+    } elseif (isset($input['bearing']) && is_numeric($input['bearing'])) {
+        $heading = round(fmod(((float)$input['bearing']) + 360.0, 360.0), 1);
+    }
+
+    $accuracyM = null;
+    if (isset($input['accuracy_m']) && is_numeric($input['accuracy_m'])) {
+        $accuracyM = max(0.0, min(5000.0, round((float)$input['accuracy_m'], 1)));
+    } elseif (isset($input['accuracy']) && is_numeric($input['accuracy'])) {
+        $accuracyM = max(0.0, min(5000.0, round((float)$input['accuracy'], 1)));
+    }
+
+    $batteryPct = null;
+    if (isset($input['battery_pct']) && is_numeric($input['battery_pct'])) {
+        $batteryPct = max(0, min(100, (int)round((float)$input['battery_pct'])));
+    } elseif (isset($input['battery']) && is_numeric($input['battery'])) {
+        $batteryPct = max(0, min(100, (int)round((float)$input['battery'])));
+    }
+
+    // Fallback speed computation from previous GPS point if device didn't supply speed
+    if ($speedKmh === null) {
+        try {
+            $prevQ = $pdo->prepare('SELECT latitude, longitude, UNIX_TIMESTAMP(recorded_at) AS prev_ts FROM ilayas_rider_locations WHERE rider_id=? ORDER BY recorded_at DESC LIMIT 1');
+            $prevQ->execute([$riderId]);
+            $prev = $prevQ->fetch();
+            if ($prev) {
+                $dt = time() - (int)$prev['prev_ts'];
+                if ($dt >= 2 && $dt <= 120) {
+                    $pLat = deg2rad((float)$prev['latitude']);
+                    $pLng = deg2rad((float)$prev['longitude']);
+                    $cLat = deg2rad($lat);
+                    $cLng = deg2rad($lng);
+                    $a = sin(($cLat - $pLat) / 2) ** 2 + cos($pLat) * cos($cLat) * (sin(($cLng - $pLng) / 2) ** 2);
+                    $distKm = 6371.0 * 2.0 * atan2(sqrt($a), sqrt(max(0.0, 1.0 - $a)));
+                    $computed = round($distKm / ($dt / 3600.0), 1);
+                    if ($computed <= 140.0) {
+                        $speedKmh = $computed < 1.5 ? 0.0 : $computed;
+                    }
+                }
+            }
+        } catch (Throwable $ignore) {
+        }
+    }
+
+    try {
+        $pdo->prepare('INSERT INTO ilayas_rider_locations(rider_id,order_id,latitude,longitude,speed_kmh,heading,accuracy_m,battery_pct) VALUES(?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE latitude=VALUES(latitude),longitude=VALUES(longitude),speed_kmh=VALUES(speed_kmh),heading=VALUES(heading),accuracy_m=VALUES(accuracy_m),battery_pct=COALESCE(VALUES(battery_pct),battery_pct),recorded_at=CURRENT_TIMESTAMP')
+            ->execute([$riderId, $orderId, $lat, $lng, $speedKmh, $heading, $accuracyM, $batteryPct]);
+    } catch (Throwable $e) {
+        $pdo->prepare('INSERT INTO ilayas_rider_locations(rider_id,order_id,latitude,longitude) VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE latitude=VALUES(latitude),longitude=VALUES(longitude),recorded_at=CURRENT_TIMESTAMP')
+            ->execute([$riderId, $orderId, $lat, $lng]);
+    }
+    $reply([
+        'ok' => true,
+        'rider_id' => $riderId,
+        'order_id' => $orderId,
+        'speed_kmh' => $speedKmh,
+        'heading' => $heading,
+        'accuracy_m' => $accuracyM,
+        'battery_pct' => $batteryPct,
+        'recorded_at' => date('Y-m-d H:i:s'),
+    ]);
 }
 
 if ($action === 'assign_rider') {

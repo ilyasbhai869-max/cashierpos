@@ -12,60 +12,40 @@ import {
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
 import {
+  Battery,
   Bike,
+  Clock,
+  Compass,
   Crosshair,
+  Gauge,
   MapPin,
   Navigation,
-  Play,
   Radio,
   RefreshCw,
-  Square,
   Store,
 } from 'lucide-react';
 import { PosOrder, RiderLocationRecord, RiderRecord } from '../types/pos';
 import { formatKarachiOrderTime } from '../utils/karachiTime';
 
-// Default branch dispatch center (Main RCD Road, Hub Chowki)
+// Branch dispatch center (Main RCD Road, Hub Chowki)
 const STORE_ORIGIN = {
   lat: 25.0219,
   lng: 66.8981,
 };
-
-// Local demo patrol loops radiating from the branch dispatch center
-const DEMO_ROUTES: { lat: number; lng: number }[][] = [
-  [
-    { lat: 25.0219, lng: 66.8981 },
-    { lat: 25.0242, lng: 66.8994 },
-    { lat: 25.0271, lng: 66.9012 },
-    { lat: 25.0294, lng: 66.9035 },
-    { lat: 25.0265, lng: 66.9048 },
-    { lat: 25.0235, lng: 66.9016 },
-  ],
-  [
-    { lat: 25.0219, lng: 66.8981 },
-    { lat: 25.0195, lng: 66.8962 },
-    { lat: 25.0168, lng: 66.8938 },
-    { lat: 25.0149, lng: 66.8969 },
-    { lat: 25.0176, lng: 66.8995 },
-    { lat: 25.0204, lng: 66.8991 },
-  ],
-  [
-    { lat: 25.0219, lng: 66.8981 },
-    { lat: 25.0228, lng: 66.8942 },
-    { lat: 25.0256, lng: 66.8919 },
-    { lat: 25.0282, lng: 66.8944 },
-    { lat: 25.0261, lng: 66.8972 },
-    { lat: 25.0236, lng: 66.8977 },
-  ],
-];
 
 interface TrackedRiderPin {
   rider: RiderRecord;
   position: { lat: number; lng: number };
   activeOrder?: PosOrder;
   recordedAt: string;
-  isSimulated: boolean;
-  speedKmh?: number | null;
+  speedKmh: number;
+  heading: number | null;
+  accuracyM: number | null;
+  batteryPct: number | null;
+  distanceFromStoreKm: number;
+  ageSeconds: number;
+  isStale: boolean;
+  isMoving: boolean;
 }
 
 interface RiderLiveMapProps {
@@ -79,21 +59,47 @@ interface RiderLiveMapProps {
   serverConnected: boolean;
 }
 
-function interpolateRoute(
-  route: { lat: number; lng: number }[],
-  progress: number
-): { lat: number; lng: number } {
-  const n = route.length;
-  const scaled = ((progress % 1) + 1) % 1 * n;
-  const idx = Math.floor(scaled) % n;
-  const nextIdx = (idx + 1) % n;
-  const frac = scaled - Math.floor(scaled);
-  const a = route[idx];
-  const b = route[nextIdx];
-  return {
-    lat: a.lat + (b.lat - a.lat) * frac,
-    lng: a.lng + (b.lng - a.lng) * frac,
-  };
+function haversineKm(
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number }
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const sinDLat = Math.sin(dLat / 2);
+  const sinDLng = Math.sin(dLng / 2);
+  const h =
+    sinDLat * sinDLat +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinDLng * sinDLng;
+  return 6371 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(Math.max(0, 1 - h)));
+}
+
+function headingToCompass(deg: number | null): string {
+  if (deg === null || !Number.isFinite(deg)) return '—';
+  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  const idx = Math.round((((deg % 360) + 360) % 360) / 45) % 8;
+  return `${dirs[idx]} (${Math.round(deg)}°)`;
+}
+
+function parseTimestampMs(raw: string): number {
+  if (!raw) return 0;
+  const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T');
+  const withTz = /(Z|[+-]\d{2}:?\d{2})$/i.test(normalized)
+    ? normalized
+    : `${normalized}+05:00`;
+  const parsed = Date.parse(withTz);
+  if (Number.isFinite(parsed)) return parsed;
+  const fallback = Date.parse(raw);
+  return Number.isFinite(fallback) ? fallback : 0;
+}
+
+function formatAgeLabel(ageSeconds: number): string {
+  if (ageSeconds < 5) return 'Just now';
+  if (ageSeconds < 60) return `${ageSeconds}s ago`;
+  const mins = Math.floor(ageSeconds / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m ago`;
 }
 
 function MapCameraController({
@@ -115,7 +121,7 @@ function MapCameraController({
     if (currentZoom < 15) {
       map.setZoom(15);
     }
-  }, [map, focusedPin?.rider.id]);
+  }, [map, focusedPin?.rider.id, focusedPin?.position.lat, focusedPin?.position.lng]);
 
   useEffect(() => {
     if (!map || !coreLib || fitTrigger === 0) return;
@@ -147,7 +153,7 @@ function RiderAdvancedPin({
   onClose: () => void;
 }) {
   const [markerRef, marker] = useAdvancedMarkerRef();
-  const isOut = pin.activeOrder?.status === 'Out for Delivery';
+  const speedRounded = Math.round(pin.speedKmh);
 
   return (
     <>
@@ -155,26 +161,28 @@ function RiderAdvancedPin({
         ref={markerRef}
         position={pin.position}
         onClick={onSelect}
-        title={`${pin.rider.name}${pin.activeOrder ? ` · ${pin.activeOrder.orderNumber}` : ''}`}
+        title={`${pin.rider.name} · ${speedRounded} km/h${
+          pin.activeOrder ? ` · ${pin.activeOrder.orderNumber}` : ''
+        }`}
       >
         <div
           className={`group relative flex items-center gap-1.5 rounded-full border-2 px-2.5 py-1 shadow-lg transition-transform cursor-pointer select-none ${
             isSelected
               ? 'scale-110 border-white bg-slate-950 text-white ring-2 ring-emerald-400'
-              : isOut
+              : pin.isStale
+              ? 'border-white bg-amber-600 text-white hover:scale-105'
+              : pin.isMoving
               ? 'border-white bg-emerald-600 text-white hover:scale-105'
               : 'border-white bg-blue-600 text-white hover:scale-105'
           }`}
         >
           <span className="relative flex h-2 w-2 shrink-0">
-            <span
-              className={`absolute inline-flex h-full w-full rounded-full opacity-75 animate-ping ${
-                pin.isSimulated ? 'bg-amber-300' : 'bg-emerald-300'
-              }`}
-            />
+            {!pin.isStale && (
+              <span className="absolute inline-flex h-full w-full rounded-full opacity-75 animate-ping bg-emerald-200" />
+            )}
             <span
               className={`relative inline-flex h-2 w-2 rounded-full ${
-                pin.isSimulated ? 'bg-amber-300' : 'bg-emerald-200'
+                pin.isStale ? 'bg-amber-200' : 'bg-emerald-200'
               }`}
             />
           </span>
@@ -182,32 +190,61 @@ function RiderAdvancedPin({
           <span className="text-[11px] font-bold tracking-tight whitespace-nowrap">
             {pin.rider.name}
           </span>
+          <span className="rounded bg-black/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums">
+            {speedRounded} km/h
+          </span>
         </div>
       </AdvancedMarker>
 
       {isSelected && marker && (
-        <InfoWindow anchor={marker} onCloseClick={onClose} maxWidth={260}>
-          <div className="p-1 text-slate-900 space-y-1.5 min-w-[200px]">
+        <InfoWindow anchor={marker} onCloseClick={onClose} maxWidth={290}>
+          <div className="p-1 text-slate-900 space-y-2 min-w-[230px]">
             <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-1.5">
               <div>
                 <div className="text-sm font-bold text-slate-950">{pin.rider.name}</div>
                 <div className="font-mono text-[11px] text-slate-600">
-                  {pin.rider.phone || 'Active Rider'}
+                  {pin.rider.phone || 'On-duty Rider'}
                 </div>
               </div>
               <span
                 className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
-                  pin.isSimulated
+                  pin.isStale
                     ? 'bg-amber-100 text-amber-800'
-                    : 'bg-emerald-100 text-emerald-800'
+                    : pin.isMoving
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-blue-100 text-blue-800'
                 }`}
               >
-                {pin.isSimulated ? 'Demo GPS' : 'Live GPS'}
+                {pin.isStale ? 'Stale Ping' : pin.isMoving ? 'Moving Live' : 'Live · Idle'}
               </span>
             </div>
 
+            <div className="grid grid-cols-2 gap-1.5 rounded bg-slate-100 p-2 font-mono text-[11px] text-slate-800">
+              <div>
+                <div className="text-[10px] text-slate-500">Speed</div>
+                <div className="font-bold text-slate-950">{speedRounded} km/h</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">From Store</div>
+                <div className="font-bold text-slate-950">
+                  {pin.distanceFromStoreKm.toFixed(2)} km
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">Heading</div>
+                <div className="font-semibold">{headingToCompass(pin.heading)}</div>
+              </div>
+              <div>
+                <div className="text-[10px] text-slate-500">Signal / Battery</div>
+                <div className="font-semibold">
+                  {pin.accuracyM !== null ? `±${Math.round(pin.accuracyM)}m` : 'GPS'}
+                  {pin.batteryPct !== null ? ` · ${pin.batteryPct}%` : ''}
+                </div>
+              </div>
+            </div>
+
             {pin.activeOrder ? (
-              <div className="space-y-1 text-xs">
+              <div className="space-y-1 text-xs border-t border-slate-200 pt-1.5">
                 <div className="flex items-center justify-between font-mono font-bold text-slate-900">
                   <span>{pin.activeOrder.orderNumber}</span>
                   <span>Rs. {pin.activeOrder.grandTotal.toLocaleString()}</span>
@@ -235,7 +272,9 @@ function RiderAdvancedPin({
               <span>
                 {pin.position.lat.toFixed(5)}, {pin.position.lng.toFixed(5)}
               </span>
-              <span>{formatKarachiOrderTime(pin.recordedAt)}</span>
+              <span>
+                {formatKarachiOrderTime(pin.recordedAt)} ({formatAgeLabel(pin.ageSeconds)})
+              </span>
             </div>
           </div>
         </InfoWindow>
@@ -291,7 +330,7 @@ function MapStatusOverlay() {
             Unable to load Google Maps
           </div>
           <p className="text-xs text-slate-600 dark:text-zinc-400">
-            Please check your internet connection or API key quota. Live rider coordinates will still update below.
+            Please check your internet connection or API key quota. Live rider GPS speed &amp; coordinates still update below.
           </p>
         </div>
       </div>
@@ -323,20 +362,16 @@ export function RiderLiveMap({
   serverConnected,
 }: RiderLiveMapProps) {
   const mapsApiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
-  const [simulationOn, setSimulationOn] = useState(false);
-  const [simTick, setSimTick] = useState(0);
   const [fitTrigger, setFitTrigger] = useState(0);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Smooth simulated rider movement when manager toggles Demo Movement Mode
+  // Tick every 5s so "Xs ago" relative ping age stays fresh
   useEffect(() => {
-    if (!simulationOn) return;
-    const timer = window.setInterval(() => {
-      setSimTick((t) => t + 1);
-    }, 1200);
-    return () => window.clearInterval(timer);
-  }, [simulationOn]);
+    const t = window.setInterval(() => setNowMs(Date.now()), 5000);
+    return () => window.clearInterval(t);
+  }, []);
 
-  // Index live GPS records by riderId using plain Record (avoid shadowing Map constructor)
+  // Index live GPS records by riderId
   const liveByRider = useMemo(() => {
     const dict: Record<number, RiderLocationRecord> = {};
     for (const loc of riderLocations) {
@@ -345,7 +380,7 @@ export function RiderLiveMap({
     return dict;
   }, [riderLocations]);
 
-  // Map each rider to their newest active delivery order
+  // Map each real rider to their newest active delivery order
   const activeOrderByRider = useMemo(() => {
     const dict: Record<number, PosOrder> = {};
     for (const ord of orders) {
@@ -363,41 +398,48 @@ export function RiderLiveMap({
     return dict;
   }, [orders]);
 
-  // Combine live GPS from agha.pizza with optional simulated movement
+  // Build real tracked rider pins ONLY from real riders + real GPS pings (never simulated)
   const trackedPins = useMemo<TrackedRiderPin[]>(() => {
     const activeRiders = riders.filter((r) => r.active);
     const list: TrackedRiderPin[] = [];
 
-    activeRiders.forEach((rider, idx) => {
+    for (const rider of activeRiders) {
       const live = liveByRider[rider.id];
-      const activeOrder = activeOrderByRider[rider.id];
-
-      if (live && !simulationOn) {
-        list.push({
-          rider,
-          position: { lat: live.latitude, lng: live.longitude },
-          activeOrder,
-          recordedAt: live.recordedAt,
-          isSimulated: false,
-          speedKmh: live.speedKmh,
-        });
-      } else if (simulationOn) {
-        const route = DEMO_ROUTES[idx % DEMO_ROUTES.length];
-        const progress = (simTick * 0.035 + idx * 0.27) % 1;
-        const pos = interpolateRoute(route, progress);
-        list.push({
-          rider,
-          position: pos,
-          activeOrder,
-          recordedAt: new Date().toISOString(),
-          isSimulated: true,
-          speedKmh: 24 + (idx % 3) * 6,
-        });
-      }
-    });
+      if (!live) continue;
+      const pos = { lat: live.latitude, lng: live.longitude };
+      const tsMs = parseTimestampMs(live.recordedAt);
+      const ageSeconds = tsMs > 0 ? Math.max(0, Math.round((nowMs - tsMs) / 1000)) : 0;
+      const speedKmh =
+        live.speedKmh !== undefined && live.speedKmh !== null && Number.isFinite(live.speedKmh)
+          ? Math.max(0, live.speedKmh)
+          : 0;
+      list.push({
+        rider,
+        position: pos,
+        activeOrder: activeOrderByRider[rider.id],
+        recordedAt: live.recordedAt,
+        speedKmh,
+        heading:
+          live.heading !== undefined && live.heading !== null && Number.isFinite(live.heading)
+            ? live.heading
+            : null,
+        accuracyM:
+          live.accuracyM !== undefined && live.accuracyM !== null && Number.isFinite(live.accuracyM)
+            ? live.accuracyM
+            : null,
+        batteryPct:
+          live.batteryPct !== undefined && live.batteryPct !== null && Number.isFinite(live.batteryPct)
+            ? live.batteryPct
+            : null,
+        distanceFromStoreKm: haversineKm(STORE_ORIGIN, pos),
+        ageSeconds,
+        isStale: ageSeconds > 180,
+        isMoving: speedKmh >= 3,
+      });
+    }
 
     return list;
-  }, [riders, liveByRider, activeOrderByRider, simulationOn, simTick]);
+  }, [riders, liveByRider, activeOrderByRider, nowMs]);
 
   const focusedPin = useMemo(
     () => trackedPins.find((p) => p.rider.id === focusedRiderId) || null,
@@ -409,6 +451,9 @@ export function RiderLiveMap({
     setFitTrigger((n) => n + 1);
   }, [onFocusRider]);
 
+  const activeRiders = useMemo(() => riders.filter((r) => r.active), [riders]);
+  const movingCount = trackedPins.filter((p) => p.isMoving && !p.isStale).length;
+
   return (
     <section className="surface-card overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-zinc-800 px-5 py-3.5">
@@ -418,39 +463,21 @@ export function RiderLiveMap({
           </div>
           <div className="min-w-0">
             <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100 leading-tight">
-              Live Rider GPS Tracking Map
+              Live Rider GPS Tracking &amp; Speed Telemetry
             </h2>
             <p className="text-xs text-slate-500 dark:text-zinc-400 truncate">
-              {simulationOn
-                ? `Simulated live fleet movement active (${trackedPins.length} riders moving)`
-                : trackedPins.length > 0
-                ? `${trackedPins.length} rider${trackedPins.length === 1 ? '' : 's'} reporting live GPS from Rider App`
+              {trackedPins.length > 0
+                ? `${trackedPins.length} real rider${trackedPins.length === 1 ? '' : 's'} reporting live GPS (${movingCount} moving) · Auto-syncing every 5s`
                 : serverConnected
-                ? 'Polling agha.pizza every 6s — waiting for Rider App GPS ping (or click Simulate Fleet to test)'
-                : 'Connect to agha.pizza or click Simulate Fleet to preview live rider movement'}
+                ? activeRiders.length > 0
+                  ? 'Auto-syncing every 5s from agha.pizza — waiting for Rider App GPS ping'
+                  : 'No active riders in database yet — add a real rider below'
+                : 'Sign in online with agha.pizza to receive live Rider App GPS & speed'}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSimulationOn((v) => !v)}
-            className={simulationOn ? 'btn-danger btn-sm' : 'btn-secondary btn-sm'}
-          >
-            {simulationOn ? (
-              <>
-                <Square className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>Stop Simulation</span>
-              </>
-            ) : (
-              <>
-                <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>Simulate Fleet</span>
-              </>
-            )}
-          </button>
-
           <button
             type="button"
             onClick={handleFitAll}
@@ -466,7 +493,7 @@ export function RiderLiveMap({
             onClick={onRefreshLocations}
             disabled={refreshingLocations}
             className="btn-secondary btn-sm"
-            title="Refresh live GPS coordinates from agha.pizza"
+            title="Refresh live GPS coordinates & speed from agha.pizza"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${refreshingLocations ? 'animate-spin' : ''}`}
@@ -477,7 +504,7 @@ export function RiderLiveMap({
         </div>
       </div>
 
-      {/* Explicit container height prevents CF2 0x0 collapse */}
+      {/* Explicit container height prevents collapse */}
       <div className="relative h-[420px] w-full bg-slate-100 dark:bg-zinc-900">
         {mapsApiKey ? (
           <APIProvider
@@ -523,68 +550,156 @@ export function RiderLiveMap({
               Google Maps API key not configured
             </div>
             <p className="mt-1 max-w-md text-xs text-slate-500 dark:text-zinc-400">
-              Set <code className="font-mono">VITE_GOOGLE_MAPS_API_KEY</code> in your environment to display the live Google Map.
+              Set <code className="font-mono">VITE_GOOGLE_MAPS_API_KEY</code> in your environment to display the live Google Map. Live speed &amp; GPS telemetry still appear below.
             </p>
           </div>
         )}
       </div>
 
-      {/* Compact live rider telemetry strip */}
-      <div className="border-t border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 px-5 py-3">
-        <div className="flex flex-wrap items-center gap-2">
-          {riders.filter((r) => r.active).length === 0 ? (
-            <span className="text-xs text-slate-500 dark:text-zinc-400">
-              No active riders on duty. Add or activate a rider below to begin tracking.
-            </span>
-          ) : (
-            riders
-              .filter((r) => r.active)
-              .map((rider) => {
-                const pin = trackedPins.find((p) => p.rider.id === rider.id);
-                const activeOrd = activeOrderByRider[rider.id];
-                const selected = focusedRiderId === rider.id;
-                return (
-                  <button
-                    key={rider.id}
-                    type="button"
-                    onClick={() => {
-                      if (!pin && !simulationOn) {
-                        setSimulationOn(true);
-                      }
-                      onFocusRider(rider.id);
-                    }}
-                    className={`flex items-center gap-2 rounded-lg border px-3 py-1.5 text-left text-xs transition-colors cursor-pointer ${
-                      selected
-                        ? 'border-slate-900 dark:border-zinc-100 bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
-                        : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-slate-800 dark:text-zinc-200 hover:border-slate-300 dark:hover:border-zinc-700'
+      {/* Real-time Rider Speed, Heading, Distance & Signal Telemetry Cards */}
+      <div className="border-t border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 p-4 sm:px-5">
+        {activeRiders.length === 0 ? (
+          <div className="py-2 text-xs text-slate-500 dark:text-zinc-400">
+            No active real riders found in database. Create a Rider in Manager Console or Riders Roster below.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {activeRiders.map((rider) => {
+              const pin = trackedPins.find((p) => p.rider.id === rider.id);
+              const activeOrd = activeOrderByRider[rider.id];
+              const selected = focusedRiderId === rider.id;
+              return (
+                <button
+                  key={rider.id}
+                  type="button"
+                  onClick={() => onFocusRider(rider.id)}
+                  className={`flex flex-col gap-2.5 rounded-xl border p-3.5 text-left transition-colors cursor-pointer ${
+                    selected
+                      ? 'border-slate-900 dark:border-zinc-100 bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-950 shadow-sm'
+                      : 'border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-slate-800 dark:text-zinc-200 hover:border-slate-300 dark:hover:border-zinc-700'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Radio
+                        className={`h-4 w-4 shrink-0 ${
+                          pin
+                            ? pin.isStale
+                              ? 'text-amber-500'
+                              : pin.isMoving
+                              ? 'text-emerald-500'
+                              : 'text-blue-500'
+                            : 'text-slate-400'
+                        }`}
+                        strokeWidth={2}
+                      />
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold truncate">{rider.name}</div>
+                        <div
+                          className={`font-mono text-[11px] truncate ${
+                            selected ? 'opacity-80' : 'text-slate-500 dark:text-zinc-400'
+                          }`}
+                        >
+                          {rider.phone || `Rider #${rider.id}`}
+                        </div>
+                      </div>
+                    </div>
+
+                    <span
+                      className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums shrink-0 ${
+                        pin
+                          ? pin.isStale
+                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+                            : pin.isMoving
+                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                            : 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
+                          : 'bg-slate-200/70 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400'
+                      }`}
+                    >
+                      {pin
+                        ? pin.isStale
+                          ? 'Stale GPS'
+                          : pin.isMoving
+                          ? 'Moving Live'
+                          : 'Idle / Parked'
+                        : 'No GPS Ping'}
+                    </span>
+                  </div>
+
+                  {pin ? (
+                    <div className="grid grid-cols-3 gap-2 border-t border-slate-200/60 dark:border-zinc-800/70 pt-2 font-mono text-[11px]">
+                      <div className="flex items-center gap-1.5">
+                        <Gauge className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                        <div>
+                          <div className="text-[10px] opacity-65">Speed</div>
+                          <div className="font-bold tabular-nums">
+                            {Math.round(pin.speedKmh)} km/h
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Compass className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                        <div>
+                          <div className="text-[10px] opacity-65">Heading</div>
+                          <div className="font-semibold truncate">
+                            {headingToCompass(pin.heading)}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <MapPin className="h-3.5 w-3.5 shrink-0 opacity-75" strokeWidth={1.75} />
+                        <div>
+                          <div className="text-[10px] opacity-65">Store Dist</div>
+                          <div className="font-semibold tabular-nums">
+                            {pin.distanceFromStoreKm.toFixed(2)} km
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      className={`border-t border-slate-200/60 dark:border-zinc-800/70 pt-2 text-[11px] ${
+                        selected ? 'opacity-80' : 'text-slate-500 dark:text-zinc-400'
+                      }`}
+                    >
+                      Waiting for live GPS signal from Rider App...
+                    </div>
+                  )}
+
+                  <div
+                    className={`flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/60 dark:border-zinc-800/70 pt-2 font-mono text-[10.5px] ${
+                      selected ? 'opacity-85' : 'text-slate-500 dark:text-zinc-400'
                     }`}
                   >
-                    <Radio
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        pin
-                          ? pin.isSimulated
-                            ? 'text-amber-500'
-                            : 'text-emerald-500'
-                          : 'text-slate-400'
-                      }`}
-                      strokeWidth={2}
-                    />
-                    <span className="font-semibold">{rider.name}</span>
-                    {activeOrd && (
-                      <span className="font-mono text-[11px] opacity-80">
-                        · {activeOrd.orderNumber}
+                    <span className="truncate">
+                      {activeOrd
+                        ? `${activeOrd.orderNumber} · ${activeOrd.status} · Rs. ${activeOrd.grandTotal.toLocaleString()}`
+                        : 'Ready for delivery dispatch'}
+                    </span>
+
+                    {pin && (
+                      <span className="inline-flex items-center gap-2 shrink-0 tabular-nums">
+                        {pin.accuracyM !== null && (
+                          <span>±{Math.round(pin.accuracyM)}m</span>
+                        )}
+                        {pin.batteryPct !== null && (
+                          <span className="inline-flex items-center gap-0.5">
+                            <Battery className="h-3 w-3" strokeWidth={1.75} />
+                            {pin.batteryPct}%
+                          </span>
+                        )}
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="h-3 w-3" strokeWidth={1.75} />
+                          {formatAgeLabel(pin.ageSeconds)}
+                        </span>
                       </span>
                     )}
-                    <span className="font-mono text-[10.5px] opacity-70">
-                      {pin
-                        ? `${pin.position.lat.toFixed(4)}, ${pin.position.lng.toFixed(4)}`
-                        : 'No GPS yet'}
-                    </span>
-                  </button>
-                );
-              })
-          )}
-        </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </section>
   );

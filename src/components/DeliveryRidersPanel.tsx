@@ -212,56 +212,62 @@ export function DeliveryRidersPanel({
           </form>
 
           <div className="space-y-2 border-t border-slate-100 dark:border-zinc-800 pt-4">
-            {riders.map((rider) => {
-              const hasLiveGps = liveGpsRiderIds.has(rider.id);
-              return (
-                <div
-                  key={rider.id}
-                  className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 transition-colors ${
-                    focusedRiderId === rider.id
-                      ? 'border-slate-900 dark:border-zinc-200 bg-slate-100/90 dark:bg-zinc-900'
-                      : 'border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Bike className="h-4 w-4 text-slate-500 dark:text-zinc-400 shrink-0" strokeWidth={1.75} />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-zinc-100 truncate">
-                        <span className="truncate">{rider.name}</span>
-                        {hasLiveGps && (
-                          <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
-                            Live GPS
-                          </span>
-                        )}
-                      </div>
-                      <div className="font-mono text-xs text-slate-500 dark:text-zinc-400">
-                        {rider.phone || 'Active Rider'}
+            {riders.length === 0 ? (
+              <div className="py-6 text-center text-xs text-slate-500 dark:text-zinc-400">
+                No real delivery riders added yet. Add a rider above or in Manager Console.
+              </div>
+            ) : (
+              riders.map((rider) => {
+                const livePin = riderLocations.find((l) => l.riderId === rider.id);
+                return (
+                  <div
+                    key={rider.id}
+                    className={`flex items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 transition-colors ${
+                      focusedRiderId === rider.id
+                        ? 'border-slate-900 dark:border-zinc-200 bg-slate-100/90 dark:bg-zinc-900'
+                        : 'border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <Bike className="h-4 w-4 text-slate-500 dark:text-zinc-400 shrink-0" strokeWidth={1.75} />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-zinc-100 truncate">
+                          <span className="truncate">{rider.name}</span>
+                          {livePin && (
+                            <span className="font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0 tabular-nums">
+                              Live · {Math.round(livePin.speedKmh ?? 0)} km/h
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono text-xs text-slate-500 dark:text-zinc-400">
+                          {rider.phone || `Rider #${rider.id}`}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {rider.active && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {rider.active && (
+                        <button
+                          type="button"
+                          onClick={() => setFocusedRiderId(rider.id)}
+                          className="btn-secondary btn-sm px-2"
+                          title={`Locate ${rider.name} on map`}
+                          aria-label={`Locate ${rider.name} on map`}
+                        >
+                          <LocateFixed className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => setFocusedRiderId(rider.id)}
-                        className="btn-secondary btn-sm px-2"
-                        title={`Locate ${rider.name} on map`}
-                        aria-label={`Locate ${rider.name} on map`}
+                        onClick={() => onToggleRider(rider.id)}
+                        className={rider.active ? 'btn-success btn-sm' : 'btn-secondary btn-sm'}
                       >
-                        <LocateFixed className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        {rider.active ? 'On Duty' : 'Off Duty'}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => onToggleRider(rider.id)}
-                      className={rider.active ? 'btn-success btn-sm' : 'btn-secondary btn-sm'}
-                    >
-                      {rider.active ? 'On Duty' : 'Off Duty'}
-                    </button>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         </section>
       </div>
