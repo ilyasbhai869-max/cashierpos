@@ -166,6 +166,11 @@ export function BillsReceiptsPanel({
                           >
                             {bill.paymentStatus}
                           </span>
+                          {bill.paymentStatus === 'Paid' && bill.collectedBy && (
+                            <div className="text-[10.5px] text-slate-500 dark:text-zinc-400">
+                              by {bill.collectedBy}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 pr-3 font-mono tabular-nums text-slate-500 dark:text-zinc-400">
                           {bill.receiptPrintCount}×

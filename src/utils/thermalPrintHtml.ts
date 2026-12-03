@@ -39,7 +39,11 @@ export function buildThermalTicketHtml(
   const sideMarginMm = is58 ? 3.5 : 4;
   const printWidthMm = is58 ? 50 : 72;
 
-  const cashier = (options?.cashierName || 'CASHIER').toUpperCase();
+  const cashier = (order.cashierName || options?.cashierName || 'CASHIER').toUpperCase();
+  const cashBy =
+    order.paymentStatus === 'Paid' && order.collectedBy
+      ? order.collectedBy.trim().toUpperCase()
+      : '';
   const isOnlineSource =
     order.source === 'WEB' ||
     order.source === 'MOBILE_APP' ||
@@ -248,9 +252,10 @@ export function buildThermalTicketHtml(
     <tr><td class="k">Receipt #</td><td class="v"><strong>${esc(order.orderNumber)}</strong></td></tr>
     <tr><td class="k">Date:</td><td class="v">${esc(stamp)}</td></tr>
     <tr><td class="k">Cashier:</td><td class="v">${esc(cashier)}</td></tr>
+    ${cashBy ? `<tr><td class="k">Cash By:</td><td class="v"><strong>${esc(cashBy)}</strong></td></tr>` : ''}
     ${waiter ? `<tr><td class="k">Waiter:</td><td class="v">${esc(waiter)}</td></tr>` : ''}
     <tr><td class="k">Service Type:</td><td class="v">${esc(svcRec)}</td></tr>
-    ${order.serviceType === 'DELIVERY' && order.riderName ? `<tr><td class="k">Rider:</td><td class="v">${esc(order.riderName)}</td></tr>` : ''}
+    ${order.riderName ? `<tr><td class="k">Rider:</td><td class="v">${esc(order.riderName)}</td></tr>` : ''}
     <tr><td class="k">Customer:</td><td class="v">${esc((order.customerName || 'WALK-IN').toUpperCase())}</td></tr>
     ${order.customerPhone ? `<tr><td class="k">Phone:</td><td class="v">${esc(order.customerPhone)}</td></tr>` : ''}
     ${order.serviceType === 'DELIVERY' && order.deliveryAddress ? `<tr><td class="k">Address:</td><td class="v">${esc(order.deliveryAddress)}</td></tr>` : ''}
@@ -292,3 +297,494 @@ export function buildThermalTicketHtml(
 </body>
 </html>`;
 }
+
+export interface ShiftReportSummary {
+  totalOrders: number;
+  paidCount: number;
+  unpaidCount: number;
+  grossSales: number;
+  paidSales: number;
+  unpaidSales: number;
+  totalDiscount: number;
+  totalDelivery: number;
+  channels: {
+    label: string;
+    count: number;
+    total: number;
+  }[];
+  services: {
+    label: string;
+    count: number;
+    total: number;
+  }[];
+  cashCollectors: {
+    name: string;
+    count: number;
+    total: number;
+  }[];
+  waiters: {
+    name: string;
+    count: number;
+    total: number;
+    paidTotal: number;
+    pendingTotal: number;
+  }[];
+  riders: {
+    name: string;
+    count: number;
+    total: number;
+    paidTotal: number;
+    codPendingTotal: number;
+  }[];
+  itemsSold: {
+    label: string;
+    qty: number;
+    total: number;
+  }[];
+}
+
+export function computeShiftReportSummary(orders: PosOrder[]): ShiftReportSummary {
+  const paidOrders = orders.filter((o) => o.paymentStatus === 'Paid');
+  const unpaidOrders = orders.filter((o) => o.paymentStatus !== 'Paid');
+  const grossSales = orders.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0);
+  const paidSales = paidOrders.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0);
+  const unpaidSales = unpaidOrders.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0);
+  const totalDiscount = orders.reduce((s, o) => s + (Number(o.discount) || 0), 0);
+  const totalDelivery = orders.reduce((s, o) => s + (Number(o.deliveryCharge) || 0), 0);
+
+  const sumGroup = (list: PosOrder[]) => ({
+    count: list.length,
+    total: list.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0),
+  });
+
+  const collectorMap = new Map<string, { name: string; count: number; total: number }>();
+  for (const ord of paidOrders) {
+    const isOnline =
+      ord.source === 'WEB' || ord.source === 'MOBILE_APP' || ord.source === 'WHATSAPP';
+    const rawName =
+      (ord.collectedBy || '').trim() ||
+      (ord.cashierName || '').trim() ||
+      (!isOnline && (ord.waiterName || '').trim()) ||
+      (ord.serviceType === 'DELIVERY' && (ord.riderName || '').trim()) ||
+      'Counter Cash';
+    const key = rawName.toLowerCase();
+    const cur = collectorMap.get(key) || { name: rawName, count: 0, total: 0 };
+    cur.count += 1;
+    cur.total += Number(ord.grandTotal) || 0;
+    collectorMap.set(key, cur);
+  }
+  const cashCollectors = Array.from(collectorMap.values()).sort((a, b) => b.total - a.total);
+
+  const waiterMap = new Map<
+    string,
+    { name: string; count: number; total: number; paidTotal: number; pendingTotal: number }
+  >();
+  for (const ord of orders) {
+    const isOnline =
+      ord.source === 'WEB' || ord.source === 'MOBILE_APP' || ord.source === 'WHATSAPP';
+    const rawWaiter = !isOnline
+      ? (ord.waiterName || '').trim() || (ord.source === 'WAITER' ? 'Waiter App' : '')
+      : '';
+    if (!rawWaiter) continue;
+    const key = rawWaiter.toLowerCase();
+    const cur = waiterMap.get(key) || {
+      name: rawWaiter,
+      count: 0,
+      total: 0,
+      paidTotal: 0,
+      pendingTotal: 0,
+    };
+    const amt = Number(ord.grandTotal) || 0;
+    cur.count += 1;
+    cur.total += amt;
+    if (ord.paymentStatus === 'Paid') cur.paidTotal += amt;
+    else cur.pendingTotal += amt;
+    waiterMap.set(key, cur);
+  }
+  const waiters = Array.from(waiterMap.values()).sort((a, b) => b.total - a.total);
+
+  const riderMap = new Map<
+    string,
+    { name: string; count: number; total: number; paidTotal: number; codPendingTotal: number }
+  >();
+  for (const ord of orders) {
+    const rawRider = (ord.riderName || '').trim();
+    if (!rawRider) continue;
+    const key = rawRider.toLowerCase();
+    const cur = riderMap.get(key) || {
+      name: rawRider,
+      count: 0,
+      total: 0,
+      paidTotal: 0,
+      codPendingTotal: 0,
+    };
+    const amt = Number(ord.grandTotal) || 0;
+    cur.count += 1;
+    cur.total += amt;
+    if (ord.paymentStatus === 'Paid') cur.paidTotal += amt;
+    else cur.codPendingTotal += amt;
+    riderMap.set(key, cur);
+  }
+  const riders = Array.from(riderMap.values()).sort((a, b) => b.total - a.total);
+
+  const itemMap = new Map<string, { label: string; qty: number; total: number }>();
+  for (const ord of orders) {
+    for (const it of ord.items || []) {
+      const label = `${it.name}${it.sizeName ? ` (${it.sizeName})` : ''}`.trim();
+      const key = label.toLowerCase();
+      const existing = itemMap.get(key) || { label, qty: 0, total: 0 };
+      existing.qty += Number(it.qty || 1);
+      existing.total += Number(it.lineTotal || Number(it.unitPrice || 0) * Number(it.qty || 1));
+      itemMap.set(key, existing);
+    }
+  }
+  const itemsSold = Array.from(itemMap.values()).sort((a, b) => b.qty - a.qty || b.total - a.total);
+
+  return {
+    totalOrders: orders.length,
+    paidCount: paidOrders.length,
+    unpaidCount: unpaidOrders.length,
+    grossSales,
+    paidSales,
+    unpaidSales,
+    totalDiscount,
+    totalDelivery,
+    channels: [
+      { label: 'POS Counter', ...sumGroup(orders.filter((o) => o.source === 'POS')) },
+      { label: 'Waiter App', ...sumGroup(orders.filter((o) => o.source === 'WAITER')) },
+      {
+        label: 'Web / Mobile App',
+        ...sumGroup(orders.filter((o) => o.source === 'WEB' || o.source === 'MOBILE_APP')),
+      },
+      { label: 'WhatsApp', ...sumGroup(orders.filter((o) => o.source === 'WHATSAPP')) },
+    ],
+    services: [
+      { label: 'Dine-In', ...sumGroup(orders.filter((o) => o.serviceType === 'DINE_IN')) },
+      { label: 'Takeaway', ...sumGroup(orders.filter((o) => o.serviceType === 'PICKUP')) },
+      { label: 'Delivery', ...sumGroup(orders.filter((o) => o.serviceType === 'DELIVERY')) },
+    ],
+    cashCollectors,
+    waiters,
+    riders,
+    itemsSold,
+  };
+}
+
+export function buildShiftReportLines(
+  orders: PosOrder[],
+  settings: PrinterBridgeSettings,
+  options?: { cashierName?: string; paperWidthMm?: number }
+): { text: string; bold?: boolean; size?: number }[] {
+  const is58 = Number(options?.paperWidthMm ?? 58) <= 60;
+  const W = is58 ? 30 : 42;
+  const centerLine = (text: string): string =>
+    text.length >= W ? text.slice(0, W) : ' '.repeat(Math.floor((W - text.length) / 2)) + text;
+  const lr = (left: string, right: string): string => {
+    const maxL = Math.max(8, W - right.length - 1);
+    const l = left.slice(0, maxL);
+    return l + ' '.repeat(Math.max(1, W - l.length - right.length)) + right;
+  };
+  const divider = '-'.repeat(W);
+  const nowStamp = formatKarachiReceiptStamp();
+  const cashier = (options?.cashierName || 'MANAGER').toUpperCase();
+  const sum = computeShiftReportSummary(orders);
+
+  const lines: { text: string; bold?: boolean; size?: number }[] = [
+    { text: centerLine((settings.restaurantName || 'AGHA PIZZA').toUpperCase()), bold: true, size: is58 ? 11 : 13 },
+    { text: centerLine(settings.restaurantAddress || 'Main RCD Road, Near Lucky Medical, Hub'), size: 9 },
+    { text: centerLine('NIGHT CLOSE Z-REPORT'), bold: true, size: is58 ? 11 : 12 },
+    { text: divider },
+    { text: lr('Date:', nowStamp), size: 9 },
+    { text: lr('Closed By:', cashier), bold: true, size: 9 },
+    { text: lr('Total Orders:', String(sum.totalOrders)), bold: true },
+    { text: lr('Paid / Open:', `${sum.paidCount} / ${sum.unpaidCount}`), size: 9 },
+    { text: divider },
+    { text: centerLine('SALES BY CHANNEL'), bold: true, size: 9 },
+  ];
+
+  for (const ch of sum.channels) {
+    lines.push({
+      text: lr(`${ch.label} (${ch.count})`, `Rs.${fmtMoney0(ch.total)}`),
+      size: 9,
+    });
+  }
+
+  lines.push({ text: divider });
+  lines.push({ text: centerLine('SERVICE TYPE'), bold: true, size: 9 });
+  for (const sv of sum.services) {
+    lines.push({
+      text: lr(`${sv.label} (${sv.count})`, `Rs.${fmtMoney0(sv.total)}`),
+      size: 9,
+    });
+  }
+
+  if (sum.cashCollectors.length > 0) {
+    lines.push({ text: divider });
+    lines.push({ text: centerLine('CASH TAKEN BY (PAID)'), bold: true, size: 9 });
+    for (const c of sum.cashCollectors) {
+      lines.push({
+        text: lr(`${c.name} (${c.count})`, `Rs.${fmtMoney0(c.total)}`),
+        bold: true,
+        size: 9,
+      });
+    }
+  }
+
+  if (sum.waiters.length > 0) {
+    lines.push({ text: divider });
+    lines.push({ text: centerLine('WAITER COLLECTION'), bold: true, size: 9 });
+    for (const w of sum.waiters) {
+      lines.push({
+        text: lr(`${w.name} (${w.count})`, `Rs.${fmtMoney0(w.total)}`),
+        bold: true,
+        size: 9,
+      });
+      lines.push({
+        text: lr(` Paid:${fmtMoney0(w.paidTotal)}`, `Pend:${fmtMoney0(w.pendingTotal)}`),
+        size: 8,
+      });
+    }
+  }
+
+  if (sum.riders.length > 0) {
+    lines.push({ text: divider });
+    lines.push({ text: centerLine('RIDER COLLECTION'), bold: true, size: 9 });
+    for (const r of sum.riders) {
+      lines.push({
+        text: lr(`${r.name} (${r.count})`, `Rs.${fmtMoney0(r.total)}`),
+        bold: true,
+        size: 9,
+      });
+      lines.push({
+        text: lr(` Paid:${fmtMoney0(r.paidTotal)}`, `COD:${fmtMoney0(r.codPendingTotal)}`),
+        size: 8,
+      });
+    }
+  }
+
+  if (sum.itemsSold.length > 0) {
+    lines.push({ text: divider });
+    lines.push({ text: centerLine('ITEMS SOLD SUMMARY'), bold: true, size: 9 });
+    for (const item of sum.itemsSold.slice(0, 40)) {
+      lines.push({
+        text: lr(`${Math.round(item.qty)}x ${item.label}`, fmtMoney0(item.total)),
+        size: 9,
+      });
+    }
+  }
+
+  lines.push({ text: divider });
+  lines.push({ text: lr('Collected Cash', `Rs.${fmtMoney0(sum.paidSales)}`), bold: true });
+  lines.push({ text: lr('Pending / COD', `Rs.${fmtMoney0(sum.unpaidSales)}`) });
+  if (sum.totalDiscount > 0) {
+    lines.push({ text: lr('Total Discount', `-${fmtMoney0(sum.totalDiscount)}`) });
+  }
+  if (sum.totalDelivery > 0) {
+    lines.push({ text: lr('Delivery Fees', fmtMoney0(sum.totalDelivery)) });
+  }
+  lines.push({ text: '='.repeat(W) });
+  lines.push({
+    text: lr('TOTAL SALES', `Rs.${fmtMoney0(sum.grossSales)}`),
+    bold: true,
+    size: is58 ? 11 : 12,
+  });
+  lines.push({ text: '='.repeat(W) });
+  lines.push({ text: centerLine('END OF SHIFT REPORT'), bold: true, size: 9 });
+  lines.push({ text: lr(nowStamp, 'SiyanTech'), size: 8 });
+  return lines;
+}
+
+export function buildShiftReportThermalHtml(
+  orders: PosOrder[],
+  settings: PrinterBridgeSettings,
+  options?: {
+    cashierName?: string;
+    logoDataUrl?: string;
+    paperWidthMm?: number;
+  }
+): string {
+  const rawWidth = Number(options?.paperWidthMm ?? 58);
+  const widthMm = rawWidth <= 60 ? 58 : 80;
+  const is58 = widthMm === 58;
+  const sideMarginMm = is58 ? 3.5 : 4;
+  const printWidthMm = is58 ? 50 : 72;
+
+  const nowStamp = formatKarachiReceiptStamp();
+  const cashier = (options?.cashierName || 'MANAGER').toUpperCase();
+  const sum = computeShiftReportSummary(orders);
+  const logoHtml = options?.logoDataUrl
+    ? `<img src="${options.logoDataUrl}" class="logo" alt="Agha Pizza" />`
+    : '';
+
+  const channelRows = sum.channels
+    .map(
+      (ch) => `<tr>
+        <td>${esc(ch.label)}</td>
+        <td class="num">${ch.count}</td>
+        <td class="num">Rs. ${fmtMoney0(ch.total)}</td>
+      </tr>`
+    )
+    .join('');
+
+  const serviceRows = sum.services
+    .map(
+      (sv) => `<tr>
+        <td>${esc(sv.label)}</td>
+        <td class="num">${sv.count}</td>
+        <td class="num">Rs. ${fmtMoney0(sv.total)}</td>
+      </tr>`
+    )
+    .join('');
+
+  const collectorRows = sum.cashCollectors
+    .map(
+      (c) => `<tr>
+        <td class="item-col">${esc(c.name)}</td>
+        <td class="num">${c.count}</td>
+        <td class="num">Rs. ${fmtMoney0(c.total)}</td>
+      </tr>`
+    )
+    .join('');
+
+  const waiterRows = sum.waiters
+    .map(
+      (w) => `<tr>
+        <td class="item-col">${esc(w.name)}<div class="sub-line">Paid: ${fmtMoney0(w.paidTotal)} · Pend: ${fmtMoney0(w.pendingTotal)}</div></td>
+        <td class="num">${w.count}</td>
+        <td class="num">Rs. ${fmtMoney0(w.total)}</td>
+      </tr>`
+    )
+    .join('');
+
+  const riderRows = sum.riders
+    .map(
+      (r) => `<tr>
+        <td class="item-col">${esc(r.name)}<div class="sub-line">Paid: ${fmtMoney0(r.paidTotal)} · COD: ${fmtMoney0(r.codPendingTotal)}</div></td>
+        <td class="num">${r.count}</td>
+        <td class="num">Rs. ${fmtMoney0(r.total)}</td>
+      </tr>`
+    )
+    .join('');
+
+  const itemRows = sum.itemsSold
+    .slice(0, 50)
+    .map(
+      (it) => `<tr>
+        <td class="item-col">${esc(it.label)}</td>
+        <td class="num">${Math.round(it.qty)}</td>
+        <td class="num">${fmtMoney0(it.total)}</td>
+      </tr>`
+    )
+    .join('');
+
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  @page { size: ${widthMm}mm auto; margin: 2mm ${sideMarginMm}mm 4mm ${sideMarginMm}mm; }
+  * { box-sizing: border-box; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  html, body {
+    margin: 0 auto;
+    padding: 0;
+    width: 100%;
+    max-width: ${printWidthMm}mm;
+    overflow-x: hidden;
+    font-family: 'Segoe UI', Arial, Helvetica, sans-serif;
+    color: #000;
+    background: #fff;
+    font-size: ${is58 ? '9.5px' : '11px'};
+    line-height: 1.32;
+    text-rendering: geometricPrecision;
+  }
+  .logo { display: block; margin: 0 auto 3px; width: ${is58 ? '42px' : '54px'}; height: ${is58 ? '42px' : '54px'}; object-fit: contain; }
+  .brand { font-size: ${is58 ? '12px' : '14.5px'}; font-weight: 800; text-align: center; letter-spacing: 0.03em; }
+  .sub { font-size: ${is58 ? '8px' : '9.5px'}; text-align: center; font-weight: 500; }
+  .banner { border: 1.5px solid #000; text-align: center; font-size: ${is58 ? '11.5px' : '13.5px'}; font-weight: 800; padding: 3px 0; margin: 4px 0; letter-spacing: 0.03em; }
+  .meta { width: 100%; border-collapse: collapse; margin: 3px 0 5px; font-size: ${is58 ? '9px' : '10.5px'}; }
+  .meta td { padding: 1px 0; }
+  .meta td.v { text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .sec-title { font-size: ${is58 ? '9.5px' : '10.5px'}; font-weight: 800; text-transform: uppercase; border-top: 1px solid #000; border-bottom: 1px solid #000; padding: 2px 0; margin: 5px 0 2px; text-align: center; }
+  table.grid { width: 100%; border-collapse: collapse; font-size: ${is58 ? '8.8px' : '10px'}; table-layout: fixed; }
+  table.grid th { text-align: left; border-bottom: 1px solid #000; padding: 2px 1px; font-weight: 800; }
+  table.grid th.num, table.grid td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; width: ${is58 ? '28%' : '26%'}; }
+  table.grid th.cnt, table.grid td.cnt { width: ${is58 ? '16%' : '15%'}; }
+  table.grid td { padding: 2px 1px; border-bottom: 1px dotted #999; vertical-align: top; }
+  table.grid tr:last-child td { border-bottom: none; }
+  table.grid td.item-col { word-break: break-word; overflow-wrap: anywhere; font-weight: 600; }
+  .sub-line { font-size: ${is58 ? '7.8px' : '8.8px'}; font-weight: 500; color: #111; margin-top: 1px; }
+  .totals { width: 100%; border-collapse: collapse; margin-top: 5px; border-top: 1.5px solid #000; }
+  .totals td { padding: 2px 1px; font-size: ${is58 ? '9.5px' : '10.5px'}; font-variant-numeric: tabular-nums; }
+  .totals td.val { text-align: right; font-weight: 700; white-space: nowrap; }
+  .totals tr.grand td { border-top: 1.5px solid #000; border-bottom: 1.5px solid #000; font-size: ${is58 ? '11.5px' : '13px'}; font-weight: 800; padding: 3px 1px; }
+  .foot { margin-top: 6px; text-align: center; font-size: ${is58 ? '8.5px' : '9.5px'}; font-weight: 600; }
+  .foot-row { display: flex; justify-content: space-between; font-size: ${is58 ? '8px' : '9px'}; margin-top: 3px; border-top: 1px dashed #000; padding-top: 3px; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+  ${logoHtml}
+  <div class="brand">${esc((settings.restaurantName || 'AGHA PIZZA').toUpperCase())}</div>
+  <div class="sub">${esc(settings.restaurantAddress || 'Main RCD Road, Near Lucky Medical, Hub')}</div>
+  <div class="sub">${esc(settings.restaurantPhone || '085-3371312 / 085-3371313')}</div>
+  <div class="banner">SHIFT CLOSE · Z-REPORT (${widthMm}mm)</div>
+
+  <table class="meta">
+    <tr><td>Date &amp; Time</td><td class="v">${esc(nowStamp)}</td></tr>
+    <tr><td>Closed By</td><td class="v">${esc(cashier)}</td></tr>
+    <tr><td>Total Orders</td><td class="v">${sum.totalOrders} (${sum.paidCount} Paid / ${sum.unpaidCount} Open)</td></tr>
+  </table>
+
+  <div class="sec-title">Sales By Channel</div>
+  <table class="grid">
+    <thead><tr><th>Channel</th><th class="num cnt">Ord</th><th class="num">Amount</th></tr></thead>
+    <tbody>${channelRows}</tbody>
+  </table>
+
+  <div class="sec-title">Service Breakdown</div>
+  <table class="grid">
+    <thead><tr><th>Service</th><th class="num cnt">Ord</th><th class="num">Amount</th></tr></thead>
+    <tbody>${serviceRows}</tbody>
+  </table>
+
+  ${sum.cashCollectors.length > 0 ? `
+  <div class="sec-title">Cash Taken By (Marked Paid)</div>
+  <table class="grid">
+    <thead><tr><th>Collector</th><th class="num cnt">Ord</th><th class="num">Cash</th></tr></thead>
+    <tbody>${collectorRows}</tbody>
+  </table>` : ''}
+
+  ${sum.waiters.length > 0 ? `
+  <div class="sec-title">Waiter Collection</div>
+  <table class="grid">
+    <thead><tr><th>Waiter</th><th class="num cnt">Ord</th><th class="num">Total</th></tr></thead>
+    <tbody>${waiterRows}</tbody>
+  </table>` : ''}
+
+  ${sum.riders.length > 0 ? `
+  <div class="sec-title">Rider Collection</div>
+  <table class="grid">
+    <thead><tr><th>Rider</th><th class="num cnt">Ord</th><th class="num">Total</th></tr></thead>
+    <tbody>${riderRows}</tbody>
+  </table>` : ''}
+
+  ${sum.itemsSold.length > 0 ? `
+  <div class="sec-title">Items Sold Summary</div>
+  <table class="grid">
+    <thead><tr><th>Item</th><th class="num cnt">Qty</th><th class="num">Total</th></tr></thead>
+    <tbody>${itemRows}</tbody>
+  </table>` : ''}
+
+  <table class="totals">
+    <tr><td>Collected Cash (Paid)</td><td class="val">Rs. ${fmtMoney0(sum.paidSales)}</td></tr>
+    <tr><td>Pending / COD</td><td class="val">Rs. ${fmtMoney0(sum.unpaidSales)}</td></tr>
+    ${sum.totalDiscount > 0 ? `<tr><td>Total Discounts</td><td class="val">-Rs. ${fmtMoney0(sum.totalDiscount)}</td></tr>` : ''}
+    ${sum.totalDelivery > 0 ? `<tr><td>Delivery Charges</td><td class="val">Rs. ${fmtMoney0(sum.totalDelivery)}</td></tr>` : ''}
+    <tr class="grand"><td>TOTAL SHIFT SALES</td><td class="val">Rs. ${fmtMoney0(sum.grossSales)}</td></tr>
+  </table>
+
+  <div class="foot">END OF SHIFT REPORT · https://agha.pizza</div>
+  <div class="foot-row"><span>${esc(nowStamp)}</span><span>SiyanTech</span></div>
+</body>
+</html>`;
+}
+

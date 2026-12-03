@@ -37,7 +37,11 @@ export function ThermalBillCard({
     order.source === 'MOBILE_APP' ||
     order.source === 'WHATSAPP';
   const waiter = !isOnlineSource ? (order.waiterName || '').trim() : '';
-  const cashier = (cashierName || 'CASHIER').toUpperCase();
+  const cashier = (order.cashierName || cashierName || 'CASHIER').toUpperCase();
+  const cashBy =
+    order.paymentStatus === 'Paid' && order.collectedBy
+      ? order.collectedBy.trim().toUpperCase()
+      : '';
 
   const svcKot =
     order.serviceType === 'DINE_IN'
@@ -265,6 +269,12 @@ export function ThermalBillCard({
           <span className="font-bold">Cashier:</span>
           <span className="font-medium">{cashier}</span>
         </div>
+        {cashBy && (
+          <div className={`grid gap-1 ${is58 ? 'grid-cols-[64px_1fr]' : 'grid-cols-[80px_1fr]'}`}>
+            <span className="font-bold">Cash By:</span>
+            <span className="font-semibold">{cashBy}</span>
+          </div>
+        )}
         {waiter && (
           <div className={`grid gap-1 ${is58 ? 'grid-cols-[64px_1fr]' : 'grid-cols-[80px_1fr]'}`}>
             <span className="font-bold">Waiter:</span>
@@ -275,7 +285,7 @@ export function ThermalBillCard({
           <span className="font-bold">Service Type:</span>
           <span className="font-medium">{svcRec}</span>
         </div>
-        {order.serviceType === 'DELIVERY' && order.riderName && (
+        {order.riderName && (
           <div className={`grid gap-1 ${is58 ? 'grid-cols-[64px_1fr]' : 'grid-cols-[80px_1fr]'}`}>
             <span className="font-bold">Rider:</span>
             <span className="font-medium">{order.riderName}</span>

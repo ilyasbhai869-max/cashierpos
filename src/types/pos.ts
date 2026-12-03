@@ -118,6 +118,9 @@ export interface PosOrder {
   riderName?: string | null;
   riderStatus?: 'Assigned' | 'Accepted' | 'Out for Delivery' | 'Delivered' | null;
   waiterName?: string | null;
+  cashierName?: string | null;
+  collectedBy?: string | null;
+  collectedById?: number | null;
   items: {
     name: string;
     category?: string;

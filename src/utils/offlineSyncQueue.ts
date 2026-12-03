@@ -9,6 +9,9 @@ export interface OfflineCreateOrderPayload {
   customerPhone: string;
   deliveryAddress: string;
   riderId: number | null;
+  cashierId?: number;
+  cashierName?: string;
+  collectedBy?: string;
   discount: number;
   deliveryCharge: number;
   notes: string;
@@ -37,6 +40,8 @@ export type OfflineSyncItem =
       type: 'take_payment';
       createdAt: string;
       orderId: number;
+      collectedById?: number;
+      collectedBy?: string;
     }
   | {
       id: string;

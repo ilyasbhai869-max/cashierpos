@@ -545,6 +545,18 @@ function mapApiOrders(rawOrders: unknown): PosOrder[] {
       riderName: o.rider_name ? String(o.rider_name) : null,
       riderStatus: (o.rider_status as PosOrder['riderStatus']) || null,
       waiterName: isOnlineSource ? null : o.waiter_name ? String(o.waiter_name).trim() || null : null,
+      cashierName: o.cashier_name ? String(o.cashier_name).trim() || null : null,
+      collectedBy:
+        (o.collected_by
+          ? String(o.collected_by).trim()
+          : o.paid_by_name
+          ? String(o.paid_by_name).trim()
+          : o.marked_paid_by
+          ? String(o.marked_paid_by).trim()
+          : String(o.payment_status) === 'Paid' && o.cashier_name
+          ? String(o.cashier_name).trim()
+          : '') || null,
+      collectedById: o.collected_by_id ? Number(o.collected_by_id) : null,
       items: Array.isArray(o.items)
         ? (o.items as Record<string, unknown>[]).map((it) => ({
             name: String(it.item_name || it.name || 'Item'),
@@ -937,6 +949,8 @@ export async function remoteCreateOrderApi(
     deliveryAddress: string;
     riderId: number | null;
     cashierId?: number;
+    cashierName?: string;
+    collectedBy?: string;
     source?: OrderSource;
     discount: number;
     deliveryCharge: number;
@@ -955,6 +969,8 @@ export async function remoteCreateOrderApi(
       action: 'create_order',
       source: payload.source || 'POS',
       cashier_id: payload.cashierId || 0,
+      cashier_name: payload.cashierName || '',
+      collected_by: payload.paidNow ? payload.collectedBy || payload.cashierName || '' : '',
       service_type: payload.serviceType,
       table_number: payload.tableNumber || '',
       customer_name: payload.customerName,
@@ -1152,14 +1168,23 @@ export async function remoteToggleRiderApi(
 export async function remoteTakePaymentApi(
   serverUrl: string,
   token: string,
-  orderId: number
+  orderId: number,
+  collectedById?: number,
+  collectedByName?: string
 ): Promise<void> {
   if (!token.trim()) return;
   const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/pos-desktop.php`;
   await fetch(endpoint, {
     method: 'POST',
     headers: buildHeaders(token),
-    body: JSON.stringify({ action: 'take_payment', order_id: orderId }),
+    body: JSON.stringify({
+      action: 'take_payment',
+      order_id: orderId,
+      collected_by_id: collectedById || 0,
+      collected_by: collectedByName || '',
+      cashier_id: collectedById || 0,
+      cashier_name: collectedByName || '',
+    }),
     signal: AbortSignal.timeout(5000),
   });
 }

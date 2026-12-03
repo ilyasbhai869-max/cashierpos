@@ -79,7 +79,11 @@ import {
   formatKarachiReceiptStamp,
   useKarachiClock,
 } from './utils/karachiTime';
-import { buildThermalTicketHtml } from './utils/thermalPrintHtml';
+import {
+  buildShiftReportLines,
+  buildShiftReportThermalHtml,
+  buildThermalTicketHtml,
+} from './utils/thermalPrintHtml';
 import {
   OfflineSyncItem,
   readOfflineSyncQueue,
@@ -260,13 +264,16 @@ function buildTicketLines(
     { text: divider },
     { text: kv('Receipt #', order.orderNumber), bold: true },
     { text: kv('Date:', stamp) },
-    { text: kv('Cashier:', cashierName.toUpperCase()) },
+    { text: kv('Cashier:', (order.cashierName || cashierName).toUpperCase()) },
   ];
+  if (order.paymentStatus === 'Paid' && order.collectedBy) {
+    lines.push({ text: kv('Cash By:', order.collectedBy.toUpperCase()) });
+  }
   if (waiter) {
     lines.push({ text: kv('Waiter:', waiter) });
   }
   lines.push({ text: kv('Service:', svcRec) });
-  if (order.serviceType === 'DELIVERY' && order.riderName) {
+  if (order.riderName) {
     lines.push({ text: kv('Rider:', order.riderName) });
   }
   lines.push({ text: kv('Customer:', (order.customerName || 'WALK-IN').toUpperCase()) });
@@ -663,7 +670,13 @@ export default function App() {
                 localToRemoteOrderId.get(item.orderId) ??
                 localToRemoteIdRef.current.get(item.orderId) ??
                 item.orderId;
-              await remoteTakePaymentApi(targetUrl, targetToken, targetOrderId);
+              await remoteTakePaymentApi(
+                targetUrl,
+                targetToken,
+                targetOrderId,
+                item.collectedById,
+                item.collectedBy
+              );
             } else if (item.type === 'update_status') {
               const targetOrderId =
                 localToRemoteOrderId.get(item.orderId) ??
@@ -731,14 +744,30 @@ export default function App() {
           )
           .map((i) => i.localOrderId)
       );
-      if (unsyncedCreateIds.size > 0) {
-        setOrders((prev) => {
-          const pendingLocalOrders = prev.filter((o) => unsyncedCreateIds.has(o.id));
-          return [...pendingLocalOrders, ...visibleRemoteOrders];
+      setOrders((prev) => {
+        const prevById = new Map(prev.map((p) => [p.id, p]));
+        const mergedRemote = visibleRemoteOrders.map((ro) => {
+          const existing = prevById.get(ro.id);
+          if (!existing) return ro;
+          return {
+            ...ro,
+            cashierName: ro.cashierName || existing.cashierName || null,
+            collectedBy:
+              ro.paymentStatus === 'Paid'
+                ? ro.collectedBy || existing.collectedBy || null
+                : ro.collectedBy || null,
+            collectedById:
+              ro.paymentStatus === 'Paid'
+                ? ro.collectedById ?? existing.collectedById ?? null
+                : ro.collectedById ?? null,
+          };
         });
-      } else {
-        setOrders(visibleRemoteOrders);
-      }
+        if (unsyncedCreateIds.size > 0) {
+          const pendingLocalOrders = prev.filter((o) => unsyncedCreateIds.has(o.id));
+          return [...pendingLocalOrders, ...mergedRemote];
+        }
+        return mergedRemote;
+      });
     },
     [pushOnlineOrderToast]
   );
@@ -965,7 +994,7 @@ export default function App() {
         : [];
 
     const targetLabel = rolePrinters.length > 0 ? rolePrinters.join(', ') : 'Windows Default';
-    const cashier = session?.username || 'CASHIER';
+    const cashier = order.cashierName || session?.username || 'CASHIER';
     const lines = buildTicketLines(enrichedOrder, kind, bridgeSettings, cashier, kotBadge);
     const html = buildThermalTicketHtml(enrichedOrder, kind, bridgeSettings, {
       cashierName: cashier,
@@ -1001,6 +1030,92 @@ export default function App() {
         });
       }
     }
+  };
+
+  const handlePrintShiftReport = (paperWidthMm: 58 | 80 = 58) => {
+    const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+    const cashier = session?.username || 'MANAGER';
+    const rolePrinters = bridgeSettings.receiptPrinters?.length
+      ? bridgeSettings.receiptPrinters
+      : bridgeSettings.cashierPrinterName
+      ? [bridgeSettings.cashierPrinterName]
+      : [];
+    const targetLabel = rolePrinters.length > 0 ? rolePrinters.join(', ') : 'Windows Default';
+
+    const lines = buildShiftReportLines(orders, bridgeSettings, {
+      cashierName: cashier,
+      paperWidthMm,
+    });
+    const electronHtml = buildShiftReportThermalHtml(orders, bridgeSettings, {
+      cashierName: cashier,
+      logoDataUrl: '__AGHA_LOGO__',
+      paperWidthMm,
+    });
+
+    const job: PrintQueueJob = {
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      orderId: 0,
+      orderNumber: `Z-REPORT-${paperWidthMm}MM`,
+      kind: 'receipt',
+      source: 'POS',
+      printerName: targetLabel,
+      status: 'printed',
+      lines,
+      createdAt: now,
+      completedAt: now,
+    };
+    setPrintQueue((prev) => [job, ...prev].slice(0, 50));
+
+    if (window.aghaDesktop?.printTicket) {
+      const dispatchTargets = rolePrinters.length > 0 ? rolePrinters : [''];
+      for (const pName of dispatchTargets) {
+        void window.aghaDesktop.printTicket({
+          kind: 'receipt',
+          printer_name: pName || undefined,
+          paper_width_mm: paperWidthMm,
+          lines,
+          html: electronHtml,
+        });
+      }
+      return;
+    }
+
+    const browserHtml = buildShiftReportThermalHtml(orders, bridgeSettings, {
+      cashierName: cashier,
+      logoDataUrl: logoSrc,
+      paperWidthMm,
+    });
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    iframe.setAttribute('aria-hidden', 'true');
+
+    const cleanup = () => {
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe);
+      }
+    };
+
+    iframe.onload = () => {
+      try {
+        const win = iframe.contentWindow;
+        if (win) {
+          win.addEventListener('afterprint', cleanup, { once: true });
+          win.focus();
+          win.print();
+        }
+      } catch {
+        window.print();
+      }
+      setTimeout(cleanup, 15000);
+    };
+
+    document.body.appendChild(iframe);
+    iframe.srcdoc = browserHtml;
   };
 
   const upsertCustomerFromOrder = (name: string, phone: string, address: string) => {
@@ -1081,6 +1196,9 @@ export default function App() {
       riderId: riderObj ? riderObj.id : null,
       riderName: riderObj ? riderObj.name : null,
       riderStatus: riderObj ? 'Assigned' : null,
+      cashierName: session?.username || 'CASHIER',
+      collectedBy: payload.paidNow ? session?.username || 'CASHIER' : null,
+      collectedById: payload.paidNow ? session?.id || null : null,
       items: payload.items.map((i) => ({
         name: i.name,
         category: i.isDeal ? 'Deals' : menu.find((m) => m.id === i.productId)?.category || 'ITEMS',
@@ -1122,6 +1240,8 @@ export default function App() {
       const remotePayload = {
         source: 'POS' as const,
         cashierId: session?.id || 0,
+        cashierName: session?.username || 'CASHIER',
+        collectedBy: payload.paidNow ? session?.username || 'CASHIER' : '',
         serviceType: payload.serviceType,
         tableNumber: payload.tableNumber,
         customerName: payload.customerName,
@@ -1228,6 +1348,12 @@ export default function App() {
       notes: mergedNotes,
       paymentStatus: payload.paidNow ? 'Paid' : target.paymentStatus,
       paymentMethod: payload.paidNow ? 'Cash' : target.paymentMethod,
+      collectedBy: payload.paidNow
+        ? target.collectedBy || session?.username || 'CASHIER'
+        : target.collectedBy,
+      collectedById: payload.paidNow
+        ? target.collectedById ?? session?.id ?? null
+        : target.collectedById,
       kotPrintCount:
         payload.printMode === 'kot' ? target.kotPrintCount + 1 : target.kotPrintCount,
       receiptPrintCount:
@@ -1369,6 +1495,8 @@ export default function App() {
 
   const handleTakePayment = (orderId: number) => {
     const resolvedId = localToRemoteIdRef.current.get(orderId) ?? orderId;
+    const collectorName = session?.username || 'CASHIER';
+    const collectorId = session?.id || undefined;
     setOrders((prev) =>
       prev.map((o) => {
         if (o.id !== resolvedId && o.id !== orderId) return o;
@@ -1376,6 +1504,8 @@ export default function App() {
           ...o,
           paymentStatus: 'Paid',
           paymentMethod: 'Cash',
+          collectedBy: collectorName,
+          collectedById: collectorId ?? null,
           receiptPrintCount: o.receiptPrintCount + 1,
         };
         enqueuePrintJob(paidOrder, 'receipt');
@@ -1388,13 +1518,19 @@ export default function App() {
         type: 'take_payment',
         createdAt: formatKarachiBillStamp(),
         orderId: resolvedId,
+        collectedById: collectorId,
+        collectedBy: collectorName,
       };
       if (!navigator.onLine) {
         enqueueOfflineAction(queueEntry);
       } else {
-        remoteTakePaymentApi(bridgeSettings.serverUrl, bridgeSettings.bridgeToken, resolvedId).catch(
-          () => enqueueOfflineAction(queueEntry)
-        );
+        remoteTakePaymentApi(
+          bridgeSettings.serverUrl,
+          bridgeSettings.bridgeToken,
+          resolvedId,
+          collectorId,
+          collectorName
+        ).catch(() => enqueueOfflineAction(queueEntry));
       }
     }
   };
@@ -2251,6 +2387,10 @@ export default function App() {
           {activeTab === 'reports' && (
             <NightClosePanel
               orders={orders}
+              settings={bridgeSettings}
+              cashierName={session.username}
+              logoSrc={logoSrc}
+              onPrintThermalReport={handlePrintShiftReport}
               onNightClearOrders={handleNightClearOrders}
             />
           )}
