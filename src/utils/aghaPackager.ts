@@ -4101,6 +4101,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   build-exe:
@@ -4111,12 +4112,12 @@ jobs:
       ELECTRON_BUILDER_ALLOW_UNRESOLVED_DEPENDENCIES: 'true'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install project dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
@@ -4138,15 +4139,6 @@ jobs:
           npx electron-builder --win nsis portable --config electron-builder.json --publish never
           Get-ChildItem -Path release -Filter *.exe
 
-      - name: Upload .EXE Build Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: Agha-POS-Windows-EXE
-          if-no-files-found: error
-          path: |
-            release/Agha-POS-Setup.exe
-            release/Agha-POS-Portable.exe
-
       - name: Publish Direct .EXE Download Release
         id: release_step
         continue-on-error: true
@@ -4161,11 +4153,50 @@ jobs:
           draft: false
           prerelease: false
           make_latest: true
+          overwrite_files: true
           files: |
             release/Agha-POS-Setup.exe
             release/Agha-POS-Portable.exe
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean Old Actions Artifacts to Free Storage Quota
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          \$headers = @{
+            Authorization = "Bearer \$env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+          }
+          \$resp = Invoke-RestMethod -Uri "\$env:GITHUB_API_URL/repos/\$env:GITHUB_REPOSITORY/actions/artifacts?per_page=100" -Headers \$headers
+          foreach (\$art in \$resp.artifacts) {
+            Invoke-RestMethod -Method Delete -Uri "\$env:GITHUB_API_URL/repos/\$env:GITHUB_REPOSITORY/actions/artifacts/\$(\$art.id)" -Headers \$headers | Out-Null
+          }
+
+      - name: Upload .EXE Build Artifacts
+        id: artifact_step
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: Agha-POS-Windows-EXE
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            release/Agha-POS-Setup.exe
+            release/Agha-POS-Portable.exe
+
+      - name: Verify Download Availability
+        shell: pwsh
+        run: |
+          if ("\${{ steps.release_step.outcome }}" -ne "success" -and "\${{ steps.artifact_step.outcome }}" -ne "success") {
+            Write-Error "Both GitHub Release upload and Actions Artifact upload failed. Enable Read and write permissions in Repo Settings -> Actions -> General, or delete old Artifacts in Settings -> Billing."
+            exit 1
+          }
+          if ("\${{ steps.artifact_step.outcome }}" -ne "success") {
+            Write-Host "NOTE: Actions Artifact quota was full, so download .EXE files directly from GitHub -> Releases -> 'latest'!"
+          }
 `;
 }
 
@@ -4443,6 +4474,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   build-windows-exe:
@@ -4451,30 +4483,51 @@ jobs:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
       ELECTRON_BUILDER_ALLOW_UNRESOLVED_DEPENDENCIES: 'true'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v5
         with:
-          node-version: '20'
+          node-version: '22'
       - run: npm install --legacy-peer-deps --no-audit --no-fund
       - run: npx electron-builder --win nsis portable --publish never
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Agha-POS-Windows-EXE
-          if-no-files-found: error
-          path: |
-            release/Agha-POS-Setup.exe
-            release/Agha-POS-Portable.exe
-      - uses: softprops/action-gh-release@v2
+      - id: release_step
         continue-on-error: true
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: Agha POS Windows Desktop (.EXE)
           make_latest: true
+          overwrite_files: true
           files: |
             release/Agha-POS-Setup.exe
             release/Agha-POS-Portable.exe
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+      - continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          \$headers = @{ Authorization = "Bearer \$env:GH_TOKEN"; Accept = "application/vnd.github+json" }
+          \$resp = Invoke-RestMethod -Uri "\$env:GITHUB_API_URL/repos/\$env:GITHUB_REPOSITORY/actions/artifacts?per_page=100" -Headers \$headers
+          foreach (\$art in \$resp.artifacts) {
+            Invoke-RestMethod -Method Delete -Uri "\$env:GITHUB_API_URL/repos/\$env:GITHUB_REPOSITORY/actions/artifacts/\$(\$art.id)" -Headers \$headers | Out-Null
+          }
+      - id: artifact_step
+        continue-on-error: true
+        uses: actions/upload-artifact@v6
+        with:
+          name: Agha-POS-Windows-EXE
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            release/Agha-POS-Setup.exe
+            release/Agha-POS-Portable.exe
+      - shell: pwsh
+        run: |
+          if ("\${{ steps.release_step.outcome }}" -ne "success" -and "\${{ steps.artifact_step.outcome }}" -ne "success") {
+            Write-Error "Both Release upload and Artifact upload failed."
+            exit 1
+          }
 `;
 
   const readmeTxt = `AGHA POS — GITHUB DIRECT .EXE BUILD GUIDE
