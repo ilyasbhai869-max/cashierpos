@@ -259,6 +259,7 @@ export const DEFAULT_BRIDGE_SETTINGS: PrinterBridgeSettings = {
   paperWidthMm: 80,
   pollIntervalSec: 4,
   autoPrintEnabled: true,
+  soundAlertsEnabled: true,
   restaurantName: 'AGHA PIZZA & FOOD CENTRE',
   restaurantAddress: 'Main RCD Road, Near Lucky Medical, Hub',
   restaurantPhone: '085-3371312 / 085-3371313',

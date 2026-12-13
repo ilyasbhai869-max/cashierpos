@@ -122,8 +122,18 @@ if (!function_exists('agha_set_setting')) {
 if (!function_exists('next_daily_order_number')) {
     function next_daily_order_number(PDO $pdo): string
     {
+        $prefix = 'AGH-' . date('ymd') . '-';
         $count = (int)$pdo->query("SELECT COUNT(*) FROM ilayas_orders WHERE DATE(created_at) = CURRENT_DATE")->fetchColumn();
-        return 'AGH-' . date('ymd') . '-' . str_pad((string)($count + 1), 3, '0', STR_PAD_LEFT);
+        $seq = max(1, $count + 1);
+        $chk = $pdo->prepare('SELECT 1 FROM ilayas_orders WHERE order_number = ? LIMIT 1');
+        for ($i = 0; $i < 50; $i++) {
+            $candidate = $prefix . str_pad((string)($seq + $i), 3, '0', STR_PAD_LEFT);
+            $chk->execute([$candidate]);
+            if ($chk->fetchColumn() === false) {
+                return $candidate;
+            }
+        }
+        return $prefix . date('His') . '-' . random_int(10, 99);
     }
 }
 `;
@@ -242,6 +252,27 @@ $isManagerOrSuperAdmin = static function (string $role): bool {
     return in_array(strtolower(trim($role)), ['manager', 'super admin', 'superadmin', 'admin'], true);
 };
 
+$readBranchLocation = static function () use ($readSetting): array {
+    $latStr = $readSetting('restaurant_lat');
+    $lngStr = $readSetting('restaurant_lng');
+    $addr = $readSetting('restaurant_address');
+    $mode = $readSetting('restaurant_location_mode');
+    $updatedAt = $readSetting('restaurant_location_updated_at');
+    $lat = is_numeric($latStr) ? (float)$latStr : 25.0219;
+    $lng = is_numeric($lngStr) ? (float)$lngStr : 66.8981;
+    if (abs($lat) > 90 || abs($lng) > 180 || ($lat == 0.0 && $lng == 0.0)) {
+        $lat = 25.0219;
+        $lng = 66.8981;
+    }
+    return [
+        'latitude' => $lat,
+        'longitude' => $lng,
+        'address' => $addr !== '' ? $addr : 'Main RCD Road, Near Lucky Medical, Hub Chowki',
+        'mode' => $mode !== '' ? $mode : 'default',
+        'updated_at' => $updatedAt !== '' ? $updatedAt : null,
+    ];
+};
+
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET') {
     $action = trim((string)($_GET['action'] ?? 'ping'));
     try {
@@ -332,6 +363,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET') {
             'has_bridge_token' => $readSetting('cashier_printer_bridge_token') !== '',
             'kitchen_printer_name' => $readSetting('kitchen_printer_name'),
             'cashier_printer_name' => $readSetting('cashier_printer_name'),
+            'branch_location' => $readBranchLocation(),
             'server_time' => date('Y-m-d H:i:s'),
         ]);
     } catch (Throwable $e) {
@@ -355,7 +387,7 @@ if ($username === '' || $password === '') {
 
 try {
     $pdo = db();
-    $stmt = $pdo->prepare('SELECT id, username, password_hash, role, active FROM ilayas_admins WHERE username = ? LIMIT 1');
+    $stmt = $pdo->prepare('SELECT id, username, password_hash, role, active FROM ilayas_admins WHERE LOWER(TRIM(username)) = LOWER(?) LIMIT 1');
     $stmt->execute([$username]);
     $admin = $stmt->fetch();
 
@@ -406,6 +438,7 @@ try {
         'shop_closed' => !$shopOpen,
         'kitchen_printer_name' => $readSetting('kitchen_printer_name'),
         'cashier_printer_name' => $readSetting('cashier_printer_name'),
+        'branch_location' => $readBranchLocation(),
     ]);
 } catch (Throwable $e) {
     $aghaSend([
@@ -427,33 +460,45 @@ declare(strict_types=1);
  * Mobile App, Waiter tablets, and Desktop POS all print to the SAME connected printer.
  */
 
+@ini_set('display_errors', '0');
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, X-Printer-Token, Authorization');
 header('Content-Type: application/json; charset=utf-8');
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') { http_response_code(204); exit; }
 
+ob_start();
 $bootstrapPath = dirname(__DIR__, 2) . '/includes/bootstrap.php';
 if (is_file($bootstrapPath)) {
     require $bootstrapPath;
 } else {
     require dirname(__DIR__, 2) . '/includes/db.php';
 }
+if (ob_get_level() > 0) {
+    @ob_end_clean();
+}
 
 header('Access-Control-Allow-Origin: *');
 header('Content-Type: application/json; charset=utf-8');
 
-$providedToken = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? ''));
-$bridgeToken = trim((string)setting('cashier_printer_bridge_token'));
-if ($providedToken === '' || $bridgeToken === '' || !hash_equals($bridgeToken, $providedToken)) {
-    http_response_code(403);
-    echo json_encode(['ok' => false, 'error' => 'Invalid X-Printer-Token.']);
-    exit;
-}
-
 $raw = file_get_contents('php://input');
 $json = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
 $input = is_array($json) ? $json : $_POST;
+
+$authHeader = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '');
+$bearerToken = stripos($authHeader, 'Bearer ') === 0 ? trim(substr($authHeader, 7)) : '';
+$providedToken = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? $_SERVER['REDIRECT_HTTP_X_PRINTER_TOKEN'] ?? $bearerToken ?: ($input['token'] ?? '')));
+$readSyncSetting = static function (string $key): string {
+    if (function_exists('setting')) return trim((string)setting($key));
+    if (function_exists('agha_setting')) return trim((string)agha_setting($key));
+    return '';
+};
+$bridgeToken = $readSyncSetting('cashier_printer_bridge_token');
+if ($providedToken === '' || $bridgeToken === '' || !hash_equals($bridgeToken, $providedToken)) {
+    http_response_code(403);
+    echo json_encode(['ok' => false, 'error' => 'Invalid or missing X-Printer-Token.']);
+    exit;
+}
 
 $kitchen = trim((string)($input['kitchen_printer_name'] ?? ''));
 $cashier = trim((string)($input['cashier_printer_name'] ?? ''));
@@ -477,8 +522,8 @@ $upsert->execute(['paper_width_mm', $paperWidthMm]);
 
 echo json_encode([
     'ok' => true,
-    'kitchen_printer_name' => $kitchen ?: trim((string)setting('kitchen_printer_name')),
-    'cashier_printer_name' => $cashier ?: trim((string)setting('cashier_printer_name')),
+    'kitchen_printer_name' => $kitchen !== '' ? $kitchen : $readSyncSetting('kitchen_printer_name'),
+    'cashier_printer_name' => $cashier !== '' ? $cashier : $readSyncSetting('cashier_printer_name'),
     'paper_width_mm' => (int)$paperWidthMm,
     'message' => 'Unified printer saved on agha.pizza for Website, Mobile App, and Desktop POS.',
 ], JSON_UNESCAPED_UNICODE);
@@ -490,35 +535,93 @@ export function buildUpdatedPrinterQueuePhp(): string {
 declare(strict_types=1);
 date_default_timezone_set('Asia/Karachi');
 
+@ini_set('display_errors', '0');
+$GLOBALS['__agha_pq_sent'] = false;
+
 header('Access-Control-Allow-Origin: *');
 header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, X-Printer-Token, Authorization');
 header('Content-Type: application/json; charset=utf-8');
-if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') { http_response_code(204); exit; }
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
+    $GLOBALS['__agha_pq_sent'] = true;
+    http_response_code(204);
+    exit;
+}
 
+$reply = static function (array $data, int $status = 200): void {
+    $GLOBALS['__agha_pq_sent'] = true;
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    if (!headers_sent()) {
+        header('Access-Control-Allow-Origin: *');
+        header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+        header('Access-Control-Allow-Headers: Content-Type, X-Printer-Token, Authorization');
+        header('Content-Type: application/json; charset=utf-8');
+    }
+    http_response_code($status);
+    $encoded = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    if ($encoded === false) {
+        $encoded = json_encode(['ok' => false, 'error' => 'JSON encode error: ' . json_last_error_msg()]);
+    }
+    echo $encoded;
+    exit;
+};
+
+register_shutdown_function(static function (): void {
+    if (!empty($GLOBALS['__agha_pq_sent'])) return;
+    $err = error_get_last();
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+    if (!headers_sent()) {
+        header('Access-Control-Allow-Origin: *');
+        header('Content-Type: application/json; charset=utf-8');
+    }
+    http_response_code(500);
+    echo json_encode([
+        'ok' => false,
+        'error' => $err ? ($err['message'] . ' in ' . basename((string)$err['file']) . ':' . $err['line']) : 'printer-queue.php exited unexpectedly.',
+    ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+});
+
+ob_start();
 $bootstrapPath = dirname(__DIR__, 2) . '/includes/bootstrap.php';
 if (is_file($bootstrapPath)) {
     require $bootstrapPath;
 } else {
     require dirname(__DIR__, 2) . '/includes/db.php';
 }
-
-header('Access-Control-Allow-Origin: *');
-header('Content-Type: application/json; charset=utf-8');
-
-$reply = static function (array $data, int $status = 200): void {
-    http_response_code($status);
-    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
-    exit;
-};
+if (ob_get_level() > 0) {
+    @ob_end_clean();
+}
 
 $rawInput = file_get_contents('php://input');
 $jsonBody = is_string($rawInput) && $rawInput !== '' ? json_decode($rawInput, true) : null;
 if (!is_array($jsonBody)) $jsonBody = [];
 
 $action = (string)($_POST['action'] ?? $_GET['action'] ?? $jsonBody['action'] ?? '');
-$providedToken = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? $_POST['token'] ?? $jsonBody['token'] ?? ''));
-$bridgeToken = trim((string)setting('cashier_printer_bridge_token'));
+$authHeader = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '');
+$bearerToken = stripos($authHeader, 'Bearer ') === 0 ? trim(substr($authHeader, 7)) : '';
+$providedToken = trim((string)(
+    $_SERVER['HTTP_X_PRINTER_TOKEN']
+    ?? $_SERVER['REDIRECT_HTTP_X_PRINTER_TOKEN']
+    ?? $bearerToken
+    ?: ($_POST['token'] ?? $_GET['token'] ?? $jsonBody['token'] ?? '')
+));
+$aghaPqSetting = static function (string $key, string $default = ''): string {
+    if (function_exists('setting')) {
+        $v = trim((string)setting($key, $default));
+        return $v !== '' ? $v : $default;
+    }
+    if (function_exists('agha_setting')) {
+        $v = trim((string)agha_setting($key, $default));
+        return $v !== '' ? $v : $default;
+    }
+    return $default;
+};
+
+$bridgeToken = $aghaPqSetting('cashier_printer_bridge_token');
 
 // Persistent monotonic order watermark cursor in ilayas_settings (ZERO time-based expiry: old orders are never swept up, new orders never expire)
 function agha_read_print_cursor(PDO $pdo): ?int {
@@ -562,13 +665,316 @@ function agha_get_or_init_print_cursor(PDO $pdo): int {
     return $latestId;
 }
 
-// 1) PC Bridge, Website & Mobile App Auto-Print Endpoints (authenticated by X-Printer-Token)
+// Declare print-queue helper BEFORE action handlers so conditional definition runs before exit()
+if (!function_exists('agha_enqueue_order_print_jobs')) {
+    function agha_enqueue_order_print_jobs(
+        PDO $pdo,
+        int $orderId,
+        string $kind,
+        int $actorId,
+        string $waiterOverride = '',
+        string $customPayloadRaw = '',
+        bool $allowDuplicate = false,
+        int $paperWidthOverride = 0
+    ): array {
+        $oStmt = $pdo->prepare(
+            "SELECT o.*, t.table_number, c.name customer_name, c.phone,
+                    w.username waiter_name, ca.username cashier_name, rd.display_name rider_name
+             FROM ilayas_orders o
+             LEFT JOIN ilayas_tables t ON t.id=o.table_id
+             LEFT JOIN ilayas_customers c ON c.id=o.customer_id
+             LEFT JOIN ilayas_admins w ON w.id=o.waiter_id
+             LEFT JOIN ilayas_admins ca ON ca.id=o.cashier_id
+             LEFT JOIN ilayas_riders rd ON rd.id=o.rider_id
+             WHERE o.id=?"
+        );
+        $oStmt->execute([$orderId]);
+        $order = $oStmt->fetch();
+        if (!$order) return [];
+
+        $collectedBy = trim((string)($order['collected_by'] ?? ''));
+        if ($collectedBy === '' && !empty($order['collected_by_id'])) {
+            try {
+                $cbQ = $pdo->prepare('SELECT username FROM ilayas_admins WHERE id=? LIMIT 1');
+                $cbQ->execute([(int)$order['collected_by_id']]);
+                $cbName = $cbQ->fetchColumn();
+                if ($cbName !== false) $collectedBy = trim((string)$cbName);
+            } catch (Throwable $ignore) {}
+        }
+        if ($collectedBy === '' && (string)($order['payment_status'] ?? '') === 'Paid') {
+            try {
+                $pQ = $pdo->prepare('SELECT a.username FROM ilayas_payments p LEFT JOIN ilayas_admins a ON a.id=p.received_by WHERE p.order_id=? ORDER BY p.id DESC LIMIT 1');
+                $pQ->execute([$orderId]);
+                $pName = $pQ->fetchColumn();
+                if ($pName !== false) $collectedBy = trim((string)$pName);
+            } catch (Throwable $ignore) {}
+            if ($collectedBy === '') {
+                $collectedBy = trim((string)($order['cashier_name'] ?? ''));
+            }
+        }
+
+        $iStmt = $pdo->prepare(
+            "SELECT i.item_name, i.size_name, i.quantity, i.unit_price, i.line_total, i.notes,
+                    COALESCE(cat.name, CASE WHEN i.product_id IS NULL THEN 'DEALS' ELSE 'ITEMS' END) AS category_name
+             FROM ilayas_order_items i
+             LEFT JOIN ilayas_products p ON p.id=i.product_id
+             LEFT JOIN ilayas_categories cat ON cat.id=p.category_id
+             WHERE i.order_id=?
+             ORDER BY cat.sort_order, cat.name, i.id"
+        );
+        $iStmt->execute([$orderId]);
+        $items = $iStmt->fetchAll();
+        if (!$items) return [];
+
+        $readSettingFn = static function (string $key, string $default = '') use ($pdo): string {
+            try {
+                $st = $pdo->prepare('SELECT setting_value FROM ilayas_settings WHERE setting_key=? LIMIT 1');
+                $st->execute([$key]);
+                $v = $st->fetchColumn();
+                if ($v !== false && trim((string)$v) !== '') return trim((string)$v);
+            } catch (Throwable $ignore) {}
+            if (function_exists('setting')) return trim((string)setting($key, $default)) ?: $default;
+            if (function_exists('agha_setting')) return trim((string)agha_setting($key, $default)) ?: $default;
+            return $default;
+        };
+
+        $rawPaperW = $paperWidthOverride > 0 ? (string)$paperWidthOverride : $readSettingFn('paper_width_mm', '80');
+        $paperWidthMm = ((int)$rawPaperW === 58) ? 58 : 80;
+        $W = $paperWidthMm <= 60 ? 30 : 42;
+        $center = static fn(string $s) => strlen($s) >= $W ? $s : str_repeat(' ', intdiv($W - strlen($s), 2)) . $s;
+        $lr = static function (string $l, string $r) use ($W): string {
+            $maxL = max(8, $W - strlen($r) - 1);
+            $l = substr($l, 0, $maxL);
+            return $l . str_repeat(' ', max(1, $W - strlen($l) - strlen($r))) . $r;
+        };
+        $kv = static fn(string $k, string $v) => str_pad($k, $paperWidthMm <= 60 ? 11 : 13, ' ') . $v;
+        $nameColW = $paperWidthMm <= 60 ? 12 : 19;
+        $row4 = static function (string $a, string $b, string $c, string $d) use ($nameColW, $paperWidthMm): string {
+            return str_pad(substr($a, 0, $nameColW), $nameColW, ' ')
+                . str_pad($b, 4, ' ', STR_PAD_LEFT)
+                . str_pad($c, $paperWidthMm <= 60 ? 6 : 8, ' ', STR_PAD_LEFT)
+                . str_pad($d, $paperWidthMm <= 60 ? 8 : 11, ' ', STR_PAD_LEFT);
+        };
+
+        $isOnlineSource = (empty($order['waiter_id']) && empty($order['cashier_id']))
+            || stripos((string)($order['source'] ?? ''), 'WEB') !== false
+            || stripos((string)($order['source'] ?? ''), 'MOBILE') !== false
+            || stripos((string)($order['notes'] ?? ''), '[WHATSAPP]') === 0;
+        $waiter = !$isOnlineSource
+            ? ($waiterOverride !== '' ? $waiterOverride : trim((string)($order['waiter_name'] ?? '')))
+            : '';
+        $cashierLabel = strtoupper(trim((string)($order['cashier_name'] ?? '')) ?: 'CASHIER');
+        $resolvedActorId = $actorId > 0
+            ? $actorId
+            : ((int)($order['waiter_id'] ?? 0) ?: (int)($order['cashier_id'] ?? 0));
+
+        $rawOrdType = strtoupper(trim((string)($order['order_type'] ?? $order['service_type'] ?? '')));
+        $hasDelivAddr = trim((string)($order['delivery_address'] ?? '')) !== '';
+        $hasTable = !empty($order['table_id']) || !empty($order['table_number']);
+        if (strpos($rawOrdType, 'DELIV') !== false) {
+            $normType = 'DELIVERY';
+        } elseif (strpos($rawOrdType, 'PICK') !== false || strpos($rawOrdType, 'TAKE') !== false) {
+            $normType = 'PICKUP';
+        } elseif (strpos($rawOrdType, 'DINE') !== false || $hasTable) {
+            $normType = 'DINE_IN';
+        } elseif ($hasDelivAddr || $isOnlineSource) {
+            $normType = 'DELIVERY';
+        } else {
+            $normType = 'DINE_IN';
+        }
+
+        $tableLabel = $order['table_number'] ? 'Table ' . $order['table_number'] : 'Table 1';
+        $svcKot = $normType === 'DINE_IN' ? 'DINE-IN' : ($normType === 'PICKUP' ? 'TAKEAWAY' : 'DELIVERY');
+        $svcRec = $normType === 'DINE_IN' ? 'Dine-In ' . $tableLabel : ($normType === 'PICKUP' ? 'Takeaway' : 'Delivery');
+        $nowPkt = (new DateTimeImmutable('now', new DateTimeZone('Asia/Karachi')))->format('d/m/Y g:i:sA');
+
+        $ticketItems = array_map(static fn($it) => [
+            'name' => (string)($it['item_name'] ?? ''),
+            'size_name' => $it['size_name'] ? (string)$it['size_name'] : null,
+            'category' => (string)($it['category_name'] ?? 'ITEMS'),
+            'qty' => (float)($it['quantity'] ?? 1),
+            'unit_price' => (float)($it['unit_price'] ?? 0),
+            'line_total' => (float)($it['line_total'] ?? 0),
+            'note' => trim((string)($it['notes'] ?? '')),
+        ], $items);
+
+        $ids = [];
+        $targets = $kind === 'both' ? ['kot', 'receipt'] : [$kind];
+        $dupCheck = $pdo->prepare(
+            "SELECT id FROM ilayas_printer_queue WHERE order_id=? AND job_kind=? AND status IN ('queued','printing','printed') LIMIT 1"
+        );
+        $ins = $pdo->prepare(
+            "INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status)
+             VALUES(?,?,?,?,?,?,'queued')"
+        );
+
+        foreach ($targets as $t) {
+            if (!$allowDuplicate) {
+                $dupCheck->execute([$orderId, $t]);
+                $existingId = $dupCheck->fetchColumn();
+                if ($existingId !== false) {
+                    $ids[] = (int)$existingId;
+                    continue;
+                }
+            }
+            $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM ilayas_printer_queue WHERE order_id=? AND job_kind=?");
+            $cntStmt->execute([$orderId, $t]);
+            $printCount = (int)$cntStmt->fetchColumn() + 1;
+
+            $payloadJson = '';
+            if ($kind !== 'both' && $customPayloadRaw !== '') {
+                $decoded = json_decode($customPayloadRaw, true);
+                if (is_array($decoded) && is_array($decoded['lines'] ?? null)) {
+                    $payloadJson = json_encode($decoded, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+                }
+            }
+
+            if ($payloadJson === '') {
+                $lines = [];
+                if ($t === 'kot') {
+                    $lines[] = ['text' => '+' . str_repeat('-', $W - 2) . '+', 'size' => 10];
+                    $lines[] = ['text' => '|' . str_pad('KOT', $W - 2, ' ', STR_PAD_BOTH) . '|', 'bold' => true, 'size' => 14];
+                    $lines[] = ['text' => '+' . str_repeat('-', $W - 2) . '+', 'size' => 10];
+                    $lines[] = ['text' => $center($svcKot), 'bold' => true, 'size' => 12];
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $lr('Order #', (string)$order['order_number']), 'bold' => true];
+                    $lines[] = ['text' => $lr('Cashier', $cashierLabel), 'bold' => true];
+                    if ($normType === 'DINE_IN') {
+                        $lines[] = ['text' => $lr('Table #', $tableLabel), 'bold' => true];
+                    }
+                    if ($waiter !== '') {
+                        $lines[] = ['text' => $lr('Waiter', strtoupper($waiter)), 'bold' => true];
+                    }
+                    if ($normType === 'DELIVERY' && !empty($order['rider_name'])) {
+                        $lines[] = ['text' => $lr('Rider', (string)$order['rider_name']), 'bold' => true];
+                    }
+                    $lines[] = ['text' => $lr('Persons', (string)((int)($order['party_size'] ?? 0))), 'bold' => true];
+                    $lines[] = ['text' => $lr('Service Type', $svcKot), 'bold' => true];
+                    $lines[] = ['text' => str_repeat('.', $W)];
+
+                    $lastCat = null;
+                    foreach ($items as $it) {
+                        $cat = strtoupper((string)$it['category_name']);
+                        if ($cat !== $lastCat) {
+                            $lines[] = ['text' => $center($cat), 'bold' => true, 'size' => 11];
+                            $lines[] = ['text' => str_repeat('-', $W)];
+                            $lines[] = ['text' => $lr('Item Name', 'Qty'), 'bold' => true];
+                            $lines[] = ['text' => str_repeat('-', $W)];
+                            $lastCat = $cat;
+                        }
+                        $label = strtoupper((string)$it['item_name'] . ($it['size_name'] ? ' (' . $it['size_name'] . ')' : ''));
+                        $lines[] = ['text' => $lr($label, number_format((float)$it['quantity'], 2)), 'bold' => true, 'size' => 11];
+                        if (!empty($it['notes'])) {
+                            $lines[] = ['text' => '  NOTE: ' . $it['notes'], 'bold' => true, 'size' => 9];
+                        }
+                    }
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $lr($nowPkt, 'Print Count:' . $printCount), 'size' => 9];
+                } else {
+                    $totalQty = 0;
+                    foreach ($items as $it) { $totalQty += (int)$it['quantity']; }
+
+                    $lines[] = ['text' => $center('AGHA PIZZA'), 'bold' => true, 'size' => 14];
+                    $lines[] = ['text' => $center('Main RCD Road, Near Lucky Medical, Hub'), 'size' => 9];
+                    $lines[] = ['text' => $center('085-3371312 / 085-3371313'), 'size' => 9];
+                    $lines[] = ['text' => $center('Receipt'), 'bold' => true, 'size' => 13];
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $kv('Receipt #', (string)$order['order_number'])];
+                    $lines[] = ['text' => $kv('Date:', $nowPkt)];
+                    $lines[] = ['text' => $kv('Cashier:', $cashierLabel)];
+                    if ($waiter !== '') {
+                        $lines[] = ['text' => $kv('Waiter:', strtoupper($waiter))];
+                    }
+                    $lines[] = ['text' => $kv('Service Type:', $svcRec)];
+                    if (!empty($order['rider_name'])) {
+                        $lines[] = ['text' => $kv('Rider:', (string)$order['rider_name'])];
+                    }
+                    if ($collectedBy !== '') {
+                        $lines[] = ['text' => $kv('Paid By:', strtoupper($collectedBy))];
+                    }
+                    $lines[] = ['text' => $kv('Customer:', (string)($order['customer_name'] ?: 'WALK-IN'))];
+                    if (!empty($order['phone'])) $lines[] = ['text' => $kv('Phone:', (string)$order['phone'])];
+                    if ($normType === 'DELIVERY' && !empty($order['delivery_address'])) {
+                        $lines[] = ['text' => 'Address: ' . $order['delivery_address'], 'size' => 9];
+                    }
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $row4('Item Name', 'Qty', 'Price', 'Amount'), 'bold' => true];
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    foreach ($items as $it) {
+                        $label = strtoupper((string)$it['item_name'] . ($it['size_name'] ? ' (' . $it['size_name'] . ')' : ''));
+                        $lines[] = ['text' => $row4($label, (string)(int)$it['quantity'], number_format((float)$it['unit_price'], 0), number_format((float)$it['line_total'], 0))];
+                        if (strlen($label) > $nameColW) {
+                            $lines[] = ['text' => trim(substr($label, $nameColW))];
+                        }
+                        if (!empty($it['notes'])) {
+                            $lines[] = ['text' => '  NOTE: ' . $it['notes'], 'size' => 9];
+                        }
+                    }
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $lr('Total Items ' . number_format($totalQty, 2), number_format((float)($order['subtotal'] ?? $order['grand_total']), 2)), 'bold' => true, 'size' => 11];
+                    if ((float)($order['discount'] ?? 0) > 0) {
+                        $lines[] = ['text' => $lr('Discount', '-' . number_format((float)$order['discount'], 2)), 'size' => 10];
+                    }
+                    if ((float)($order['delivery_charge'] ?? 0) > 0) {
+                        $lines[] = ['text' => $lr('Delivery', number_format((float)$order['delivery_charge'], 2)), 'size' => 10];
+                    }
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $lr('Net Total', number_format((float)$order['grand_total'], 2)), 'bold' => true, 'size' => 12];
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $center('THANK YOU AND COME AGAIN'), 'bold' => true];
+                    $lines[] = ['text' => $center('https://agha.pizza'), 'bold' => true];
+                    $lines[] = ['text' => $center('WhatsApp: 0313-1030365'), 'bold' => true, 'size' => 9];
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $lr($nowPkt, 'SiyanTech'), 'size' => 9];
+                    $lines[] = ['text' => $lr('Print Count: ' . $printCount, '+923098386362'), 'size' => 9];
+                }
+
+                $ticketStruct = [
+                    'kind' => $t,
+                    'order_number' => (string)$order['order_number'],
+                    'created_at' => $nowPkt,
+                    'service_type' => $normType,
+                    'svc_kot' => $svcKot,
+                    'svc_rec' => $svcRec,
+                    'table_label' => $tableLabel,
+                    'cashier_name' => $cashierLabel,
+                    'waiter_name' => $waiter,
+                    'rider_name' => (string)($order['rider_name'] ?? ''),
+                    'collected_by' => $collectedBy,
+                    'customer_name' => (string)($order['customer_name'] ?: 'WALK-IN'),
+                    'customer_phone' => (string)($order['phone'] ?? ''),
+                    'delivery_address' => (string)($order['delivery_address'] ?? ''),
+                    'subtotal' => (float)($order['subtotal'] ?? $order['grand_total']),
+                    'discount' => (float)($order['discount'] ?? 0),
+                    'delivery_charge' => (float)($order['delivery_charge'] ?? 0),
+                    'grand_total' => (float)$order['grand_total'],
+                    'notes' => trim((string)($order['notes'] ?? '')),
+                    'print_count' => $printCount,
+                    'items' => $ticketItems,
+                ];
+
+                $payloadJson = json_encode([
+                    'title' => strtoupper($t) . ' ' . $order['order_number'],
+                    'lines' => $lines,
+                    'ticket' => $ticketStruct,
+                ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+            }
+
+            $printerName = $readSettingFn($t === 'kot' ? 'kitchen_printer_name' : 'cashier_printer_name');
+            $ins->execute([$orderId, $resolvedActorId, $t, $printerName, $payloadJson, $paperWidthMm]);
+            $ids[] = (int)$pdo->lastInsertId();
+        }
+        return $ids;
+    }
+}
+
+// 1) PC Bridge, Website, Waiter & Manager App Print Endpoints (authenticated by X-Printer-Token)
 if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $providedToken)) {
     $pdo = db();
 
     if ($action === 'claim') {
         try {
-            $autoPrintOn = trim((string)(function_exists('setting') ? setting('auto_print_enabled', '1') : '1'));
+            $autoPrintOn = $aghaPqSetting('auto_print_enabled', '1');
             if ($autoPrintOn !== '0') {
                 // Monotonic cursor scan: ONLY inspect orders created strictly AFTER auto_print_last_order_id (no time expiry!)
                 $cursorId = agha_get_or_init_print_cursor($pdo);
@@ -603,12 +1009,12 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
 
         $pdo->beginTransaction();
         try {
-            // Skip queued jobs whose parent order was deleted or cancelled
+            // Skip queued order jobs whose parent order was deleted or cancelled (never skip order_id <= 0 standalone reports)
             $pdo->exec(
                 "UPDATE ilayas_printer_queue q
                  LEFT JOIN ilayas_orders o ON o.id = q.order_id
                  SET q.status='failed', q.error_message='Skipped: order deleted or cancelled', q.completed_at=NOW()
-                 WHERE q.status='queued' AND (o.id IS NULL OR o.status='Cancelled')"
+                 WHERE q.status='queued' AND ((q.order_id > 0 AND o.id IS NULL) OR o.status='Cancelled')"
             );
 
             // Strict at-most-once claim: NEVER auto-requeue 'printing' jobs back to 'queued'
@@ -623,8 +1029,8 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
             $pdo->commit();
 
             $defaultPrinter = $job['job_kind'] === 'kot'
-                ? trim((string)setting('kitchen_printer_name'))
-                : trim((string)setting('cashier_printer_name'));
+                ? $aghaPqSetting('kitchen_printer_name')
+                : $aghaPqSetting('cashier_printer_name');
 
             $reply([
                 'ok' => true,
@@ -647,7 +1053,7 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
 
     if ($action === 'complete') {
         $jobId = (int)($_POST['job_id'] ?? $_GET['job_id'] ?? $jsonBody['job_id'] ?? 0);
-        $result = (string)($_POST['result'] ?? $jsonBody['result'] ?? 'failed');
+        $result = (string)($_POST['result'] ?? $_GET['result'] ?? $jsonBody['result'] ?? 'failed');
         $printerName = trim((string)($_POST['printer_name'] ?? $jsonBody['printer_name'] ?? ''));
         $errorText = substr(trim((string)($_POST['error'] ?? $jsonBody['error'] ?? '')), 0, 1000);
         if (!$jobId || !in_array($result, ['printed', 'failed'], true)) {
@@ -669,31 +1075,33 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
             if ($result === 'printed') {
                 $pdo->prepare("UPDATE ilayas_printer_queue SET status='printed',printer_name=?,error_message='',completed_at=NOW() WHERE id=?")
                     ->execute([$printerName ?: $job['printer_name'], $jobId]);
-                if ($job['job_kind'] === 'kot' && !empty($job['order_id'])) {
-                    if ($job['order_status'] === 'Pending') {
-                        $pdo->prepare("UPDATE ilayas_orders SET status='Confirmed' WHERE id=? AND status='Pending'")
-                            ->execute([(int)$job['order_id']]);
-                        try {
-                            $pdo->prepare("INSERT INTO ilayas_order_audit(order_id,actor_id,event_key) VALUES(?,?,'status_Confirmed')")
-                                ->execute([(int)$job['order_id'], (int)$job['requested_by']]);
-                        } catch (Throwable $ignore) {}
+                if (!empty($job['order_id']) && (int)$job['order_id'] > 0) {
+                    if ($job['job_kind'] === 'kot') {
+                        if ($job['order_status'] === 'Pending') {
+                            $pdo->prepare("UPDATE ilayas_orders SET status='Confirmed' WHERE id=? AND status='Pending'")
+                                ->execute([(int)$job['order_id']]);
+                            try {
+                                $pdo->prepare("INSERT INTO ilayas_order_audit(order_id,actor_id,event_key) VALUES(?,?,'status_Confirmed')")
+                                    ->execute([(int)$job['order_id'], (int)$job['requested_by']]);
+                            } catch (Throwable $ignore) {}
+                        }
+                        if (!$job['sent_at']) {
+                            $pdo->prepare("UPDATE ilayas_kitchen_orders SET status='New',sent_at=NOW() WHERE order_id=?")
+                                ->execute([(int)$job['order_id']]);
+                            try {
+                                $pdo->prepare("INSERT INTO ilayas_order_audit(order_id,actor_id,event_key,details) VALUES(?,?,'kot_sent',?)")
+                                    ->execute([(int)$job['order_id'], (int)$job['requested_by'], json_encode(['printer_name' => $printerName ?: $job['printer_name'], 'remote' => true], JSON_THROW_ON_ERROR)]);
+                            } catch (Throwable $ignore) {}
+                        }
+                        $event = 'kot_print';
+                    } else {
+                        $event = 'receipt_print';
                     }
-                    if (!$job['sent_at']) {
-                        $pdo->prepare("UPDATE ilayas_kitchen_orders SET status='New',sent_at=NOW() WHERE order_id=?")
-                            ->execute([(int)$job['order_id']]);
-                        try {
-                            $pdo->prepare("INSERT INTO ilayas_order_audit(order_id,actor_id,event_key,details) VALUES(?,?,'kot_sent',?)")
-                                ->execute([(int)$job['order_id'], (int)$job['requested_by'], json_encode(['printer_name' => $printerName ?: $job['printer_name'], 'remote' => true], JSON_THROW_ON_ERROR)]);
-                        } catch (Throwable $ignore) {}
-                    }
-                    $event = 'kot_print';
-                } else {
-                    $event = 'receipt_print';
+                    try {
+                        $pdo->prepare('INSERT INTO ilayas_order_audit(order_id,actor_id,event_key,details) VALUES(?,?,?,?)')
+                            ->execute([(int)$job['order_id'], (int)$job['requested_by'], $event, json_encode(['printer_name' => $printerName ?: $job['printer_name'], 'remote' => true], JSON_THROW_ON_ERROR)]);
+                    } catch (Throwable $ignore) {}
                 }
-                try {
-                    $pdo->prepare('INSERT INTO ilayas_order_audit(order_id,actor_id,event_key,details) VALUES(?,?,?,?)')
-                        ->execute([(int)$job['order_id'], (int)$job['requested_by'], $event, json_encode(['printer_name' => $printerName ?: $job['printer_name'], 'remote' => true], JSON_THROW_ON_ERROR)]);
-                } catch (Throwable $ignore) {}
             } else {
                 $pdo->prepare("UPDATE ilayas_printer_queue SET status='failed',error_message=?,completed_at=NOW() WHERE id=?")
                     ->execute([$errorText ?: 'Printer rejected the job.', $jobId]);
@@ -721,18 +1129,77 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
         $reply(['ok' => true, 'cursor_order_id' => $latestId]);
     }
 
-    if ($action === 'mobile_enqueue' || $action === 'waiter_enqueue' || $action === 'reprint') {
+    if ($action === 'mobile_enqueue' || $action === 'waiter_enqueue' || $action === 'manager_enqueue' || $action === 'reprint') {
         $orderId = (int)($_POST['order_id'] ?? $_GET['order_id'] ?? $jsonBody['order_id'] ?? 0);
         $kind = (string)($_POST['kind'] ?? $_GET['kind'] ?? $jsonBody['kind'] ?? 'both');
-        $waiterName = trim((string)($_POST['waiter_name'] ?? $jsonBody['waiter_name'] ?? ''));
-        $customPayloadRaw = trim((string)($_POST['custom_payload'] ?? $jsonBody['custom_payload'] ?? ''));
-        $actorId = (int)($_POST['waiter_id'] ?? $jsonBody['waiter_id'] ?? 0);
+        $waiterName = trim((string)($_POST['waiter_name'] ?? $jsonBody['waiter_name'] ?? $_POST['sent_by'] ?? $jsonBody['sent_by'] ?? ''));
+        $paperW = (int)($_POST['paper_width_mm'] ?? $_GET['paper_width_mm'] ?? $jsonBody['paper_width_mm'] ?? 0);
+        $customPayloadVal = $_POST['custom_payload'] ?? $jsonBody['custom_payload'] ?? '';
+        $customPayloadRaw = is_array($customPayloadVal)
+            ? (string)json_encode($customPayloadVal, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)
+            : trim((string)$customPayloadVal);
+        $actorId = (int)($_POST['staff_id'] ?? $jsonBody['staff_id'] ?? $_POST['waiter_id'] ?? $jsonBody['waiter_id'] ?? $_POST['cashier_id'] ?? $jsonBody['cashier_id'] ?? $_POST['requested_by'] ?? $jsonBody['requested_by'] ?? 0);
         $forceDuplicate = ($action === 'reprint') || !empty($_POST['force']) || !empty($jsonBody['force']);
         if ($orderId < 1 || !in_array($kind, ['kot', 'receipt', 'both'], true)) {
             $reply(['ok' => false, 'error' => 'Invalid order_id or print kind.'], 422);
         }
-        $queuedIds = agha_enqueue_order_print_jobs($pdo, $orderId, $kind, $actorId, $waiterName, $customPayloadRaw, $forceDuplicate);
+        $queuedIds = agha_enqueue_order_print_jobs($pdo, $orderId, $kind, $actorId, $waiterName, $customPayloadRaw, $forceDuplicate, $paperW);
         $reply(['ok' => true, 'queued_ids' => $queuedIds, 'queue_id' => $queuedIds[0] ?? null]);
+    }
+
+    if ($action === 'print_report' || $action === 'custom_enqueue') {
+        $title = trim((string)($_POST['title'] ?? $jsonBody['title'] ?? 'Z-REPORT'));
+        $rawLines = $_POST['lines'] ?? $jsonBody['lines'] ?? [];
+        if (is_string($rawLines)) {
+            $dec = json_decode($rawLines, true);
+            $rawLines = is_array($dec) ? $dec : [];
+        }
+        if (!is_array($rawLines) || !$rawLines) {
+            $reply(['ok' => false, 'error' => 'Report lines are required.'], 422);
+        }
+        $normLines = [];
+        foreach ($rawLines as $ln) {
+            if (is_string($ln)) {
+                $normLines[] = ['text' => $ln];
+            } elseif (is_array($ln) && isset($ln['text'])) {
+                $normLines[] = $ln;
+            }
+        }
+        if (!$normLines) {
+            $reply(['ok' => false, 'error' => 'No printable lines found.'], 422);
+        }
+        $actorId = (int)($_POST['staff_id'] ?? $jsonBody['staff_id'] ?? $_POST['requested_by'] ?? $jsonBody['requested_by'] ?? 0);
+        $paperW = (int)($_POST['paper_width_mm'] ?? $jsonBody['paper_width_mm'] ?? 0);
+        if ($paperW !== 58 && $paperW !== 80) {
+            $paperW = ((int)$aghaPqSetting('paper_width_mm', '58') === 58) ? 58 : 80;
+        }
+        $printerName = $aghaPqSetting('cashier_printer_name');
+        $payloadJson = json_encode(['title' => $title, 'lines' => $normLines], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        $insRep = $pdo->prepare("INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status) VALUES(NULL,?,'receipt',?,?,?,'queued')");
+        try {
+            $insRep->execute([$actorId, $printerName, $payloadJson, $paperW]);
+        } catch (Throwable $nullErr) {
+            $insRep0 = $pdo->prepare("INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status) VALUES(0,?,'receipt',?,?,?,'queued')");
+            $insRep0->execute([$actorId, $printerName, $payloadJson, $paperW]);
+        }
+        $reply(['ok' => true, 'queue_id' => (int)$pdo->lastInsertId()]);
+    }
+
+    if ($action === 'delete_job') {
+        $jobId = (int)($_POST['job_id'] ?? $_GET['job_id'] ?? $jsonBody['job_id'] ?? 0);
+        if ($jobId < 1) {
+            $reply(['ok' => false, 'error' => 'Invalid job_id.'], 422);
+        }
+        $stmt = $pdo->prepare("DELETE FROM ilayas_printer_queue WHERE id=?");
+        $stmt->execute([$jobId]);
+        $reply(['ok' => true, 'deleted_id' => $jobId, 'deleted' => $stmt->rowCount()]);
+    }
+
+    if ($action === 'clear_all') {
+        $deleted = (int)$pdo->exec("DELETE FROM ilayas_printer_queue");
+        $latestId = (int)$pdo->query("SELECT COALESCE(MAX(id), 0) FROM ilayas_orders")->fetchColumn();
+        agha_write_print_cursor($pdo, $latestId);
+        $reply(['ok' => true, 'deleted' => $deleted, 'cursor_order_id' => $latestId]);
     }
 
     if ($action === 'job_status') {
@@ -746,7 +1213,35 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
     }
 
     if ($action === 'list') {
-        $rows = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 40")->fetchAll();
+        $qSql = "SELECT q.id,q.order_id,COALESCE(o.order_number, 'Z-REPORT') AS order_number,q.job_kind,q.printer_name,q.paper_width_mm,q.job_payload,q.status,q.error_message,q.requested_at,q.completed_at,
+                 CASE
+                   WHEN q.order_id IS NULL OR q.order_id = 0 THEN 'POS'
+                   WHEN o.waiter_id IS NOT NULL AND o.waiter_id > 0 THEN 'WAITER'
+                   WHEN o.cashier_id IS NOT NULL AND o.cashier_id > 0 THEN 'POS'
+                   WHEN o.notes LIKE '[WHATSAPP]%' THEN 'WHATSAPP'
+                   ELSE COALESCE(NULLIF(o.source,''), 'WEB')
+                 END AS source,
+                 COALESCE(
+                   NULLIF(req.username,''),
+                   NULLIF(w.username,''),
+                   NULLIF(ca.username,''),
+                   CASE
+                     WHEN (o.waiter_id IS NULL OR o.waiter_id=0) AND (o.cashier_id IS NULL OR o.cashier_id=0) AND o.id IS NOT NULL THEN
+                       CASE WHEN o.notes LIKE '[WHATSAPP]%' THEN 'WhatsApp' ELSE 'Online / Web' END
+                     ELSE 'POS Counter'
+                   END
+                 ) AS sent_by
+                 FROM ilayas_printer_queue q
+                 LEFT JOIN ilayas_orders o ON o.id=q.order_id
+                 LEFT JOIN ilayas_admins req ON req.id=q.requested_by
+                 LEFT JOIN ilayas_admins w ON w.id=o.waiter_id
+                 LEFT JOIN ilayas_admins ca ON ca.id=o.cashier_id
+                 ORDER BY q.id DESC LIMIT 60";
+        try {
+            $rows = $pdo->query($qSql)->fetchAll();
+        } catch (Throwable $e) {
+            $rows = $pdo->query("SELECT q.id,q.order_id,COALESCE(o.order_number, 'Z-REPORT') AS order_number,q.job_kind,q.printer_name,q.paper_width_mm,q.job_payload,q.status,q.error_message,q.requested_at,q.completed_at,COALESCE(NULLIF(req.username,''), 'POS Counter') AS sent_by FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id LEFT JOIN ilayas_admins req ON req.id=q.requested_by ORDER BY q.id DESC LIMIT 60")->fetchAll();
+        }
         $reply(['ok' => true, 'jobs' => $rows, 'cursor_order_id' => agha_read_print_cursor($pdo)]);
     }
 
@@ -755,6 +1250,9 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
 
 // 2) Waiter Phone browser session flow
 if (!in_array($action, ['enqueue', 'status'], true)) {
+    if (in_array($action, ['claim', 'complete', 'clear_pending', 'sync_cursor', 'mobile_enqueue', 'waiter_enqueue', 'manager_enqueue', 'reprint', 'print_report', 'custom_enqueue', 'delete_job', 'clear_all', 'job_status', 'list'], true)) {
+        $reply(['ok' => false, 'error' => 'Invalid or missing X-Printer-Token.'], 403);
+    }
     $reply(['ok' => false, 'error' => 'Printer helper connection was rejected.'], 403);
 }
 csrf_check();
@@ -781,259 +1279,8 @@ $serialized = json_encode($payload['job'], JSON_UNESCAPED_UNICODE | JSON_INVALID
 $logo = (string)($payload['logo_base64'] ?? '');
 $printerSetting = $kind === 'kot' ? 'kitchen_printer_name' : 'cashier_printer_name';
 $insert = db()->prepare("INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,logo_base64,paper_width_mm,status) VALUES(?,?,?,?,?,?,80,'queued')");
-$insert->execute([$orderId, (int)$user['id'], $kind, trim(setting($printerSetting)), $serialized, $logo ?: null]);
+$insert->execute([$orderId, (int)$user['id'], $kind, $aghaPqSetting($printerSetting), $serialized, $logo ?: null]);
 $reply(['ok' => true, 'queue_id' => (int)db()->lastInsertId(), 'message' => 'Sent to the cashier printer queue.']);
-
-function agha_enqueue_order_print_jobs(
-    PDO $pdo,
-    int $orderId,
-    string $kind,
-    int $actorId,
-    string $waiterOverride = '',
-    string $customPayloadRaw = '',
-    bool $allowDuplicate = false
-): array {
-    $oStmt = $pdo->prepare(
-        "SELECT o.*, t.table_number, c.name customer_name, c.phone, w.username waiter_name, rd.display_name rider_name
-         FROM ilayas_orders o
-         LEFT JOIN ilayas_tables t ON t.id=o.table_id
-         LEFT JOIN ilayas_customers c ON c.id=o.customer_id
-         LEFT JOIN ilayas_admins w ON w.id=o.waiter_id
-         LEFT JOIN ilayas_riders rd ON rd.id=o.rider_id
-         WHERE o.id=?"
-    );
-    $oStmt->execute([$orderId]);
-    $order = $oStmt->fetch();
-    if (!$order) return [];
-
-    $iStmt = $pdo->prepare(
-        "SELECT i.item_name, i.size_name, i.quantity, i.unit_price, i.line_total, i.notes,
-                COALESCE(cat.name, 'ITEMS') AS category_name
-         FROM ilayas_order_items i
-         LEFT JOIN ilayas_products p ON p.id=i.product_id
-         LEFT JOIN ilayas_categories cat ON cat.id=p.category_id
-         WHERE i.order_id=?
-         ORDER BY cat.sort_order, cat.name, i.id"
-    );
-    $iStmt->execute([$orderId]);
-    $items = $iStmt->fetchAll();
-    if (!$items) return [];
-
-    $paperWidthMm = ((int)(function_exists('setting') ? setting('paper_width_mm', '80') : '80') === 58) ? 58 : 80;
-    $W = $paperWidthMm <= 60 ? 30 : 42;
-    $center = static fn(string $s) => strlen($s) >= $W ? $s : str_repeat(' ', intdiv($W - strlen($s), 2)) . $s;
-    $lr = static function (string $l, string $r) use ($W): string {
-        $maxL = max(8, $W - strlen($r) - 1);
-        $l = substr($l, 0, $maxL);
-        return $l . str_repeat(' ', max(1, $W - strlen($l) - strlen($r))) . $r;
-    };
-    $kv = static fn(string $k, string $v) => str_pad($k, $paperWidthMm <= 60 ? 11 : 13, ' ') . $v;
-    $nameColW = $paperWidthMm <= 60 ? 12 : 19;
-    $row4 = static fn(string $a, string $b, string $c, string $d) use ($nameColW, $paperWidthMm) =>
-        str_pad(substr($a, 0, $nameColW), $nameColW, ' ')
-        . str_pad($b, 4, ' ', STR_PAD_LEFT)
-        . str_pad($c, $paperWidthMm <= 60 ? 6 : 8, ' ', STR_PAD_LEFT)
-        . str_pad($d, $paperWidthMm <= 60 ? 8 : 11, ' ', STR_PAD_LEFT);
-
-    $isOnlineSource = (empty($order['waiter_id']) && empty($order['cashier_id']))
-        || stripos((string)($order['source'] ?? ''), 'WEB') !== false
-        || stripos((string)($order['source'] ?? ''), 'MOBILE') !== false
-        || stripos((string)($order['notes'] ?? ''), '[WHATSAPP]') === 0;
-    $waiter = !$isOnlineSource
-        ? ($waiterOverride !== '' ? $waiterOverride : trim((string)($order['waiter_name'] ?? '')))
-        : '';
-
-    $rawOrdType = strtoupper(trim((string)($order['order_type'] ?? $order['service_type'] ?? '')));
-    $hasDelivAddr = trim((string)($order['delivery_address'] ?? '')) !== '';
-    $hasTable = !empty($order['table_id']) || !empty($order['table_number']);
-    if (strpos($rawOrdType, 'DELIV') !== false) {
-        $normType = 'DELIVERY';
-    } elseif (strpos($rawOrdType, 'PICK') !== false || strpos($rawOrdType, 'TAKE') !== false) {
-        $normType = 'PICKUP';
-    } elseif (strpos($rawOrdType, 'DINE') !== false || $hasTable) {
-        $normType = 'DINE_IN';
-    } elseif ($hasDelivAddr || $isOnlineSource) {
-        $normType = 'DELIVERY';
-    } else {
-        $normType = 'DINE_IN';
-    }
-
-    $tableLabel = $order['table_number'] ? 'Table ' . $order['table_number'] : 'Table 1';
-    $svcKot = $normType === 'DINE_IN' ? 'DINE-IN' : ($normType === 'PICKUP' ? 'TAKEAWAY' : 'DELIVERY');
-    $svcRec = $normType === 'DINE_IN' ? 'Dine-In ' . $tableLabel : ($normType === 'PICKUP' ? 'Takeaway' : 'Delivery');
-    $nowPkt = (new DateTimeImmutable('now', new DateTimeZone('Asia/Karachi')))->format('d/m/Y g:i:sA');
-
-    $ticketItems = array_map(static fn($it) => [
-        'name' => (string)($it['item_name'] ?? ''),
-        'size_name' => $it['size_name'] ? (string)$it['size_name'] : null,
-        'category' => (string)($it['category_name'] ?? 'ITEMS'),
-        'qty' => (float)($it['quantity'] ?? 1),
-        'unit_price' => (float)($it['unit_price'] ?? 0),
-        'line_total' => (float)($it['line_total'] ?? 0),
-        'note' => trim((string)($it['notes'] ?? '')),
-    ], $items);
-
-    $ids = [];
-    $targets = $kind === 'both' ? ['kot', 'receipt'] : [$kind];
-    $dupCheck = $pdo->prepare(
-        "SELECT id FROM ilayas_printer_queue WHERE order_id=? AND job_kind=? AND status IN ('queued','printing','printed') LIMIT 1"
-    );
-    $ins = $pdo->prepare(
-        "INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status)
-         VALUES(?,?,?,?,?,?,'queued')"
-    );
-
-    foreach ($targets as $t) {
-        if (!$allowDuplicate) {
-            $dupCheck->execute([$orderId, $t]);
-            $existingId = $dupCheck->fetchColumn();
-            if ($existingId !== false) {
-                $ids[] = (int)$existingId;
-                continue;
-            }
-        }
-        $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM ilayas_printer_queue WHERE order_id=? AND job_kind=?");
-        $cntStmt->execute([$orderId, $t]);
-        $printCount = (int)$cntStmt->fetchColumn() + 1;
-
-        $payloadJson = '';
-        if ($kind !== 'both' && $customPayloadRaw !== '') {
-            $decoded = json_decode($customPayloadRaw, true);
-            if (is_array($decoded) && is_array($decoded['lines'] ?? null)) {
-                $payloadJson = json_encode($decoded, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
-            }
-        }
-
-        if ($payloadJson === '') {
-            $lines = [];
-            if ($t === 'kot') {
-                $lines[] = ['text' => '+' . str_repeat('-', $W - 2) . '+', 'size' => 10];
-                $lines[] = ['text' => '|' . str_pad('KOT', $W - 2, ' ', STR_PAD_BOTH) . '|', 'bold' => true, 'size' => 14];
-                $lines[] = ['text' => '+' . str_repeat('-', $W - 2) . '+', 'size' => 10];
-                $lines[] = ['text' => $center($svcKot), 'bold' => true, 'size' => 12];
-                $lines[] = ['text' => str_repeat('-', $W)];
-                $lines[] = ['text' => $lr('Order #', (string)$order['order_number']), 'bold' => true];
-                $lines[] = ['text' => $lr('Cashier', 'CASHIER'), 'bold' => true];
-                if ($normType === 'DINE_IN') {
-                    $lines[] = ['text' => $lr('Table #', $tableLabel), 'bold' => true];
-                }
-                if ($waiter !== '') {
-                    $lines[] = ['text' => $lr('Waiter', $waiter), 'bold' => true];
-                }
-                $lines[] = ['text' => $lr('Persons', (string)((int)($order['party_size'] ?? 0))), 'bold' => true];
-                $lines[] = ['text' => $lr('Service Type', $svcKot), 'bold' => true];
-                $lines[] = ['text' => str_repeat('.', $W)];
-
-                $lastCat = null;
-                foreach ($items as $it) {
-                    $cat = strtoupper((string)$it['category_name']);
-                    if ($cat !== $lastCat) {
-                        $lines[] = ['text' => $center($cat), 'bold' => true, 'size' => 11];
-                        $lines[] = ['text' => str_repeat('-', $W)];
-                        $lines[] = ['text' => $lr('Item Name', 'Qty'), 'bold' => true];
-                        $lines[] = ['text' => str_repeat('-', $W)];
-                        $lastCat = $cat;
-                    }
-                    $label = strtoupper((string)$it['item_name'] . ($it['size_name'] ? ' (' . $it['size_name'] . ')' : ''));
-                    $lines[] = ['text' => $lr($label, number_format((float)$it['quantity'], 2)), 'bold' => true, 'size' => 11];
-                    if (!empty($it['notes'])) {
-                        $lines[] = ['text' => '  NOTE: ' . $it['notes'], 'bold' => true, 'size' => 9];
-                    }
-                }
-                $lines[] = ['text' => str_repeat('-', $W)];
-                $lines[] = ['text' => $lr($nowPkt, 'Print Count:' . $printCount), 'size' => 9];
-            } else {
-                $totalQty = 0;
-                foreach ($items as $it) { $totalQty += (int)$it['quantity']; }
-
-                $lines[] = ['text' => $center('AGHA PIZZA'), 'bold' => true, 'size' => 14];
-                $lines[] = ['text' => $center('Main RCD Road, Near Lucky Medical, Hub'), 'size' => 9];
-                $lines[] = ['text' => $center('085-3371312 / 085-3371313'), 'size' => 9];
-                $lines[] = ['text' => $center('Receipt'), 'bold' => true, 'size' => 13];
-                $lines[] = ['text' => str_repeat('-', $W)];
-                $lines[] = ['text' => $kv('Receipt #', (string)$order['order_number'])];
-                $lines[] = ['text' => $kv('Date:', $nowPkt)];
-                $lines[] = ['text' => $kv('Cashier:', 'CASHIER')];
-                if ($waiter !== '') {
-                    $lines[] = ['text' => $kv('Waiter:', $waiter)];
-                }
-                $lines[] = ['text' => $kv('Service Type:', $svcRec)];
-                if ($normType === 'DELIVERY' && !empty($order['rider_name'])) {
-                    $lines[] = ['text' => $kv('Rider:', (string)$order['rider_name'])];
-                }
-                $lines[] = ['text' => $kv('Customer:', (string)($order['customer_name'] ?: 'WALK-IN'))];
-                if (!empty($order['phone'])) $lines[] = ['text' => $kv('Phone:', (string)$order['phone'])];
-                if ($normType === 'DELIVERY' && !empty($order['delivery_address'])) {
-                    $lines[] = ['text' => 'Address: ' . $order['delivery_address'], 'size' => 9];
-                }
-                $lines[] = ['text' => str_repeat('-', $W)];
-                $lines[] = ['text' => $row4('Item Name', 'Qty', 'Price', 'Amount'), 'bold' => true];
-                $lines[] = ['text' => str_repeat('-', $W)];
-                foreach ($items as $it) {
-                    $label = strtoupper((string)$it['item_name'] . ($it['size_name'] ? ' (' . $it['size_name'] . ')' : ''));
-                    $lines[] = ['text' => $row4($label, (string)(int)$it['quantity'], number_format((float)$it['unit_price'], 0), number_format((float)$it['line_total'], 0))];
-                    if (strlen($label) > $nameColW) {
-                        $lines[] = ['text' => trim(substr($label, $nameColW))];
-                    }
-                    if (!empty($it['notes'])) {
-                        $lines[] = ['text' => '  NOTE: ' . $it['notes'], 'size' => 9];
-                    }
-                }
-                $lines[] = ['text' => str_repeat('-', $W)];
-                $lines[] = ['text' => $lr('Total Items ' . number_format($totalQty, 2), number_format((float)($order['subtotal'] ?? $order['grand_total']), 2)), 'bold' => true, 'size' => 11];
-                if ((float)($order['discount'] ?? 0) > 0) {
-                    $lines[] = ['text' => $lr('Discount', '-' . number_format((float)$order['discount'], 2)), 'size' => 10];
-                }
-                if ((float)($order['delivery_charge'] ?? 0) > 0) {
-                    $lines[] = ['text' => $lr('Delivery', number_format((float)$order['delivery_charge'], 2)), 'size' => 10];
-                }
-                $lines[] = ['text' => str_repeat('-', $W)];
-                $lines[] = ['text' => $lr('Net Total', number_format((float)$order['grand_total'], 2)), 'bold' => true, 'size' => 12];
-                $lines[] = ['text' => str_repeat('-', $W)];
-                $lines[] = ['text' => $center('THANK YOU AND COME AGAIN'), 'bold' => true];
-                $lines[] = ['text' => $center('https://agha.pizza'), 'bold' => true];
-                $lines[] = ['text' => $center('WhatsApp: 0313-1030365'), 'bold' => true, 'size' => 9];
-                $lines[] = ['text' => str_repeat('-', $W)];
-                $lines[] = ['text' => $lr($nowPkt, 'SiyanTech'), 'size' => 9];
-                $lines[] = ['text' => $lr('Print Count: ' . $printCount, '+923098386362'), 'size' => 9];
-            }
-
-            $ticketStruct = [
-                'kind' => $t,
-                'order_number' => (string)$order['order_number'],
-                'created_at' => $nowPkt,
-                'service_type' => $normType,
-                'svc_kot' => $svcKot,
-                'svc_rec' => $svcRec,
-                'table_label' => $tableLabel,
-                'cashier_name' => 'CASHIER',
-                'waiter_name' => $waiter,
-                'rider_name' => (string)($order['rider_name'] ?? ''),
-                'customer_name' => (string)($order['customer_name'] ?: 'WALK-IN'),
-                'customer_phone' => (string)($order['phone'] ?? ''),
-                'delivery_address' => (string)($order['delivery_address'] ?? ''),
-                'subtotal' => (float)($order['subtotal'] ?? $order['grand_total']),
-                'discount' => (float)($order['discount'] ?? 0),
-                'delivery_charge' => (float)($order['delivery_charge'] ?? 0),
-                'grand_total' => (float)$order['grand_total'],
-                'notes' => trim((string)($order['notes'] ?? '')),
-                'print_count' => $printCount,
-                'items' => $ticketItems,
-            ];
-
-            $payloadJson = json_encode([
-                'title' => strtoupper($t) . ' ' . $order['order_number'],
-                'lines' => $lines,
-                'ticket' => $ticketStruct,
-            ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
-        }
-
-        $printerName = trim((string)setting($t === 'kot' ? 'kitchen_printer_name' : 'cashier_printer_name'));
-        $ins->execute([$orderId, $actorId, $t, $printerName, $payloadJson, $paperWidthMm]);
-        $ids[] = (int)$pdo->lastInsertId();
-    }
-    return $ids;
-}
 `;
 }
 
@@ -1101,20 +1348,44 @@ if (ob_get_level() > 0) {
     @ob_end_clean();
 }
 
-// Authenticate Agha POS .exe Desktop Client using X-Printer-Token
-$providedToken = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? ''));
-$bridgeToken = function_exists('setting')
-    ? trim((string)setting('cashier_printer_bridge_token'))
-    : trim((string)agha_setting('cashier_printer_bridge_token'));
-if ($providedToken === '' || $bridgeToken === '' || !hash_equals($bridgeToken, $providedToken)) {
-    $reply(['ok' => false, 'error' => 'Invalid or missing X-Printer-Token.'], 403);
-}
-
 $pdo = db();
 $raw = file_get_contents('php://input');
 $jsonBody = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
 $input = is_array($jsonBody) ? $jsonBody : $_POST;
 $action = (string)($_GET['action'] ?? $input['action'] ?? 'bootstrap');
+
+$readSetting = static function (string $key, string $default = '') use ($pdo): string {
+    try {
+        $st = $pdo->prepare('SELECT setting_value FROM ilayas_settings WHERE setting_key=? LIMIT 1');
+        $st->execute([$key]);
+        $v = $st->fetchColumn();
+        if ($v !== false && trim((string)$v) !== '') return trim((string)$v);
+    } catch (Throwable $ignore) {}
+    if (function_exists('setting')) {
+        $v = trim((string)setting($key, $default));
+        if ($v !== '') return $v;
+    }
+    if (function_exists('agha_setting')) {
+        $v = trim((string)agha_setting($key, $default));
+        if ($v !== '') return $v;
+    }
+    return $default;
+};
+
+// Authenticate Agha POS Desktop, Waiter & Manager App using X-Printer-Token, Bearer, query/body token, or active staff session
+$authHeader = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '');
+$bearerToken = stripos($authHeader, 'Bearer ') === 0 ? trim(substr($authHeader, 7)) : '';
+$providedToken = trim((string)(
+    $_SERVER['HTTP_X_PRINTER_TOKEN']
+    ?? $_SERVER['REDIRECT_HTTP_X_PRINTER_TOKEN']
+    ?? $bearerToken
+    ?: ($_GET['token'] ?? $input['token'] ?? '')
+));
+$bridgeToken = $readSetting('cashier_printer_bridge_token');
+$sessionStaff = function_exists('staff_user') ? staff_user() : null;
+if (!$sessionStaff && ($providedToken === '' || $bridgeToken === '' || !hash_equals($bridgeToken, $providedToken))) {
+    $reply(['ok' => false, 'error' => 'Invalid or missing X-Printer-Token.'], 403);
+}
 
 $aghaDetectOrigin = static function (): string {
     $host = (string)($_SERVER['HTTP_HOST'] ?? 'agha.pizza');
@@ -1126,21 +1397,369 @@ $aghaDetectOrigin = static function (): string {
     return ($isHttps ? 'https' : 'http') . '://' . $host;
 };
 
-$aghaIsShopOpen = static function (PDO $pdo): bool {
-    try {
-        $st = $pdo->prepare("SELECT setting_value FROM ilayas_settings WHERE setting_key='shop_is_open' LIMIT 1");
-        $st->execute();
-        $val = $st->fetchColumn();
-        if ($val !== false) {
-            return trim((string)$val) !== '0';
+$aghaResolveMenuAsset = static function (string $rawImg, array $candidateDirs) use ($aghaDetectOrigin): string {
+    $rawImg = trim($rawImg);
+    if ($rawImg === '' || strtolower(substr($rawImg, -4)) === '.svg') {
+        return '';
+    }
+    if (preg_match('#^(https?:)?//#i', $rawImg) || strpos($rawImg, 'data:') === 0) {
+        return $rawImg;
+    }
+    $clean = ltrim($rawImg, '/');
+    if (strpos($clean, '/') === false) {
+        $root = dirname(__DIR__, 2);
+        foreach ($candidateDirs as $dir) {
+            $rel = trim($dir, '/') . '/' . $clean;
+            if (is_file($root . '/' . $rel)) {
+                $clean = $rel;
+                break;
+            }
         }
-    } catch (Throwable $ignore) {
     }
-    if (function_exists('setting')) {
-        $v = trim((string)setting('shop_is_open'));
-        if ($v !== '') return $v !== '0';
+    return $aghaDetectOrigin() . '/' . $clean;
+};
+
+$aghaReadBranchLocation = static function () use ($readSetting): array {
+    $latStr = $readSetting('restaurant_lat');
+    $lngStr = $readSetting('restaurant_lng');
+    $addr = $readSetting('restaurant_address');
+    $mode = $readSetting('restaurant_location_mode');
+    $updatedAt = $readSetting('restaurant_location_updated_at');
+    $lat = is_numeric($latStr) ? (float)$latStr : 25.0219;
+    $lng = is_numeric($lngStr) ? (float)$lngStr : 66.8981;
+    if (abs($lat) > 90 || abs($lng) > 180 || ($lat == 0.0 && $lng == 0.0)) {
+        $lat = 25.0219;
+        $lng = 66.8981;
     }
-    return true;
+    return [
+        'latitude' => $lat,
+        'longitude' => $lng,
+        'address' => $addr !== '' ? $addr : 'Main RCD Road, Near Lucky Medical, Hub Chowki',
+        'mode' => $mode !== '' ? $mode : 'default',
+        'updated_at' => $updatedAt !== '' ? $updatedAt : null,
+    ];
+};
+
+$aghaUniqueOrderNumber = static function (PDO $pdo): string {
+    $prefix = 'AGH-' . date('ymd') . '-';
+    $count = (int)$pdo->query("SELECT COUNT(*) FROM ilayas_orders WHERE DATE(created_at) = CURRENT_DATE")->fetchColumn();
+    $seq = max(1, $count + 1);
+    $chk = $pdo->prepare('SELECT 1 FROM ilayas_orders WHERE order_number = ? LIMIT 1');
+    for ($i = 0; $i < 50; $i++) {
+        $candidate = $prefix . str_pad((string)($seq + $i), 3, '0', STR_PAD_LEFT);
+        $chk->execute([$candidate]);
+        if ($chk->fetchColumn() === false) {
+            return $candidate;
+        }
+    }
+    return $prefix . date('His') . '-' . random_int(10, 99);
+};
+
+if (!function_exists('agha_enqueue_order_print_jobs')) {
+    function agha_enqueue_order_print_jobs(
+        PDO $pdo,
+        int $orderId,
+        string $kind,
+        int $actorId,
+        string $waiterOverride = '',
+        string $customPayloadRaw = '',
+        bool $allowDuplicate = false,
+        int $paperWidthOverride = 0
+    ): array {
+        $oStmt = $pdo->prepare(
+            "SELECT o.*, t.table_number, c.name customer_name, c.phone,
+                    w.username waiter_name, ca.username cashier_name, rd.display_name rider_name
+             FROM ilayas_orders o
+             LEFT JOIN ilayas_tables t ON t.id=o.table_id
+             LEFT JOIN ilayas_customers c ON c.id=o.customer_id
+             LEFT JOIN ilayas_admins w ON w.id=o.waiter_id
+             LEFT JOIN ilayas_admins ca ON ca.id=o.cashier_id
+             LEFT JOIN ilayas_riders rd ON rd.id=o.rider_id
+             WHERE o.id=?"
+        );
+        $oStmt->execute([$orderId]);
+        $order = $oStmt->fetch();
+        if (!$order) return [];
+
+        $collectedBy = trim((string)($order['collected_by'] ?? ''));
+        if ($collectedBy === '' && !empty($order['collected_by_id'])) {
+            try {
+                $cbQ = $pdo->prepare('SELECT username FROM ilayas_admins WHERE id=? LIMIT 1');
+                $cbQ->execute([(int)$order['collected_by_id']]);
+                $cbName = $cbQ->fetchColumn();
+                if ($cbName !== false) $collectedBy = trim((string)$cbName);
+            } catch (Throwable $ignore) {}
+        }
+        if ($collectedBy === '' && (string)($order['payment_status'] ?? '') === 'Paid') {
+            try {
+                $pQ = $pdo->prepare('SELECT a.username FROM ilayas_payments p LEFT JOIN ilayas_admins a ON a.id=p.received_by WHERE p.order_id=? ORDER BY p.id DESC LIMIT 1');
+                $pQ->execute([$orderId]);
+                $pName = $pQ->fetchColumn();
+                if ($pName !== false) $collectedBy = trim((string)$pName);
+            } catch (Throwable $ignore) {}
+            if ($collectedBy === '') {
+                $collectedBy = trim((string)($order['cashier_name'] ?? ''));
+            }
+        }
+
+        $iStmt = $pdo->prepare(
+            "SELECT i.item_name, i.size_name, i.quantity, i.unit_price, i.line_total, i.notes,
+                    COALESCE(cat.name, CASE WHEN i.product_id IS NULL THEN 'DEALS' ELSE 'ITEMS' END) AS category_name
+             FROM ilayas_order_items i
+             LEFT JOIN ilayas_products p ON p.id=i.product_id
+             LEFT JOIN ilayas_categories cat ON cat.id=p.category_id
+             WHERE i.order_id=?
+             ORDER BY cat.sort_order, cat.name, i.id"
+        );
+        $iStmt->execute([$orderId]);
+        $items = $iStmt->fetchAll();
+        if (!$items) return [];
+
+        $readSettingFn = static function (string $key, string $default = '') use ($pdo): string {
+            try {
+                $st = $pdo->prepare('SELECT setting_value FROM ilayas_settings WHERE setting_key=? LIMIT 1');
+                $st->execute([$key]);
+                $v = $st->fetchColumn();
+                if ($v !== false && trim((string)$v) !== '') return trim((string)$v);
+            } catch (Throwable $ignore) {}
+            if (function_exists('setting')) return trim((string)setting($key, $default)) ?: $default;
+            if (function_exists('agha_setting')) return trim((string)agha_setting($key, $default)) ?: $default;
+            return $default;
+        };
+
+        $rawPaperW = $paperWidthOverride > 0 ? (string)$paperWidthOverride : $readSettingFn('paper_width_mm', '80');
+        $paperWidthMm = ((int)$rawPaperW === 58) ? 58 : 80;
+        $W = $paperWidthMm <= 60 ? 30 : 42;
+        $center = static fn(string $s) => strlen($s) >= $W ? $s : str_repeat(' ', intdiv($W - strlen($s), 2)) . $s;
+        $lr = static function (string $l, string $r) use ($W): string {
+            $maxL = max(8, $W - strlen($r) - 1);
+            $l = substr($l, 0, $maxL);
+            return $l . str_repeat(' ', max(1, $W - strlen($l) - strlen($r))) . $r;
+        };
+        $kv = static fn(string $k, string $v) => str_pad($k, $paperWidthMm <= 60 ? 11 : 13, ' ') . $v;
+        $nameColW = $paperWidthMm <= 60 ? 12 : 19;
+        $row4 = static function (string $a, string $b, string $c, string $d) use ($nameColW, $paperWidthMm): string {
+            return str_pad(substr($a, 0, $nameColW), $nameColW, ' ')
+                . str_pad($b, 4, ' ', STR_PAD_LEFT)
+                . str_pad($c, $paperWidthMm <= 60 ? 6 : 8, ' ', STR_PAD_LEFT)
+                . str_pad($d, $paperWidthMm <= 60 ? 8 : 11, ' ', STR_PAD_LEFT);
+        };
+
+        $isOnlineSource = (empty($order['waiter_id']) && empty($order['cashier_id']))
+            || stripos((string)($order['source'] ?? ''), 'WEB') !== false
+            || stripos((string)($order['source'] ?? ''), 'MOBILE') !== false
+            || stripos((string)($order['notes'] ?? ''), '[WHATSAPP]') === 0;
+        $waiter = !$isOnlineSource
+            ? ($waiterOverride !== '' ? $waiterOverride : trim((string)($order['waiter_name'] ?? '')))
+            : '';
+        $cashierLabel = strtoupper(trim((string)($order['cashier_name'] ?? '')) ?: 'CASHIER');
+        $resolvedActorId = $actorId > 0
+            ? $actorId
+            : ((int)($order['waiter_id'] ?? 0) ?: (int)($order['cashier_id'] ?? 0));
+
+        $rawOrdType = strtoupper(trim((string)($order['order_type'] ?? $order['service_type'] ?? '')));
+        $hasDelivAddr = trim((string)($order['delivery_address'] ?? '')) !== '';
+        $hasTable = !empty($order['table_id']) || !empty($order['table_number']);
+        if (strpos($rawOrdType, 'DELIV') !== false) {
+            $normType = 'DELIVERY';
+        } elseif (strpos($rawOrdType, 'PICK') !== false || strpos($rawOrdType, 'TAKE') !== false) {
+            $normType = 'PICKUP';
+        } elseif (strpos($rawOrdType, 'DINE') !== false || $hasTable) {
+            $normType = 'DINE_IN';
+        } elseif ($hasDelivAddr || $isOnlineSource) {
+            $normType = 'DELIVERY';
+        } else {
+            $normType = 'DINE_IN';
+        }
+
+        $tableLabel = $order['table_number'] ? 'Table ' . $order['table_number'] : 'Table 1';
+        $svcKot = $normType === 'DINE_IN' ? 'DINE-IN' : ($normType === 'PICKUP' ? 'TAKEAWAY' : 'DELIVERY');
+        $svcRec = $normType === 'DINE_IN' ? 'Dine-In ' . $tableLabel : ($normType === 'PICKUP' ? 'Takeaway' : 'Delivery');
+        $nowPkt = (new DateTimeImmutable('now', new DateTimeZone('Asia/Karachi')))->format('d/m/Y g:i:sA');
+
+        $ticketItems = array_map(static fn($it) => [
+            'name' => (string)($it['item_name'] ?? ''),
+            'size_name' => $it['size_name'] ? (string)$it['size_name'] : null,
+            'category' => (string)($it['category_name'] ?? 'ITEMS'),
+            'qty' => (float)($it['quantity'] ?? 1),
+            'unit_price' => (float)($it['unit_price'] ?? 0),
+            'line_total' => (float)($it['line_total'] ?? 0),
+            'note' => trim((string)($it['notes'] ?? '')),
+        ], $items);
+
+        $ids = [];
+        $targets = $kind === 'both' ? ['kot', 'receipt'] : [$kind];
+        $dupCheck = $pdo->prepare(
+            "SELECT id FROM ilayas_printer_queue WHERE order_id=? AND job_kind=? AND status IN ('queued','printing','printed') LIMIT 1"
+        );
+        $ins = $pdo->prepare(
+            "INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status)
+             VALUES(?,?,?,?,?,?,'queued')"
+        );
+
+        foreach ($targets as $t) {
+            if (!$allowDuplicate) {
+                $dupCheck->execute([$orderId, $t]);
+                $existingId = $dupCheck->fetchColumn();
+                if ($existingId !== false) {
+                    $ids[] = (int)$existingId;
+                    continue;
+                }
+            }
+            $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM ilayas_printer_queue WHERE order_id=? AND job_kind=?");
+            $cntStmt->execute([$orderId, $t]);
+            $printCount = (int)$cntStmt->fetchColumn() + 1;
+
+            $payloadJson = '';
+            if ($kind !== 'both' && $customPayloadRaw !== '') {
+                $decoded = json_decode($customPayloadRaw, true);
+                if (is_array($decoded) && is_array($decoded['lines'] ?? null)) {
+                    $payloadJson = json_encode($decoded, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+                }
+            }
+
+            if ($payloadJson === '') {
+                $lines = [];
+                if ($t === 'kot') {
+                    $lines[] = ['text' => '+' . str_repeat('-', $W - 2) . '+', 'size' => 10];
+                    $lines[] = ['text' => '|' . str_pad('KOT', $W - 2, ' ', STR_PAD_BOTH) . '|', 'bold' => true, 'size' => 14];
+                    $lines[] = ['text' => '+' . str_repeat('-', $W - 2) . '+', 'size' => 10];
+                    $lines[] = ['text' => $center($svcKot), 'bold' => true, 'size' => 12];
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $lr('Order #', (string)$order['order_number']), 'bold' => true];
+                    $lines[] = ['text' => $lr('Cashier', $cashierLabel), 'bold' => true];
+                    if ($normType === 'DINE_IN') {
+                        $lines[] = ['text' => $lr('Table #', $tableLabel), 'bold' => true];
+                    }
+                    if ($waiter !== '') {
+                        $lines[] = ['text' => $lr('Waiter', strtoupper($waiter)), 'bold' => true];
+                    }
+                    if ($normType === 'DELIVERY' && !empty($order['rider_name'])) {
+                        $lines[] = ['text' => $lr('Rider', (string)$order['rider_name']), 'bold' => true];
+                    }
+                    $lines[] = ['text' => $lr('Persons', (string)((int)($order['party_size'] ?? 0))), 'bold' => true];
+                    $lines[] = ['text' => $lr('Service Type', $svcKot), 'bold' => true];
+                    $lines[] = ['text' => str_repeat('.', $W)];
+
+                    $lastCat = null;
+                    foreach ($items as $it) {
+                        $cat = strtoupper((string)$it['category_name']);
+                        if ($cat !== $lastCat) {
+                            $lines[] = ['text' => $center($cat), 'bold' => true, 'size' => 11];
+                            $lines[] = ['text' => str_repeat('-', $W)];
+                            $lines[] = ['text' => $lr('Item Name', 'Qty'), 'bold' => true];
+                            $lines[] = ['text' => str_repeat('-', $W)];
+                            $lastCat = $cat;
+                        }
+                        $label = strtoupper((string)$it['item_name'] . ($it['size_name'] ? ' (' . $it['size_name'] . ')' : ''));
+                        $lines[] = ['text' => $lr($label, number_format((float)$it['quantity'], 2)), 'bold' => true, 'size' => 11];
+                        if (!empty($it['notes'])) {
+                            $lines[] = ['text' => '  NOTE: ' . $it['notes'], 'bold' => true, 'size' => 9];
+                        }
+                    }
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $lr($nowPkt, 'Print Count:' . $printCount), 'size' => 9];
+                } else {
+                    $totalQty = 0;
+                    foreach ($items as $it) { $totalQty += (int)$it['quantity']; }
+
+                    $lines[] = ['text' => $center('AGHA PIZZA'), 'bold' => true, 'size' => 14];
+                    $lines[] = ['text' => $center('Main RCD Road, Near Lucky Medical, Hub'), 'size' => 9];
+                    $lines[] = ['text' => $center('085-3371312 / 085-3371313'), 'size' => 9];
+                    $lines[] = ['text' => $center('Receipt'), 'bold' => true, 'size' => 13];
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $kv('Receipt #', (string)$order['order_number'])];
+                    $lines[] = ['text' => $kv('Date:', $nowPkt)];
+                    $lines[] = ['text' => $kv('Cashier:', $cashierLabel)];
+                    if ($waiter !== '') {
+                        $lines[] = ['text' => $kv('Waiter:', strtoupper($waiter))];
+                    }
+                    $lines[] = ['text' => $kv('Service Type:', $svcRec)];
+                    if (!empty($order['rider_name'])) {
+                        $lines[] = ['text' => $kv('Rider:', (string)$order['rider_name'])];
+                    }
+                    if ($collectedBy !== '') {
+                        $lines[] = ['text' => $kv('Paid By:', strtoupper($collectedBy))];
+                    }
+                    $lines[] = ['text' => $kv('Customer:', (string)($order['customer_name'] ?: 'WALK-IN'))];
+                    if (!empty($order['phone'])) $lines[] = ['text' => $kv('Phone:', (string)$order['phone'])];
+                    if ($normType === 'DELIVERY' && !empty($order['delivery_address'])) {
+                        $lines[] = ['text' => 'Address: ' . $order['delivery_address'], 'size' => 9];
+                    }
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $row4('Item Name', 'Qty', 'Price', 'Amount'), 'bold' => true];
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    foreach ($items as $it) {
+                        $label = strtoupper((string)$it['item_name'] . ($it['size_name'] ? ' (' . $it['size_name'] . ')' : ''));
+                        $lines[] = ['text' => $row4($label, (string)(int)$it['quantity'], number_format((float)$it['unit_price'], 0), number_format((float)$it['line_total'], 0))];
+                        if (strlen($label) > $nameColW) {
+                            $lines[] = ['text' => trim(substr($label, $nameColW))];
+                        }
+                        if (!empty($it['notes'])) {
+                            $lines[] = ['text' => '  NOTE: ' . $it['notes'], 'size' => 9];
+                        }
+                    }
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $lr('Total Items ' . number_format($totalQty, 2), number_format((float)($order['subtotal'] ?? $order['grand_total']), 2)), 'bold' => true, 'size' => 11];
+                    if ((float)($order['discount'] ?? 0) > 0) {
+                        $lines[] = ['text' => $lr('Discount', '-' . number_format((float)$order['discount'], 2)), 'size' => 10];
+                    }
+                    if ((float)($order['delivery_charge'] ?? 0) > 0) {
+                        $lines[] = ['text' => $lr('Delivery', number_format((float)$order['delivery_charge'], 2)), 'size' => 10];
+                    }
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $lr('Net Total', number_format((float)$order['grand_total'], 2)), 'bold' => true, 'size' => 12];
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $center('THANK YOU AND COME AGAIN'), 'bold' => true];
+                    $lines[] = ['text' => $center('https://agha.pizza'), 'bold' => true];
+                    $lines[] = ['text' => $center('WhatsApp: 0313-1030365'), 'bold' => true, 'size' => 9];
+                    $lines[] = ['text' => str_repeat('-', $W)];
+                    $lines[] = ['text' => $lr($nowPkt, 'SiyanTech'), 'size' => 9];
+                    $lines[] = ['text' => $lr('Print Count: ' . $printCount, '+923098386362'), 'size' => 9];
+                }
+
+                $ticketStruct = [
+                    'kind' => $t,
+                    'order_number' => (string)$order['order_number'],
+                    'created_at' => $nowPkt,
+                    'service_type' => $normType,
+                    'svc_kot' => $svcKot,
+                    'svc_rec' => $svcRec,
+                    'table_label' => $tableLabel,
+                    'cashier_name' => $cashierLabel,
+                    'waiter_name' => $waiter,
+                    'rider_name' => (string)($order['rider_name'] ?? ''),
+                    'collected_by' => $collectedBy,
+                    'customer_name' => (string)($order['customer_name'] ?: 'WALK-IN'),
+                    'customer_phone' => (string)($order['phone'] ?? ''),
+                    'delivery_address' => (string)($order['delivery_address'] ?? ''),
+                    'subtotal' => (float)($order['subtotal'] ?? $order['grand_total']),
+                    'discount' => (float)($order['discount'] ?? 0),
+                    'delivery_charge' => (float)($order['delivery_charge'] ?? 0),
+                    'grand_total' => (float)$order['grand_total'],
+                    'notes' => trim((string)($order['notes'] ?? '')),
+                    'print_count' => $printCount,
+                    'items' => $ticketItems,
+                ];
+
+                $payloadJson = json_encode([
+                    'title' => strtoupper($t) . ' ' . $order['order_number'],
+                    'lines' => $lines,
+                    'ticket' => $ticketStruct,
+                ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+            }
+
+            $printerName = $readSettingFn($t === 'kot' ? 'kitchen_printer_name' : 'cashier_printer_name');
+            $ins->execute([$orderId, $resolvedActorId, $t, $printerName, $payloadJson, $paperWidthMm]);
+            $ids[] = (int)$pdo->lastInsertId();
+        }
+        return $ids;
+    }
+}
+
+$aghaIsShopOpen = static function (PDO $pdo) use ($readSetting): bool {
+    $val = $readSetting('shop_is_open', '1');
+    return $val !== '0';
 };
 
 $aghaLoadToppings = static function (PDO $pdo): array {
@@ -1154,7 +1773,7 @@ $aghaLoadToppings = static function (PDO $pdo): array {
     return $toppingBySize;
 };
 
-$aghaLoadDeals = static function (PDO $pdo) use ($aghaDetectOrigin): array {
+$aghaLoadDeals = static function (PDO $pdo) use ($aghaResolveMenuAsset): array {
     $deals = [];
     try {
         try {
@@ -1162,7 +1781,7 @@ $aghaLoadDeals = static function (PDO $pdo) use ($aghaDetectOrigin): array {
         } catch (Throwable $e1) {
             $rawDeals = $pdo->query("SELECT * FROM ilayas_deals WHERE active=1 ORDER BY id")->fetchAll();
         }
-        $origin = $aghaDetectOrigin();
+        $dealDirs = ['main/assets/images/deals', 'main/assets/images/products', 'uploads/menu', 'uploads'];
         foreach ($rawDeals as $rd) {
             $did = (int)($rd['id'] ?? 0);
             if ($did <= 0) continue;
@@ -1178,12 +1797,7 @@ $aghaLoadDeals = static function (PDO $pdo) use ($aghaDetectOrigin): array {
             if ($rawImg === '') {
                 $rawImg = trim((string)($rd['image_url'] ?? $rd['image'] ?? ''));
             }
-            if (strtolower(substr($rawImg, -4)) === '.svg') {
-                $rawImg = '';
-            }
-            if ($rawImg !== '' && !preg_match('#^(https?:)?//#i', $rawImg) && strpos($rawImg, 'data:') !== 0) {
-                $rawImg = $origin . '/' . ltrim($rawImg, '/');
-            }
+            $rawImg = $aghaResolveMenuAsset($rawImg, $dealDirs);
 
             $pizzaCount = (int)($rd['pizza_count'] ?? 0);
             if ($pizzaCount <= 0 && function_exists('deal_pizza_count')) {
@@ -1219,7 +1833,7 @@ $aghaLoadDeals = static function (PDO $pdo) use ($aghaDetectOrigin): array {
     return $deals;
 };
 
-$aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin, $aghaLoadToppings): array {
+$aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin, $aghaResolveMenuAsset, $aghaLoadToppings): array {
     $sizesByProduct = [];
     try {
         foreach ($pdo->query("SELECT product_id, size_name, price FROM ilayas_product_sizes ORDER BY price") as $sz) {
@@ -1252,6 +1866,7 @@ $aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin, $agha
 
         $origin = $aghaDetectOrigin();
         $allowedCatIcons = ['pizza', 'sandwich-burger', 'appetizers', 'pasta', 'tea', 'beverages'];
+        $prodDirs = ['main/assets/images/products', 'uploads/menu', 'uploads'];
 
         foreach ($rawProducts as $rp) {
             $pid = (int)($rp['id'] ?? 0);
@@ -1270,12 +1885,7 @@ $aghaLoadMenuProducts = static function (PDO $pdo) use ($aghaDetectOrigin, $agha
             if ($rawImg === '') {
                 $rawImg = trim((string)($rp['image_url'] ?? $rp['image'] ?? ''));
             }
-            if (strtolower(substr($rawImg, -4)) === '.svg') {
-                $rawImg = '';
-            }
-            if ($rawImg !== '' && !preg_match('#^(https?:)?//#i', $rawImg) && strpos($rawImg, 'data:') !== 0) {
-                $rawImg = $origin . '/' . ltrim($rawImg, '/');
-            }
+            $rawImg = $aghaResolveMenuAsset($rawImg, $prodDirs);
 
             $desc = '';
             if (function_exists('product_description')) {
@@ -1347,6 +1957,7 @@ $aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120, int $singl
     try {
         $orders = $pdo->query(
             "SELECT o.*,t.table_number,c.name AS customer_name,c.phone AS customer_phone,w.username AS waiter_name,ca.username AS cashier_name,r.display_name AS rider_name,k.sent_at,
+                    lp.received_by AS payment_received_by_id,cb.username AS payment_received_by_name,
                     CASE
                       WHEN o.waiter_id IS NOT NULL AND o.waiter_id > 0 THEN 'WAITER'
                       WHEN o.cashier_id IS NOT NULL AND o.cashier_id > 0 THEN 'POS'
@@ -1360,6 +1971,8 @@ $aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120, int $singl
              LEFT JOIN ilayas_admins ca ON ca.id=o.cashier_id
              LEFT JOIN ilayas_riders r ON r.id=o.rider_id
              LEFT JOIN (SELECT order_id, MAX(sent_at) AS sent_at FROM ilayas_kitchen_orders GROUP BY order_id) k ON k.order_id=o.id
+             LEFT JOIN (SELECT order_id, MAX(received_by) AS received_by FROM ilayas_payments GROUP BY order_id) lp ON lp.order_id=o.id
+             LEFT JOIN ilayas_admins cb ON cb.id=lp.received_by
              WHERE {$whereClause}
              ORDER BY o.id DESC
              LIMIT {$safeLimit}"
@@ -1459,6 +2072,24 @@ $aghaFetchRecentOrders = static function (PDO $pdo, int $limit = 120, int $singl
                 $ord['order_type'] = 'DINE_IN';
             }
 
+            $existingCb = trim((string)($ord['collected_by'] ?? ''));
+            if ($existingCb === '') {
+                $existingCb = trim((string)($ord['payment_received_by_name'] ?? ''));
+                if ($existingCb === '' && (string)($ord['payment_status'] ?? '') === 'Paid') {
+                    $existingCb = trim((string)($ord['cashier_name'] ?? ''));
+                }
+            }
+            $ord['collected_by'] = $existingCb !== '' ? $existingCb : null;
+            if (empty($ord['collected_by_id']) && !empty($ord['payment_received_by_id'])) {
+                $ord['collected_by_id'] = (int)$ord['payment_received_by_id'];
+            }
+            if ((empty($ord['delivery_lat']) || empty($ord['delivery_lng'])) && !empty($ord['notes'])) {
+                if (preg_match('/\\[GPS:\\s*(-?\\d+(?:\\.\\d+)?)\\s*,\\s*(-?\\d+(?:\\.\\d+)?)\\]/i', (string)$ord['notes'], $gm)) {
+                    $ord['delivery_lat'] = (float)$gm[1];
+                    $ord['delivery_lng'] = (float)$gm[2];
+                }
+            }
+
             $deduped[] = $ord;
         }
         return $deduped;
@@ -1471,6 +2102,40 @@ if ($action === 'tables') {
         'ok' => true,
         'total_tables' => 40,
         'tables' => $aghaEnsure40Tables($pdo),
+    ]);
+}
+
+if ($action === 'get_location') {
+    $reply([
+        'ok' => true,
+        'location' => $aghaReadBranchLocation(),
+    ]);
+}
+
+if ($action === 'save_location' || $action === 'set_location' || $action === 'update_location') {
+    $lat = (float)($input['latitude'] ?? $input['lat'] ?? 0);
+    $lng = (float)($input['longitude'] ?? $input['lng'] ?? 0);
+    $addr = trim((string)($input['address'] ?? $input['delivery_address'] ?? ''));
+    $locMode = strtolower(trim((string)($input['mode'] ?? $input['location_mode'] ?? 'pick')));
+    if (!in_array($locMode, ['live', 'current', 'pick', 'default'], true)) {
+        $locMode = 'pick';
+    }
+    if (abs($lat) > 90 || abs($lng) > 180 || ($lat == 0.0 && $lng == 0.0)) {
+        $reply(['ok' => false, 'error' => 'Invalid latitude or longitude coordinates.'], 422);
+    }
+    $nowLoc = date('Y-m-d H:i:s');
+    $upsertLoc = $pdo->prepare('INSERT INTO ilayas_settings(setting_key, setting_value) VALUES(?, ?) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)');
+    $upsertLoc->execute(['restaurant_lat', (string)round($lat, 7)]);
+    $upsertLoc->execute(['restaurant_lng', (string)round($lng, 7)]);
+    if ($addr !== '') {
+        $upsertLoc->execute(['restaurant_address', substr($addr, 0, 300)]);
+    }
+    $upsertLoc->execute(['restaurant_location_mode', $locMode]);
+    $upsertLoc->execute(['restaurant_location_updated_at', $nowLoc]);
+    $reply([
+        'ok' => true,
+        'location' => $aghaReadBranchLocation(),
+        'message' => 'Shop / branch location updated successfully.',
     ]);
 }
 
@@ -1509,17 +2174,51 @@ if ($action === 'menu') {
         'topping_extra_by_size' => $aghaLoadToppings($pdo),
         'tables' => $aghaEnsure40Tables($pdo),
         'shop_is_open' => $shopOpen ? 1 : 0,
+        'branch_location' => $aghaReadBranchLocation(),
         'synced_at' => date('Y-m-d H:i:s'),
     ]);
 }
 
+$aghaLoadPrintQueue = static function (PDO $pdo, int $limit = 40): array {
+    $safeLim = max(1, min(100, $limit));
+    try {
+        return $pdo->query(
+            "SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.paper_width_mm,q.job_payload,q.status,q.error_message,q.requested_at,q.completed_at,
+                    CASE
+                      WHEN o.waiter_id IS NOT NULL AND o.waiter_id > 0 THEN 'WAITER'
+                      WHEN o.cashier_id IS NOT NULL AND o.cashier_id > 0 THEN 'POS'
+                      WHEN o.notes LIKE '[WHATSAPP]%' THEN 'WHATSAPP'
+                      ELSE COALESCE(NULLIF(o.source,''), 'WEB')
+                    END AS source,
+                    COALESCE(
+                      NULLIF(req.username,''),
+                      NULLIF(w.username,''),
+                      NULLIF(ca.username,''),
+                      CASE
+                        WHEN (o.waiter_id IS NULL OR o.waiter_id=0) AND (o.cashier_id IS NULL OR o.cashier_id=0) THEN
+                          CASE WHEN o.notes LIKE '[WHATSAPP]%' THEN 'WhatsApp' ELSE 'Online / Web' END
+                        ELSE 'POS Counter'
+                      END
+                    ) AS sent_by
+             FROM ilayas_printer_queue q
+             LEFT JOIN ilayas_orders o ON o.id=q.order_id
+             LEFT JOIN ilayas_admins req ON req.id=q.requested_by
+             LEFT JOIN ilayas_admins w ON w.id=o.waiter_id
+             LEFT JOIN ilayas_admins ca ON ca.id=o.cashier_id
+             ORDER BY q.id DESC LIMIT {$safeLim}"
+        )->fetchAll();
+    } catch (Throwable $e) {
+        try {
+            return $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.paper_width_mm,q.job_payload,q.status,q.error_message,q.requested_at,q.completed_at,COALESCE(NULLIF(req.username,''), 'POS Counter') AS sent_by FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id LEFT JOIN ilayas_admins req ON req.id=q.requested_by ORDER BY q.id DESC LIMIT {$safeLim}")->fetchAll();
+        } catch (Throwable $e2) {
+            return [];
+        }
+    }
+};
+
 if ($action === 'live_orders') {
     $orders = $aghaFetchRecentOrders($pdo, 120);
-    $queue = [];
-    try {
-        $queue = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 20")->fetchAll();
-    } catch (Throwable $e) {
-    }
+    $queue = $aghaLoadPrintQueue($pdo, 35);
     $reply([
         'ok' => true,
         'orders' => $orders,
@@ -1567,11 +2266,7 @@ if ($action === 'bootstrap') {
         $deals = $aghaLoadDeals($pdo);
     }
     $tables = $aghaEnsure40Tables($pdo);
-    $queue = [];
-    try {
-        $queue = $pdo->query("SELECT q.id,q.order_id,o.order_number,q.job_kind,q.printer_name,q.status,q.error_message,q.requested_at,q.completed_at FROM ilayas_printer_queue q LEFT JOIN ilayas_orders o ON o.id=q.order_id ORDER BY q.id DESC LIMIT 25")->fetchAll();
-    } catch (Throwable $e) {
-    }
+    $queue = $aghaLoadPrintQueue($pdo, 40);
     $riderLocations = [];
     try {
         $riderLocations = $pdo->query("SELECT l.rider_id,l.order_id,l.latitude,l.longitude,l.speed_kmh,l.heading,l.accuracy_m,l.battery_pct,l.recorded_at,r.display_name AS rider_name,COALESCE(r.phone,'') AS rider_phone,o.order_number,o.status AS order_status,o.delivery_address,c.name AS customer_name FROM ilayas_rider_locations l INNER JOIN (SELECT rider_id, MAX(recorded_at) AS max_ts FROM ilayas_rider_locations GROUP BY rider_id) latest ON latest.rider_id=l.rider_id AND latest.max_ts=l.recorded_at INNER JOIN ilayas_riders r ON r.id=l.rider_id AND r.active=1 LEFT JOIN ilayas_orders o ON o.id=l.order_id LEFT JOIN ilayas_customers c ON c.id=o.customer_id ORDER BY l.recorded_at DESC LIMIT 50")->fetchAll();
@@ -1598,9 +2293,11 @@ if ($action === 'bootstrap') {
         'printer_queue' => $queue,
         'shop_is_open' => $shopOpen ? 1 : 0,
         'shop_closed' => !$shopOpen,
+        'branch_location' => $aghaReadBranchLocation(),
         'settings' => [
-            'kitchen_printer_name' => function_exists('setting') ? trim((string)setting('kitchen_printer_name')) : '',
-            'cashier_printer_name' => function_exists('setting') ? trim((string)setting('cashier_printer_name')) : '',
+            'kitchen_printer_name' => $readSetting('kitchen_printer_name'),
+            'cashier_printer_name' => $readSetting('cashier_printer_name'),
+            'paper_width_mm' => (int)($readSetting('paper_width_mm', '80') === '58' ? 58 : 80),
             'shop_is_open' => $shopOpen ? 1 : 0,
         ],
     ]);
@@ -1627,12 +2324,23 @@ if ($action === 'create_order') {
     $phone = strlen($phoneDigits) >= 5 ? $rawPhone : '';
 
     $address = trim((string)($input['delivery_address'] ?? $input['address'] ?? ''));
+    $delivLat = isset($input['delivery_lat']) && is_numeric($input['delivery_lat'])
+        ? (float)$input['delivery_lat']
+        : (isset($input['latitude']) && is_numeric($input['latitude']) ? (float)$input['latitude'] : null);
+    $delivLng = isset($input['delivery_lng']) && is_numeric($input['delivery_lng'])
+        ? (float)$input['delivery_lng']
+        : (isset($input['longitude']) && is_numeric($input['longitude']) ? (float)$input['longitude'] : null);
+    if ($delivLat !== null && $delivLng !== null && (abs($delivLat) > 90 || abs($delivLng) > 180 || ($delivLat == 0.0 && $delivLng == 0.0))) {
+        $delivLat = null;
+        $delivLng = null;
+    }
+
     $sourceTag = strtoupper(trim((string)($input['source'] ?? '')));
     $isWhatsApp = ($sourceTag === 'WHATSAPP');
     $isWebSource = ($sourceTag === 'WEB' || $sourceTag === 'ONLINE' || $sourceTag === 'MOBILE_APP');
     $riderId = (int)($input['rider_id'] ?? 0);
     $waiterId = (int)($input['waiter_id'] ?? 0);
-    $cashierId = (int)($input['cashier_id'] ?? 0);
+    $cashierId = (int)($input['cashier_id'] ?? $input['staff_id'] ?? 0);
     if (!$isWhatsApp && !$isWebSource && $waiterId <= 0 && $cashierId <= 0) {
         $cashierId = (int)$pdo->query("SELECT id FROM ilayas_admins WHERE active=1 ORDER BY CASE WHEN role='Cashier' THEN 1 WHEN role='Manager' THEN 2 WHEN role='Super Admin' THEN 3 ELSE 4 END, id LIMIT 1")->fetchColumn();
     }
@@ -1644,6 +2352,18 @@ if ($action === 'create_order') {
             $wCol = $wChk->fetchColumn();
             if ($wCol !== false) {
                 $validWaiterId = (int)$wCol;
+            }
+        } catch (Throwable $ignore) {
+        }
+    }
+    $validCashierId = null;
+    if (!$isWhatsApp && $validWaiterId === null && $cashierId > 0) {
+        try {
+            $cChk = $pdo->prepare('SELECT id FROM ilayas_admins WHERE id=? LIMIT 1');
+            $cChk->execute([$cashierId]);
+            $cCol = $cChk->fetchColumn();
+            if ($cCol !== false) {
+                $validCashierId = (int)$cCol;
             }
         } catch (Throwable $ignore) {
         }
@@ -1668,22 +2388,34 @@ if ($action === 'create_order') {
     $discount = max(0.0, (float)($input['discount'] ?? 0));
     $deliveryCharge = $type === 'DELIVERY' ? max(0.0, (float)($input['delivery_charge'] ?? 0)) : 0.0;
     $paidNow = !empty($input['paid_now']);
+    $collectedByName = trim((string)($input['collected_by'] ?? $input['cashier_name'] ?? $input['sent_by'] ?? ''));
+    $collectedById = (int)($input['collected_by_id'] ?? ($paidNow ? ($validCashierId ?? $validWaiterId ?? 0) : 0));
     $items = is_array($input['items'] ?? null) ? $input['items'] : [];
-    // Waiter orders and remote clients print on PC when auto_print is enabled; Counter PC orders print locally on PC
-    $autoPrint = !empty($input['auto_print']) && ($validWaiterId !== null || $waiterId > 0 || !empty($input['remote_print']));
+    // Waiter & Manager Android clients pass auto_print:true; Desktop PC passes auto_print:false because PC prints locally
+    $autoPrint = !empty($input['auto_print']) || !empty($input['remote_print']);
+    $reqPrintKind = strtolower(trim((string)($input['print_kind'] ?? $input['kind'] ?? '')));
+    $paperWidthOverride = (int)($input['paper_width_mm'] ?? 0);
     if (!$items) $reply(['ok' => false, 'error' => 'Order must include at least one item.'], 422);
 
     $rawNotes = trim((string)($input['notes'] ?? ''));
     if ($isWhatsApp && stripos($rawNotes, '[WHATSAPP]') !== 0) {
         $rawNotes = trim('[WHATSAPP] ' . $rawNotes);
     }
+    if ($type === 'DELIVERY' && $delivLat !== null && $delivLng !== null && stripos($rawNotes, '[GPS:') === false) {
+        $gpsTag = '[GPS: ' . round($delivLat, 6) . ',' . round($delivLng, 6) . ']';
+        $rawNotes = $rawNotes !== '' ? ($rawNotes . ' ' . $gpsTag) : $gpsTag;
+    }
 
-    // Inspect nullable constraints once before transaction so NOT NULL columns (customer_id, rider_status) NEVER fail with 1048/1062
+    // Inspect schema columns before transaction so older/newer schemas both succeed cleanly
+    $orderCols = [];
     $customerIdNullable = true;
     try {
-        $cidCol = $pdo->query("SHOW COLUMNS FROM ilayas_orders LIKE 'customer_id'")->fetch();
-        if ($cidCol && strtoupper((string)($cidCol['Null'] ?? 'YES')) === 'NO') {
-            $customerIdNullable = false;
+        foreach ($pdo->query("SHOW COLUMNS FROM ilayas_orders") as $colRow) {
+            $colName = (string)($colRow['Field'] ?? '');
+            $orderCols[$colName] = true;
+            if ($colName === 'customer_id' && strtoupper((string)($colRow['Null'] ?? 'YES')) === 'NO') {
+                $customerIdNullable = false;
+            }
         }
     } catch (Throwable $ignore) {
     }
@@ -1726,9 +2458,7 @@ if ($action === 'create_order') {
             $subtotal += $qtyVal * $unitVal;
         }
         $grandTotal = max(0.0, $subtotal - $discount) + $deliveryCharge;
-        $orderNumber = function_exists('next_daily_order_number')
-            ? next_daily_order_number($pdo)
-            : ('AGH-' . date('Ymd') . '-' . random_int(100, 999));
+        $orderNumber = $aghaUniqueOrderNumber($pdo);
         $trackingToken = bin2hex(random_bytes(32));
         $reqToken = bin2hex(random_bytes(32));
 
@@ -1746,10 +2476,10 @@ if ($action === 'create_order') {
                 $grandTotal,
                 $paidNow ? 'Cash' : 'COD',
                 $paidNow ? 'Paid' : 'Unpaid',
-                $address !== '' ? $address : '',
+                $address !== '' ? substr($address, 0, 300) : '',
                 ($type === 'DINE_IN' && $tableId > 0) ? $tableId : null,
                 $validWaiterId,
-                ($isWhatsApp || $validWaiterId !== null) ? null : ($cashierId > 0 ? $cashierId : null),
+                $validCashierId,
                 $riderId,
                 'Assigned',
                 $trackingToken,
@@ -1770,10 +2500,10 @@ if ($action === 'create_order') {
                 $grandTotal,
                 $paidNow ? 'Cash' : ($type === 'DELIVERY' ? 'COD' : 'At counter'),
                 $paidNow ? 'Paid' : 'Unpaid',
-                $address !== '' ? $address : '',
+                $address !== '' ? substr($address, 0, 300) : '',
                 ($type === 'DINE_IN' && $tableId > 0) ? $tableId : null,
                 $validWaiterId,
-                ($isWhatsApp || $validWaiterId !== null) ? null : ($cashierId > 0 ? $cashierId : null),
+                $validCashierId,
                 $trackingToken,
                 $reqToken,
                 substr($rawNotes, 0, 500),
@@ -1782,11 +2512,20 @@ if ($action === 'create_order') {
         $orderId = (int)$pdo->lastInsertId();
 
         try {
-            if ($pdo->query("SHOW COLUMNS FROM ilayas_orders LIKE 'source'")->fetch()) {
+            if (!empty($orderCols['source'])) {
                 $resolvedSourceCol = $validWaiterId !== null
                     ? 'WAITER'
                     : ($isWhatsApp ? 'WHATSAPP' : ($isWebSource ? ($sourceTag === 'MOBILE_APP' ? 'MOBILE_APP' : 'WEB') : 'POS'));
                 $pdo->prepare('UPDATE ilayas_orders SET source=? WHERE id=?')->execute([$resolvedSourceCol, $orderId]);
+            }
+            if ($paidNow && !empty($orderCols['collected_by']) && $collectedByName !== '') {
+                $pdo->prepare('UPDATE ilayas_orders SET collected_by=? WHERE id=?')->execute([substr($collectedByName, 0, 80), $orderId]);
+            }
+            if ($paidNow && !empty($orderCols['collected_by_id']) && $collectedById > 0) {
+                $pdo->prepare('UPDATE ilayas_orders SET collected_by_id=? WHERE id=?')->execute([$collectedById, $orderId]);
+            }
+            if ($delivLat !== null && $delivLng !== null && !empty($orderCols['delivery_lat']) && !empty($orderCols['delivery_lng'])) {
+                $pdo->prepare('UPDATE ilayas_orders SET delivery_lat=?, delivery_lng=? WHERE id=?')->execute([round($delivLat, 7), round($delivLng, 7), $orderId]);
             }
         } catch (Throwable $ignore) {
         }
@@ -1806,9 +2545,10 @@ if ($action === 'create_order') {
         foreach ($items as $it) {
             $qty = max(1, (int)($it['qty'] ?? $it['quantity'] ?? 1));
             $unit = (float)($it['unit_price'] ?? $it['price'] ?? 0);
-            $itemName = (string)($it['item_name'] ?? $it['name'] ?? 'Item');
+            $itemName = substr((string)($it['item_name'] ?? $it['name'] ?? 'Item'), 0, 180);
             $sizeName = $it['size_name'] ?? $it['size'] ?? null;
-            $itemNote = (string)($it['note'] ?? $it['notes'] ?? '');
+            $sizeStr = ($sizeName !== null && $sizeName !== '') ? substr((string)$sizeName, 0, 60) : null;
+            $itemNote = substr((string)($it['note'] ?? $it['notes'] ?? ''), 0, 500);
             $isDealItem = !empty($it['is_deal']) ? 1 : 0;
             $dealIdVal = (int)($it['deal_id'] ?? 0) ?: null;
             // Never write deal IDs into product_id to prevent ilayas_products FK / ID collisions
@@ -1818,7 +2558,7 @@ if ($action === 'create_order') {
                 $orderId,
                 $productIdVal,
                 $itemName,
-                ($sizeName !== null && $sizeName !== '') ? $sizeName : null,
+                $sizeStr,
                 $qty,
                 $unit,
                 $qty * $unit,
@@ -1834,7 +2574,7 @@ if ($action === 'create_order') {
         } catch (Throwable $ignore) {
         }
         if ($paidNow) {
-            $payerId = $cashierId > 0 ? $cashierId : ($validWaiterId ?? null);
+            $payerId = $collectedById > 0 ? $collectedById : ($validCashierId ?? $validWaiterId ?? null);
             try {
                 $pdo->prepare("INSERT INTO ilayas_payments(order_id,amount,method,received_by) VALUES(?,?, 'Cash', ?)")->execute([$orderId, $grandTotal, $payerId]);
             } catch (Throwable $ignore) {
@@ -1852,11 +2592,30 @@ if ($action === 'create_order') {
 
         $queueId = null;
         if ($autoPrint && function_exists('agha_enqueue_order_print_jobs')) {
-            $printKind = $validWaiterId !== null ? 'kot' : 'both';
-            $qIds = agha_enqueue_order_print_jobs($pdo, $orderId, $printKind, $validWaiterId ?? $cashierId);
+            $printKind = in_array($reqPrintKind, ['kot', 'receipt', 'both'], true)
+                ? $reqPrintKind
+                : ($validWaiterId !== null ? 'kot' : 'both');
+            $actorName = trim((string)($input['waiter_name'] ?? $input['sent_by'] ?? ''));
+            $qIds = agha_enqueue_order_print_jobs(
+                $pdo,
+                $orderId,
+                $printKind,
+                (int)($validWaiterId ?? $validCashierId ?? 0),
+                $actorName,
+                '',
+                false,
+                $paperWidthOverride
+            );
             $queueId = is_array($qIds) ? ($qIds[0] ?? null) : null;
         }
-        $reply(['ok' => true, 'order_id' => $orderId, 'order_number' => $orderNumber, 'queue_id' => $queueId]);
+        $reply([
+            'ok' => true,
+            'order_id' => $orderId,
+            'order_number' => $orderNumber,
+            'queue_id' => $queueId,
+            'delivery_lat' => $delivLat,
+            'delivery_lng' => $delivLng,
+        ]);
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
         $reply(['ok' => false, 'error' => 'Create order failed: ' . $e->getMessage()], 500);
@@ -1869,7 +2628,12 @@ if ($action === 'add_order_items') {
     $items = is_array($input['items'] ?? null) ? $input['items'] : [];
     $extraNotes = trim((string)($input['notes'] ?? ''));
     $paidNow = !empty($input['paid_now']);
-    $autoPrint = !empty($input['auto_print']) && !empty($input['remote_print']);
+    $autoPrint = !empty($input['auto_print']) || !empty($input['remote_print']);
+    $reqPrintKind = strtolower(trim((string)($input['print_kind'] ?? $input['kind'] ?? 'kot')));
+    $printKind = in_array($reqPrintKind, ['kot', 'receipt', 'both'], true) ? $reqPrintKind : 'kot';
+    $actorId = (int)($input['staff_id'] ?? $input['waiter_id'] ?? $input['cashier_id'] ?? 0);
+    $actorName = trim((string)($input['waiter_name'] ?? $input['sent_by'] ?? $input['cashier_name'] ?? ''));
+    $paperWidthOverride = (int)($input['paper_width_mm'] ?? 0);
 
     if ($orderId < 1 || !$items) {
         $reply(['ok' => false, 'error' => 'Select a valid order and at least one item to add.'], 422);
@@ -1904,9 +2668,10 @@ if ($action === 'add_order_items') {
         foreach ($items as $it) {
             $qty = max(1, (int)($it['qty'] ?? $it['quantity'] ?? 1));
             $unit = (float)($it['unit_price'] ?? $it['price'] ?? 0);
-            $itemName = (string)($it['item_name'] ?? $it['name'] ?? 'Item');
+            $itemName = substr((string)($it['item_name'] ?? $it['name'] ?? 'Item'), 0, 180);
             $sizeName = $it['size_name'] ?? $it['size'] ?? null;
-            $itemNote = (string)($it['note'] ?? $it['notes'] ?? '');
+            $sizeStr = ($sizeName !== null && $sizeName !== '') ? substr((string)$sizeName, 0, 60) : null;
+            $itemNote = substr((string)($it['note'] ?? $it['notes'] ?? ''), 0, 500);
             $isDealItem = !empty($it['is_deal']) ? 1 : 0;
             $dealIdVal = (int)($it['deal_id'] ?? 0) ?: null;
             $productIdVal = $isDealItem ? null : ((int)($it['product_id'] ?? 0) ?: null);
@@ -1915,7 +2680,7 @@ if ($action === 'add_order_items') {
                 $orderId,
                 $productIdVal,
                 $itemName,
-                ($sizeName !== null && $sizeName !== '') ? $sizeName : null,
+                $sizeStr,
                 $qty,
                 $unit,
                 $qty * $unit,
@@ -1943,6 +2708,11 @@ if ($action === 'add_order_items') {
         if ($paidNow) {
             $pdo->prepare("UPDATE ilayas_orders SET subtotal=?, grand_total=?, notes=?, payment_status='Paid', payment_method='Cash' WHERE id=?")
                 ->execute([$newSubtotal, $newGrandTotal, $mergedNotes, $orderId]);
+            if ($actorId > 0) {
+                try {
+                    $pdo->prepare("INSERT INTO ilayas_payments(order_id,amount,method,received_by) VALUES(?,?, 'Cash', ?)")->execute([$orderId, $newGrandTotal, $actorId]);
+                } catch (Throwable $ignore) {}
+            }
         } else {
             $pdo->prepare('UPDATE ilayas_orders SET subtotal=?, grand_total=?, notes=? WHERE id=?')
                 ->execute([$newSubtotal, $newGrandTotal, $mergedNotes, $orderId]);
@@ -1950,8 +2720,10 @@ if ($action === 'add_order_items') {
 
         $pdo->commit();
 
+        $queueId = null;
         if ($autoPrint && function_exists('agha_enqueue_order_print_jobs')) {
-            agha_enqueue_order_print_jobs($pdo, $orderId, 'kot', 0, '', '', true);
+            $qIds = agha_enqueue_order_print_jobs($pdo, $orderId, $printKind, $actorId, $actorName, '', true, $paperWidthOverride);
+            $queueId = is_array($qIds) ? ($qIds[0] ?? null) : null;
         }
 
         $updatedList = $aghaFetchRecentOrders($pdo, 1, $orderId);
@@ -1961,6 +2733,7 @@ if ($action === 'add_order_items') {
             'order_number' => (string)$ordRow['order_number'],
             'subtotal' => $newSubtotal,
             'grand_total' => $newGrandTotal,
+            'queue_id' => $queueId,
             'order' => $updatedList[0] ?? null,
         ]);
     } catch (Throwable $e) {
@@ -1969,13 +2742,55 @@ if ($action === 'add_order_items') {
     }
 }
 
+if ($action === 'reprint' || $action === 'waiter_enqueue' || $action === 'manager_enqueue') {
+    $orderId = (int)($input['order_id'] ?? $_GET['order_id'] ?? 0);
+    $kind = strtolower(trim((string)($input['kind'] ?? $_GET['kind'] ?? 'both')));
+    $actorId = (int)($input['staff_id'] ?? $input['waiter_id'] ?? $input['cashier_id'] ?? $input['requested_by'] ?? 0);
+    $actorName = trim((string)($input['waiter_name'] ?? $input['sent_by'] ?? ''));
+    $paperW = (int)($input['paper_width_mm'] ?? 0);
+    if ($orderId < 1 || !in_array($kind, ['kot', 'receipt', 'both'], true)) {
+        $reply(['ok' => false, 'error' => 'Invalid order_id or print kind.'], 422);
+    }
+    $qIds = agha_enqueue_order_print_jobs($pdo, $orderId, $kind, $actorId, $actorName, '', true, $paperW);
+    $reply(['ok' => true, 'queued_ids' => $qIds, 'queue_id' => $qIds[0] ?? null]);
+}
+
+if ($action === 'print_report') {
+    $title = trim((string)($input['title'] ?? 'Z-REPORT'));
+    $rawLines = $input['lines'] ?? [];
+    if (!is_array($rawLines) || !$rawLines) {
+        $reply(['ok' => false, 'error' => 'Report lines are required.'], 422);
+    }
+    $normLines = [];
+    foreach ($rawLines as $ln) {
+        if (is_string($ln)) $normLines[] = ['text' => $ln];
+        elseif (is_array($ln) && isset($ln['text'])) $normLines[] = $ln;
+    }
+    if (!$normLines) $reply(['ok' => false, 'error' => 'No printable lines found.'], 422);
+    $actorId = (int)($input['staff_id'] ?? $input['cashier_id'] ?? $input['requested_by'] ?? 0);
+    $paperW = (int)($input['paper_width_mm'] ?? 0);
+    if ($paperW !== 58 && $paperW !== 80) {
+        $paperW = ((int)$readSetting('paper_width_mm', '58') === 58) ? 58 : 80;
+    }
+    $printerName = $readSetting('cashier_printer_name');
+    $payloadJson = json_encode(['title' => $title, 'lines' => $normLines], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+    try {
+        $pdo->prepare("INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status) VALUES(NULL,?,'receipt',?,?,?,'queued')")
+            ->execute([$actorId, $printerName, $payloadJson, $paperW]);
+    } catch (Throwable $nullErr) {
+        $pdo->prepare("INSERT INTO ilayas_printer_queue(order_id,requested_by,job_kind,printer_name,job_payload,paper_width_mm,status) VALUES(0,?,'receipt',?,?,?,'queued')")
+            ->execute([$actorId, $printerName, $payloadJson, $paperW]);
+    }
+    $reply(['ok' => true, 'queue_id' => (int)$pdo->lastInsertId()]);
+}
+
 // Manager: Create Staff Account (Cashier, Rider, Waiter, Manager)
 if ($action === 'create_staff') {
     $username = trim((string)($input['username'] ?? ''));
     $password = (string)($input['password'] ?? '');
     $role = trim((string)($input['role'] ?? 'Cashier'));
     $displayName = trim((string)($input['display_name'] ?? $username));
-    $phone = preg_replace('/[^0-9+\- ]/', '', (string)($input['phone'] ?? '')) ?? '';
+    $phone = preg_replace('/[^0-9+\\- ]/', '', (string)($input['phone'] ?? '')) ?? '';
 
     if ($username === '' || strlen($password) < 4) {
         $reply(['ok' => false, 'error' => 'Enter a valid username and password (min 4 characters).'], 422);
@@ -2422,7 +3237,7 @@ if ($action === 'assign_rider') {
 
 if ($action === 'add_rider') {
     $name = trim((string)($input['name'] ?? $input['display_name'] ?? ''));
-    $phone = preg_replace('/[^0-9+\- ]/', '', (string)($input['phone'] ?? '')) ?? '';
+    $phone = preg_replace('/[^0-9+\\- ]/', '', (string)($input['phone'] ?? '')) ?? '';
     if ($name === '') {
         $reply(['ok' => false, 'error' => 'Rider name is required.'], 422);
     }
@@ -2509,8 +3324,45 @@ if ($action === 'manager_summary' || $action === 'manager_orders') {
 if ($action === 'take_payment') {
     $orderId = (int)($input['order_id'] ?? 0);
     if ($orderId < 1) $reply(['ok' => false, 'error' => 'Invalid order_id.'], 422);
+    $collectedById = (int)($input['collected_by_id'] ?? $input['cashier_id'] ?? $input['staff_id'] ?? 0);
+    $collectedByName = trim((string)($input['collected_by'] ?? $input['cashier_name'] ?? $input['sent_by'] ?? ''));
+    if ($collectedByName === '' && $collectedById > 0) {
+        try {
+            $uQ = $pdo->prepare('SELECT username FROM ilayas_admins WHERE id=? LIMIT 1');
+            $uQ->execute([$collectedById]);
+            $uName = $uQ->fetchColumn();
+            if ($uName !== false) $collectedByName = trim((string)$uName);
+        } catch (Throwable $ignore) {}
+    }
+
     $pdo->prepare("UPDATE ilayas_orders SET payment_status='Paid',payment_method='Cash' WHERE id=?")->execute([$orderId]);
-    $reply(['ok' => true]);
+    try {
+        if ($collectedByName !== '' && $pdo->query("SHOW COLUMNS FROM ilayas_orders LIKE 'collected_by'")->fetch()) {
+            $pdo->prepare('UPDATE ilayas_orders SET collected_by=? WHERE id=?')->execute([substr($collectedByName, 0, 80), $orderId]);
+        }
+        if ($collectedById > 0 && $pdo->query("SHOW COLUMNS FROM ilayas_orders LIKE 'collected_by_id'")->fetch()) {
+            $pdo->prepare('UPDATE ilayas_orders SET collected_by_id=? WHERE id=?')->execute([$collectedById, $orderId]);
+        }
+        $gtQ = $pdo->prepare('SELECT grand_total FROM ilayas_orders WHERE id=? LIMIT 1');
+        $gtQ->execute([$orderId]);
+        $gtVal = (float)$gtQ->fetchColumn();
+        $hasPay = $pdo->prepare('SELECT id FROM ilayas_payments WHERE order_id=? LIMIT 1');
+        $hasPay->execute([$orderId]);
+        if ($hasPay->fetchColumn() === false) {
+            $pdo->prepare("INSERT INTO ilayas_payments(order_id,amount,method,received_by) VALUES(?,?, 'Cash', ?)")
+                ->execute([$orderId, $gtVal, $collectedById > 0 ? $collectedById : null]);
+        } elseif ($collectedById > 0) {
+            $pdo->prepare('UPDATE ilayas_payments SET received_by=? WHERE order_id=?')->execute([$collectedById, $orderId]);
+        }
+    } catch (Throwable $ignore) {}
+
+    $queueId = null;
+    if (!empty($input['auto_print']) && function_exists('agha_enqueue_order_print_jobs')) {
+        $paperW = (int)($input['paper_width_mm'] ?? 0);
+        $qIds = agha_enqueue_order_print_jobs($pdo, $orderId, 'receipt', $collectedById, $collectedByName, '', true, $paperW);
+        $queueId = is_array($qIds) ? ($qIds[0] ?? null) : null;
+    }
+    $reply(['ok' => true, 'collected_by' => $collectedByName, 'queue_id' => $queueId]);
 }
 
 if ($action === 'update_status') {
@@ -2685,8 +3537,12 @@ header('Access-Control-Allow-Origin: *');
 header('Content-Type: application/json; charset=utf-8');
 
 $user = function_exists('staff_user') ? staff_user() : null;
-$token = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? ''));
-$bridgeToken = trim((string)setting('cashier_printer_bridge_token'));
+$authHeader = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '');
+$bearerToken = stripos($authHeader, 'Bearer ') === 0 ? trim(substr($authHeader, 7)) : '';
+$token = trim((string)($_SERVER['HTTP_X_PRINTER_TOKEN'] ?? $_SERVER['REDIRECT_HTTP_X_PRINTER_TOKEN'] ?? $bearerToken ?: ($_GET['token'] ?? '')));
+$bridgeToken = function_exists('setting')
+    ? trim((string)setting('cashier_printer_bridge_token'))
+    : (function_exists('agha_setting') ? trim((string)agha_setting('cashier_printer_bridge_token')) : '');
 if (!$user && ($token === '' || $bridgeToken === '' || !hash_equals($bridgeToken, $token))) {
     http_response_code(403);
     echo json_encode(['ok' => false, 'error' => 'Unauthorized']);
@@ -2832,7 +3688,7 @@ export function getPhpApiFiles(): PhpSnippetFile[] {
       id: 'pos-desktop',
       filename: 'pos-desktop.php',
       serverPath: '/admin/api/pos-desktop.php',
-      summary: 'Full Agha POS .exe sync API: orders, menu products, riders, payment, auto-print, and night-close cleanup.',
+      summary: 'Full Agha POS Desktop, Waiter & Manager sync API: orders, deals, menu, riders, GPS/location, print queue, payment, and night-close cleanup.',
       code: buildPosDesktopPhp(),
     },
     {
@@ -3144,8 +4000,10 @@ async function pollPhpPrinterQueue() {
       headers: { 'X-Printer-Token': bridgeConfig.bridgeToken },
       body: claimBody
     });
-    const data = await res.json();
-    if (!data.ok || !data.job) return;
+    const raw = await res.text();
+    let data = null;
+    try { data = raw ? JSON.parse(raw) : null; } catch (_) { data = null; }
+    if (!data || !data.ok || !data.job) return;
 
     const jobId = Number(data.job.id || 0);
     if (printedJobIds.has(jobId)) {

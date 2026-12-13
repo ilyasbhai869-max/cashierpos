@@ -1,28 +1,42 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Bell,
   Check,
   ChefHat,
   CloudUpload,
+  Eye,
   Plus,
   Printer,
   Receipt,
   RefreshCw,
   Smartphone,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { PosOrder, PrintQueueJob, PrinterBridgeSettings } from '../types/pos';
-import { clearPendingPrintQueueApi, syncPrintersToServerApi } from '../utils/aghaApiClient';
+import {
+  clearAllPrintQueueApi,
+  clearPendingPrintQueueApi,
+  deletePrintJobApi,
+  syncPrintersToServerApi,
+} from '../utils/aghaApiClient';
 import { buildThermalTicketHtml } from '../utils/thermalPrintHtml';
-import { formatKarachiBillStamp } from '../utils/karachiTime';
+import { formatKarachiBillStamp, formatKarachiOrderTime } from '../utils/karachiTime';
+import { ThermalBillCard } from './ThermalBillCard';
 
 interface PrinterBridgePanelProps {
   settings: PrinterBridgeSettings;
   queue: PrintQueueJob[];
+  orders?: PosOrder[];
   onUpdateSettings: (patch: Partial<PrinterBridgeSettings>) => void;
   onSimulateMobileOrder: () => void;
   onReprintJob: (job: PrintQueueJob) => void;
   onClearPendingQueue?: () => void;
+  onDeleteQueueJob?: (jobId: number) => void;
+  onClearAllQueue?: () => void;
+  onTestSound?: () => void;
 }
 
 const LOCAL_PRINTER_ROUTES_KEY = 'agha_pos_printer_routes_v1';
@@ -75,26 +89,43 @@ function persistLocalPrinterRoutes(routes: LocalPrinterRoutes) {
   }
 }
 
+function formatSourceLabel(source: PrintQueueJob['source']): string {
+  if (source === 'MOBILE_APP') return 'Mobile App';
+  if (source === 'WEB') return 'Website';
+  if (source === 'WHATSAPP') return 'WhatsApp';
+  if (source === 'WAITER') return 'Waiter App';
+  return 'POS Counter';
+}
+
 export function PrinterBridgePanel({
   settings,
   queue,
+  orders = [],
   onUpdateSettings,
   onSimulateMobileOrder,
   onReprintJob,
   onClearPendingQueue,
+  onDeleteQueueJob,
+  onClearAllQueue,
+  onTestSound,
 }: PrinterBridgePanelProps) {
   const [activePrinters, setActivePrinters] = useState<{ name: string; isDefault: boolean }[]>([]);
   const [detecting, setDetecting] = useState(false);
   const [bridgeStatus, setBridgeStatus] = useState<string>(
     typeof window !== 'undefined' && window.aghaDesktop
-      ? 'Desktop .EXE Active · Scanning active Windows printers...'
-      : 'Local printer routing saved in browser storage (run Agha POS .EXE on Windows to list active USB/LAN printers).'
+      ? 'Desktop App Active · Scanning active Windows printers...'
+      : 'Local printer routing saved in browser storage (open Agha POS Desktop on Windows to list active USB/LAN printers).'
   );
   const [routes, setRoutes] = useState<LocalPrinterRoutes>(() => readLocalPrinterRoutes(settings));
   const [manualKitchenName, setManualKitchenName] = useState('');
   const [manualReceiptName, setManualReceiptName] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
   const [clearingQueue, setClearingQueue] = useState(false);
+  const [deletingAllQueue, setDeletingAllQueue] = useState(false);
+  const [deletingJobId, setDeletingJobId] = useState<number | null>(null);
+  const [queueFilter, setQueueFilter] = useState<'all' | 'printed' | 'pending' | 'failed'>('all');
+  const [reviewJob, setReviewJob] = useState<PrintQueueJob | null>(null);
+  const [previewWidthMm, setPreviewWidthMm] = useState<58 | 80>(settings.paperWidthMm);
   const [testPrintingKind, setTestPrintingKind] = useState<'kot' | 'receipt' | null>(null);
   const [syncMessage, setSyncMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -121,7 +152,6 @@ export function PrinterBridgePanel({
     }
   };
 
-  // Show ONLY active detected Windows printers (plus any already-selected local active printer name)
   const activePrinterNames = useMemo(() => {
     const seen = new Set<string>();
     const list: { name: string; isDefault: boolean }[] = [];
@@ -162,14 +192,15 @@ export function PrinterBridgePanel({
         signal: AbortSignal.timeout(2500),
       });
       if (!res.ok) throw new Error('Bridge offline');
-      const data = await res.json();
+      const rawText = await res.text();
+      const data = rawText ? (JSON.parse(rawText) as { printers?: { name: string; isDefault: boolean }[] }) : {};
       if (Array.isArray(data.printers)) {
         setActivePrinters(data.printers);
         setBridgeStatus(`${data.printers.length} active printer(s) detected on this PC.`);
       }
     } catch {
       setBridgeStatus(
-        'Open Agha POS .EXE on Windows to auto-detect active USB/LAN printers, or add your exact active Windows printer name below.'
+        'Open Agha POS Desktop on Windows to auto-detect active USB/LAN printers, or add your exact active Windows printer name below.'
       );
     } finally {
       setDetecting(false);
@@ -279,7 +310,7 @@ export function PrinterBridgePanel({
         window.print();
         setSyncMessage({
           ok: true,
-          text: `Browser print opened for ${kind.toUpperCase()} (in Windows .EXE this prints silently on: ${targets.length ? targets.join(', ') : 'Default'}).`,
+          text: `Browser print opened for ${kind.toUpperCase()} (in Agha POS Desktop this prints silently on: ${targets.length ? targets.join(', ') : 'Default'}).`,
         });
       }
     } finally {
@@ -324,10 +355,12 @@ export function PrinterBridgePanel({
           text: res.error || 'Could not save printer settings to agha.pizza.',
         });
       }
-    } catch {
+    } catch (err) {
       setSyncMessage({
         ok: false,
-        text: 'Local printer selection saved! Could not reach agha.pizza/admin/api/printer-sync.php right now.',
+        text: `Local printer selection saved! Server sync note: ${
+          err instanceof Error ? err.message : 'Could not reach agha.pizza/admin/api/printer-sync.php right now.'
+        }`,
       });
     } finally {
       setSyncBusy(false);
@@ -360,6 +393,65 @@ export function PrinterBridgePanel({
     }
   };
 
+  const handleDeleteJob = async (job: PrintQueueJob) => {
+    setDeletingJobId(job.id);
+    setSyncMessage(null);
+    try {
+      onDeleteQueueJob?.(job.id);
+      if (reviewJob?.id === job.id) {
+        setReviewJob(null);
+      }
+      if (settings.serverUrl && settings.bridgeToken && job.id <= 2147483647) {
+        const res = await deletePrintJobApi(settings.serverUrl, settings.bridgeToken, job.id);
+        if (res.ok) {
+          setSyncMessage({
+            ok: true,
+            text: `Print job for ${job.orderNumber} (${job.kind.toUpperCase()}) deleted from queue.`,
+          });
+        } else {
+          setSyncMessage({
+            ok: false,
+            text: `Deleted locally; server returned: ${res.error || 'Upload updated printer-queue.php'}`,
+          });
+        }
+      } else {
+        setSyncMessage({
+          ok: true,
+          text: `Print job for ${job.orderNumber} (${job.kind.toUpperCase()}) removed from queue.`,
+        });
+      }
+    } finally {
+      setDeletingJobId(null);
+    }
+  };
+
+  const handleClearAllQueue = async () => {
+    setDeletingAllQueue(true);
+    setSyncMessage(null);
+    try {
+      onClearAllQueue?.();
+      setReviewJob(null);
+      if (settings.serverUrl && settings.bridgeToken) {
+        const res = await clearAllPrintQueueApi(settings.serverUrl, settings.bridgeToken);
+        if (res.ok) {
+          setSyncMessage({
+            ok: true,
+            text: `Entire print queue deleted (${res.deleted ?? 0} server job(s) cleared).`,
+          });
+        } else {
+          setSyncMessage({
+            ok: false,
+            text: `Queue cleared locally; server returned: ${res.error || 'Upload updated printer-queue.php'}`,
+          });
+        }
+      } else {
+        setSyncMessage({ ok: true, text: 'All print queue history cleared.' });
+      }
+    } finally {
+      setDeletingAllQueue(false);
+    }
+  };
+
   const availableForKot = activePrinterNames.filter(
     (p) => !routes.kitchenPrinters.includes(p.name)
   );
@@ -367,26 +459,73 @@ export function PrinterBridgePanel({
     (p) => !routes.receiptPrinters.includes(p.name)
   );
 
+  const queueCounts = useMemo(() => {
+    let printed = 0;
+    let pending = 0;
+    let failed = 0;
+    for (const j of queue) {
+      if (j.status === 'printed') printed += 1;
+      else if (j.status === 'failed') failed += 1;
+      else pending += 1;
+    }
+    return { total: queue.length, printed, pending, failed };
+  }, [queue]);
+
+  const filteredQueue = useMemo(() => {
+    if (queueFilter === 'all') return queue;
+    if (queueFilter === 'printed') return queue.filter((j) => j.status === 'printed');
+    if (queueFilter === 'failed') return queue.filter((j) => j.status === 'failed');
+    return queue.filter((j) => j.status === 'queued' || j.status === 'printing');
+  }, [queue, queueFilter]);
+
+  const reviewOrder = useMemo(() => {
+    if (!reviewJob) return null;
+    if (reviewJob.orderSnapshot) return reviewJob.orderSnapshot;
+    if (reviewJob.orderId > 0) {
+      const byId = orders.find((o) => o.id === reviewJob.orderId);
+      if (byId) return byId;
+    }
+    if (reviewJob.orderNumber && !reviewJob.orderNumber.startsWith('Z-REPORT')) {
+      return orders.find((o) => o.orderNumber === reviewJob.orderNumber) || null;
+    }
+    return null;
+  }, [reviewJob, orders]);
+
+  const soundEnabled = settings.soundAlertsEnabled !== false;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 dark:border-zinc-800 pb-5">
         <div>
           <h1 className="text-2xl font-semibold tracking-[-0.02em] text-slate-900 dark:text-zinc-50">
-            PC Printers (Local KOT &amp; Bill Routing)
+            PC Printers &amp; Print Queue
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-zinc-400">
-            Manage one or multiple active printers locally for <strong>Kitchen KOT</strong> and <strong>Customer Bill / Receipt</strong>. Saved automatically on this PC.
+            Configure thermal printers (58mm / 80mm), online order sound alerts, and inspect, reprint, or delete queue jobs.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onSimulateMobileOrder}
-          className="btn-primary btn-md"
-        >
-          <Smartphone className="h-[15px] w-[15px]" strokeWidth={1.75} />
-          <span>Test Online Order Print</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onTestSound && (
+            <button
+              type="button"
+              onClick={onTestSound}
+              className="btn-secondary btn-md"
+              title="Play online order notification bell"
+            >
+              <Bell className="h-[15px] w-[15px]" strokeWidth={1.75} />
+              <span>Test Bell Sound</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onSimulateMobileOrder}
+            className="btn-primary btn-md"
+          >
+            <Smartphone className="h-[15px] w-[15px]" strokeWidth={1.75} />
+            <span>Test Online Order Print</span>
+          </button>
+        </div>
       </div>
 
       {syncMessage && (
@@ -405,24 +544,65 @@ export function PrinterBridgePanel({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-zinc-800 pb-3">
           <div>
             <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
-              Active Printers on This PC
+              Active Printers &amp; Thermal Controls
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-zinc-400">
               {bridgeStatus}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {/* Paper Width Toggle 58mm / 80mm */}
+            <div
+              role="group"
+              aria-label="Thermal paper width"
+              className="flex items-center rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900 p-0.5 text-xs font-semibold"
+            >
+              {([58, 80] as const).map((mm) => (
+                <button
+                  key={mm}
+                  type="button"
+                  onClick={() => onUpdateSettings({ paperWidthMm: mm })}
+                  className={`rounded-md px-2.5 py-1 font-mono cursor-pointer transition-colors ${
+                    settings.paperWidthMm === mm
+                      ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs'
+                      : 'text-slate-500 dark:text-zinc-400'
+                  }`}
+                >
+                  {mm}mm
+                </button>
+              ))}
+            </div>
+
             <select
-              aria-label="Paper Width"
-              value={settings.paperWidthMm}
+              aria-label="Live order poll interval"
+              value={settings.pollIntervalSec || 4}
               onChange={(e) =>
-                onUpdateSettings({ paperWidthMm: Number(e.target.value) === 58 ? 58 : 80 })
+                onUpdateSettings({ pollIntervalSec: Number(e.target.value) || 4 })
               }
               className="input-clean w-auto py-1.5 text-xs font-mono"
             >
-              <option value={80}>80mm Paper</option>
-              <option value={58}>58mm Paper</option>
+              <option value={3}>Poll 3s</option>
+              <option value={4}>Poll 4s</option>
+              <option value={5}>Poll 5s</option>
+              <option value={10}>Poll 10s</option>
             </select>
+
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateSettings({ soundAlertsEnabled: !soundEnabled })
+              }
+              className={soundEnabled ? 'btn-secondary btn-sm' : 'btn-danger-outline btn-sm'}
+              title="Toggle new Mobile App & Website order sound"
+            >
+              {soundEnabled ? (
+                <Volume2 className="h-3.5 w-3.5 text-emerald-600" strokeWidth={1.75} />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5" strokeWidth={1.75} />
+              )}
+              <span>{soundEnabled ? 'Sound On' : 'Muted'}</span>
+            </button>
+
             <button
               type="button"
               disabled={detecting}
@@ -433,7 +613,7 @@ export function PrinterBridgePanel({
                 className={`h-3.5 w-3.5 ${detecting ? 'animate-spin' : ''}`}
                 strokeWidth={1.75}
               />
-              <span>{detecting ? 'Scanning...' : 'Detect Active Printers'}</span>
+              <span>{detecting ? 'Scanning...' : 'Detect Printers'}</span>
             </button>
             <button
               type="button"
@@ -476,7 +656,6 @@ export function PrinterBridgePanel({
               </button>
             </div>
 
-            {/* Active Selected KOT Printer Names */}
             <div className="min-h-[38px] rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2 flex flex-wrap items-center gap-1.5">
               {routes.kitchenPrinters.length === 0 ? (
                 <span className="px-1 text-xs text-slate-400 dark:text-zinc-500">
@@ -503,7 +682,6 @@ export function PrinterBridgePanel({
               )}
             </div>
 
-            {/* Dropdown of ONLY Active Unassigned Printers */}
             {availableForKot.length > 0 && (
               <select
                 aria-label="Add active KOT printer"
@@ -522,7 +700,6 @@ export function PrinterBridgePanel({
               </select>
             )}
 
-            {/* Multi-select checkboxes for detected active printers */}
             {activePrinterNames.length > 0 && (
               <div className="space-y-1.5 pt-1">
                 {activePrinterNames.map((p) => {
@@ -554,7 +731,6 @@ export function PrinterBridgePanel({
               </div>
             )}
 
-            {/* Manual add active Windows printer name */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -605,7 +781,6 @@ export function PrinterBridgePanel({
               </button>
             </div>
 
-            {/* Active Selected Bill Printer Names */}
             <div className="min-h-[38px] rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-2 flex flex-wrap items-center gap-1.5">
               {routes.receiptPrinters.length === 0 ? (
                 <span className="px-1 text-xs text-slate-400 dark:text-zinc-500">
@@ -632,7 +807,6 @@ export function PrinterBridgePanel({
               )}
             </div>
 
-            {/* Dropdown of ONLY Active Unassigned Printers */}
             {availableForReceipt.length > 0 && (
               <select
                 aria-label="Add active Bill printer"
@@ -651,7 +825,6 @@ export function PrinterBridgePanel({
               </select>
             )}
 
-            {/* Multi-select checkboxes for detected active printers */}
             {activePrinterNames.length > 0 && (
               <div className="space-y-1.5 pt-1">
                 {activePrinterNames.map((p) => {
@@ -683,7 +856,6 @@ export function PrinterBridgePanel({
               </div>
             )}
 
-            {/* Manual add active Windows printer name */}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -736,7 +908,6 @@ export function PrinterBridgePanel({
           </div>
         </div>
 
-        {/* Save & Sync Button */}
         <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-slate-100 dark:border-zinc-800 pt-4">
           <button
             type="button"
@@ -754,86 +925,180 @@ export function PrinterBridgePanel({
         </div>
       </section>
 
-      <section className="surface-card p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+      {/* Print Queue Manager with Staff Sender Name, Review Modal & Delete Controls */}
+      <section className="surface-card p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
-              Auto-Print Queue Log
+              Print Queue &amp; Staff Print Log
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-zinc-400">
-              Monotonic cursor active — each new order prints once with zero auto-requeue loops.
+              Review any KOT, Bill, or Z-Report before reprinting, check which staff member sent it, or delete jobs.
             </p>
           </div>
-          <div className="flex items-center gap-2.5">
-            <span className="font-mono text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
-              {queue.length} jobs
-            </span>
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={clearingQueue}
+              disabled={clearingQueue || queueCounts.pending === 0}
               onClick={() => void handleClearPendingQueue()}
               className="btn-secondary btn-sm"
             >
+              <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>{clearingQueue ? 'Clearing...' : `Clear Pending (${queueCounts.pending})`}</span>
+            </button>
+            <button
+              type="button"
+              disabled={deletingAllQueue || queue.length === 0}
+              onClick={() => void handleClearAllQueue()}
+              className="btn-danger-outline btn-sm"
+            >
               <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>{clearingQueue ? 'Clearing...' : 'Clear Pending Queue'}</span>
+              <span>{deletingAllQueue ? 'Deleting...' : 'Delete All Queue'}</span>
             </button>
           </div>
         </div>
+
+        {/* Queue Status Filter Tabs */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-y border-slate-100 dark:border-zinc-800 py-2.5">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900 p-0.5 text-xs">
+            {(
+              [
+                ['all', `All (${queueCounts.total})`],
+                ['printed', `Printed (${queueCounts.printed})`],
+                ['pending', `Pending (${queueCounts.pending})`],
+                ['failed', `Failed (${queueCounts.failed})`],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setQueueFilter(key)}
+                className={`rounded-md px-2.5 py-1 font-medium cursor-pointer transition-colors ${
+                  queueFilter === key
+                    ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs'
+                    : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <span className="font-mono text-[11px] text-slate-500 dark:text-zinc-400 tabular-nums">
+            Showing {filteredQueue.length} of {queue.length} jobs
+          </span>
+        </div>
+
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 dark:border-zinc-800 text-slate-500 dark:text-zinc-400">
-                <th className="py-2 pr-3">Order</th>
+                <th className="py-2 pr-3">Order &amp; Time</th>
                 <th className="py-2 pr-3">Type</th>
-                <th className="py-2 pr-3">Source</th>
-                <th className="py-2 pr-3">Active Printer</th>
+                <th className="py-2 pr-3">Channel</th>
+                <th className="py-2 pr-3">Sent By (Staff)</th>
+                <th className="py-2 pr-3">Printer</th>
                 <th className="py-2 pr-3">Status</th>
-                <th className="py-2 text-right">Action</th>
+                <th className="py-2 text-right">Review / Actions</th>
               </tr>
             </thead>
             <tbody>
-              {queue.map((job) => (
-                <tr
-                  key={job.id}
-                  className="border-b border-slate-100 dark:border-zinc-800/80 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
-                >
-                  <td className="py-2.5 pr-3 font-mono font-semibold">{job.orderNumber}</td>
-                  <td className="py-2.5 pr-3 uppercase font-mono">{job.kind}</td>
-                  <td className="py-2.5 pr-3">{job.source.replace('_', ' ')}</td>
-                  <td className="py-2.5 pr-3 font-mono">{job.printerName}</td>
-                  <td className="py-2.5 pr-3">
-                    <span
-                      className={`font-semibold ${
-                        job.status === 'printed'
-                          ? 'text-emerald-700 dark:text-emerald-400'
-                          : job.status === 'failed'
-                          ? 'text-red-600 dark:text-red-400'
-                          : 'text-amber-700 dark:text-amber-400'
-                      }`}
-                    >
-                      {job.status}
-                    </span>
-                    {job.error && (
-                      <div className="text-[10px] text-slate-500 dark:text-zinc-400 max-w-[200px] truncate">
-                        {job.error}
+              {filteredQueue.map((job) => {
+                const senderLabel = job.sentBy || formatSourceLabel(job.source);
+                return (
+                  <tr
+                    key={job.id}
+                    className="border-b border-slate-100 dark:border-zinc-800/80 hover:bg-slate-50 dark:hover:bg-zinc-800/50"
+                  >
+                    <td className="py-2.5 pr-3">
+                      <div className="font-mono font-semibold text-slate-900 dark:text-zinc-100">
+                        {job.orderNumber || `JOB-${job.id}`}
                       </div>
-                    )}
-                  </td>
-                  <td className="py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => onReprintJob(job)}
-                      className="btn-secondary btn-sm"
-                    >
-                      Reprint
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {queue.length === 0 && (
+                      {job.createdAt && (
+                        <div className="font-mono text-[10px] text-slate-500 dark:text-zinc-400 tabular-nums">
+                          {formatKarachiOrderTime(job.createdAt)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 pr-3 uppercase font-mono font-semibold">
+                      {(job.orderNumber || '').startsWith('Z-REPORT') ? 'Z-REPORT' : job.kind === 'kot' ? 'KOT' : 'BILL'}
+                      {job.paperWidthMm ? (
+                        <span className="ml-1 text-[10px] text-slate-400 font-normal">
+                          {job.paperWidthMm}mm
+                        </span>
+                      ) : null}
+                    </td>
+                    <td className="py-2.5 pr-3 text-slate-600 dark:text-zinc-300">
+                      {formatSourceLabel(job.source)}
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <span className="font-semibold text-slate-900 dark:text-zinc-100">
+                        {senderLabel}
+                      </span>
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono text-slate-700 dark:text-zinc-300">
+                      {job.printerName}
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <span
+                        className={`font-semibold ${
+                          job.status === 'printed'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : job.status === 'failed'
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {job.status}
+                      </span>
+                      {job.error && (
+                        <div className="text-[10px] text-slate-500 dark:text-zinc-400 max-w-[180px] truncate">
+                          {job.error}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 text-right">
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPreviewWidthMm(job.paperWidthMm || settings.paperWidthMm);
+                            setReviewJob(job);
+                          }}
+                          className="btn-secondary btn-sm"
+                          title="Inspect print slip preview"
+                        >
+                          <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          <span>Review</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onReprintJob(job)}
+                          className="btn-secondary btn-sm"
+                          title="Send print job again"
+                        >
+                          <Printer className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          <span>Reprint</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingJobId === job.id}
+                          onClick={() => void handleDeleteJob(job)}
+                          aria-label={`Delete print job ${job.orderNumber}`}
+                          title="Delete job from print queue"
+                          className="btn-danger-outline btn-sm px-2"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+              {filteredQueue.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-slate-500 dark:text-zinc-400">
-                    No print jobs in queue yet.
+                  <td colSpan={7} className="py-8 text-center text-slate-500 dark:text-zinc-400">
+                    No print jobs match this filter.
                   </td>
                 </tr>
               )}
@@ -841,6 +1106,167 @@ export function PrinterBridgePanel({
           </table>
         </div>
       </section>
+
+      {/* Print Queue Job Review & Preview Modal */}
+      {reviewJob && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Print queue preview for ${reviewJob.orderNumber}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-[2px]"
+          onClick={() => setReviewJob(null)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 shadow-[0_24px_60px_-14px_rgba(15,23,42,0.35)] overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-5 py-3.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#c8172c] text-white shrink-0">
+                  <Eye className="h-4 w-4" strokeWidth={1.75} />
+                </span>
+                <div className="min-w-0">
+                  <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-zinc-100 truncate">
+                    Print Queue Review · {reviewJob.orderNumber}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate">
+                    Sent By: <strong>{reviewJob.sentBy || formatSourceLabel(reviewJob.source)}</strong> · Printer: {reviewJob.printerName}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {!reviewJob.htmlPreview && reviewOrder && (
+                  <div className="flex items-center rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-100 dark:bg-zinc-900 p-0.5 text-[11px] font-semibold">
+                    {([58, 80] as const).map((mm) => (
+                      <button
+                        key={mm}
+                        type="button"
+                        onClick={() => setPreviewWidthMm(mm)}
+                        className={`rounded-md px-2 py-0.5 cursor-pointer transition-colors ${
+                          previewWidthMm === mm
+                            ? 'bg-white dark:bg-zinc-800 text-slate-900 dark:text-zinc-100 shadow-xs'
+                            : 'text-slate-500 dark:text-zinc-400'
+                        }`}
+                      >
+                        {mm}mm
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setReviewJob(null)}
+                  aria-label="Close print preview"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-zinc-800 hover:text-slate-900 dark:hover:text-zinc-100 cursor-pointer"
+                >
+                  <X className="h-4 w-4" strokeWidth={1.75} />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2 border-b border-slate-200/80 dark:border-zinc-800 bg-white/80 dark:bg-zinc-950/60 px-5 py-2.5 text-[11px]">
+              <div>
+                <span className="text-slate-500 dark:text-zinc-400">Sent By:</span>{' '}
+                <strong className="text-slate-900 dark:text-zinc-100">
+                  {reviewJob.sentBy || formatSourceLabel(reviewJob.source)}
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 dark:text-zinc-400">Type:</span>{' '}
+                <strong className="uppercase font-mono text-slate-900 dark:text-zinc-100">
+                  {reviewJob.kind}
+                </strong>
+              </div>
+              <div className="text-right">
+                <span className="text-slate-500 dark:text-zinc-400">Status:</span>{' '}
+                <strong className="uppercase text-slate-900 dark:text-zinc-100">
+                  {reviewJob.status}
+                </strong>
+              </div>
+            </div>
+
+            <div className="max-h-[60vh] overflow-y-auto p-5 flex justify-center bg-slate-100 dark:bg-zinc-950/60">
+              {reviewJob.htmlPreview ? (
+                <div
+                  className={`bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden ${
+                    (reviewJob.paperWidthMm || previewWidthMm) === 58 ? 'w-[248px]' : 'w-[330px]'
+                  }`}
+                >
+                  <iframe
+                    title="Print Queue Job Preview"
+                    srcDoc={reviewJob.htmlPreview}
+                    className="w-full h-[440px] border-0 bg-white"
+                  />
+                </div>
+              ) : reviewOrder ? (
+                <ThermalBillCard
+                  order={reviewOrder}
+                  settings={{ ...settings, paperWidthMm: previewWidthMm }}
+                  kind={reviewJob.kind}
+                  cashierName={reviewJob.sentBy || reviewOrder.cashierName || 'CASHIER'}
+                />
+              ) : (
+                <div
+                  className={`w-full rounded-md border border-slate-300 bg-white px-3 py-3 font-mono text-black shadow-sm ${
+                    previewWidthMm === 58 ? 'max-w-[235px] text-[10px]' : 'max-w-[320px] text-[11px]'
+                  }`}
+                >
+                  {Array.isArray(reviewJob.lines) && reviewJob.lines.length > 0 ? (
+                    <div className="space-y-0.5 whitespace-pre-wrap leading-snug">
+                      {reviewJob.lines.map((line, i) => (
+                        <div
+                          key={i}
+                          className={line.bold ? 'font-bold' : 'font-normal'}
+                        >
+                          {line.text}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="py-6 text-center text-xs text-slate-500">
+                      Ticket lines not available for this archived server job.
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-5 py-3.5">
+              <button
+                type="button"
+                onClick={() => void handleDeleteJob(reviewJob)}
+                className="btn-danger-outline btn-md"
+              >
+                <Trash2 className="h-4 w-4" strokeWidth={1.75} />
+                <span>Delete Job</span>
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setReviewJob(null)}
+                  className="btn-secondary btn-md"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onReprintJob(reviewJob);
+                    setReviewJob(null);
+                  }}
+                  className="btn-primary btn-md"
+                >
+                  <Printer className="h-4 w-4" strokeWidth={1.75} />
+                  <span>Reprint Now</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

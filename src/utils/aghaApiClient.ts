@@ -89,8 +89,9 @@ function summarizeNonJsonError(status: number, endpoint: string, rawText: string
   }
   const stripped = trimmed.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
   const snippet = stripped.slice(0, 140);
+  const fileName = endpoint.split('/').pop()?.split('?')[0] || 'endpoint';
   if (status === 404) {
-    return `HTTP 404 Not Found at ${endpoint}. Upload pos-auth.php to /admin/api/pos-auth.php on agha.pizza.`;
+    return `HTTP 404 Not Found at ${endpoint}. Upload updated ${fileName} to /admin/api/${fileName} on agha.pizza.`;
   }
   return `HTTP ${status} invalid JSON from ${endpoint}${snippet ? `: ${snippet}` : ''}`;
 }
@@ -595,15 +596,34 @@ function mapApiPrintQueue(rawQueue: unknown): PrintQueueJob[] | undefined {
     } catch {
       parsedLines = [];
     }
+    const source = normalizeSource(j.source || 'POS');
+    const rawSentBy = String(
+      j.sent_by ||
+        j.staff_name ||
+        j.requested_by_name ||
+        j.cashier_name ||
+        j.waiter_name ||
+        ''
+    ).trim();
+    const fallbackSentBy =
+      source === 'MOBILE_APP'
+        ? 'Mobile App'
+        : source === 'WEB'
+        ? 'Website'
+        : source === 'WHATSAPP'
+        ? 'WhatsApp'
+        : undefined;
     return {
       id: Number(j.id),
       orderId: Number(j.order_id || 0),
       orderNumber: String(j.order_number || `AGH-${j.order_id}`),
       kind: String(j.job_kind) === 'receipt' ? 'receipt' : 'kot',
-      source: normalizeSource(j.source || 'POS'),
+      source,
       printerName: String(j.printer_name || 'Default Printer'),
       status: (j.status as PrintQueueJob['status']) || 'queued',
       lines: parsedLines,
+      sentBy: rawSentBy || fallbackSentBy,
+      paperWidthMm: Number(j.paper_width_mm) === 58 ? 58 : 80,
       createdAt: String(j.requested_at || ''),
       completedAt: j.completed_at ? String(j.completed_at) : undefined,
       error: j.error_message ? String(j.error_message) : undefined,
@@ -879,27 +899,37 @@ export async function syncPrintersToServerApi(
     return { ok: false, error: 'Enter X-Printer-Token before syncing to agha.pizza.' };
   }
   const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/printer-sync.php`;
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: buildHeaders(token),
-    body: JSON.stringify({
-      kitchen_printer_name: kitchenPrinterName,
-      cashier_printer_name: cashierPrinterName,
-      auto_print_enabled: autoPrintEnabled ? '1' : '0',
-      paper_width_mm: paperWidthMm,
-    }),
-    signal: AbortSignal.timeout(15000),
-  });
-  const data = await res.json();
-  if (!res.ok || !data.ok) {
-    return { ok: false, error: data.error || `Sync failed (${res.status})` };
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: buildHeaders(token),
+      body: JSON.stringify({
+        kitchen_printer_name: kitchenPrinterName,
+        cashier_printer_name: cashierPrinterName,
+        auto_print_enabled: autoPrintEnabled ? '1' : '0',
+        paper_width_mm: paperWidthMm,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) {
+      return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: String(data.error || `Sync failed (${res.status})`) };
+    }
+    return {
+      ok: true,
+      message:
+        String(data.message || '') ||
+        'Unified printer saved to agha.pizza! Website, Mobile App, and Desktop POS now share this printer.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not reach printer-sync.php',
+    };
   }
-  return {
-    ok: true,
-    message:
-      data.message ||
-      'Unified printer saved to agha.pizza! Website, Mobile App, and Desktop POS now share this printer.',
-  };
 }
 
 export async function clearPendingPrintQueueApi(
@@ -934,6 +964,75 @@ export async function clearPendingPrintQueueApi(
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Could not reach printer-queue.php',
+    };
+  }
+}
+
+export async function deletePrintJobApi(
+  serverUrl: string,
+  token: string,
+  jobId: number
+): Promise<{ ok: boolean; deleted?: number; error?: string }> {
+  if (!token.trim()) {
+    return { ok: false, error: 'Offline mode' };
+  }
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/printer-queue.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: buildHeaders(token),
+      body: JSON.stringify({ action: 'delete_job', job_id: jobId }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) {
+      return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: String(data.error || `HTTP ${res.status}`) };
+    }
+    return { ok: true, deleted: Number(data.deleted || 1) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not delete print job',
+    };
+  }
+}
+
+export async function clearAllPrintQueueApi(
+  serverUrl: string,
+  token: string
+): Promise<{ ok: boolean; deleted?: number; cursorOrderId?: number; error?: string }> {
+  if (!token.trim()) {
+    return { ok: false, error: 'Offline mode' };
+  }
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/printer-queue.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: buildHeaders(token),
+      body: JSON.stringify({ action: 'clear_all' }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) {
+      return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    }
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: String(data.error || `HTTP ${res.status}`) };
+    }
+    return {
+      ok: true,
+      deleted: Number(data.deleted || 0),
+      cursorOrderId: Number(data.cursor_order_id || 0),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not clear print queue',
     };
   }
 }

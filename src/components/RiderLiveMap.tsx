@@ -17,6 +17,7 @@ import {
   Clock,
   Compass,
   Crosshair,
+  ExternalLink,
   Gauge,
   MapPin,
   Navigation,
@@ -276,6 +277,16 @@ function RiderAdvancedPin({
                 {formatKarachiOrderTime(pin.recordedAt)} ({formatAgeLabel(pin.ageSeconds)})
               </span>
             </div>
+
+            <a
+              href={`https://maps.google.com/?q=${pin.position.lat},${pin.position.lng}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800"
+            >
+              <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+              <span>Open Live Pin in Google Maps</span>
+            </a>
           </div>
         </InfoWindow>
       )}
@@ -317,22 +328,216 @@ function StoreHqPin() {
   );
 }
 
-function MapStatusOverlay() {
+function FallbackRadarMap({
+  trackedPins,
+  focusedPin,
+  onFocusRider,
+}: {
+  trackedPins: TrackedRiderPin[];
+  focusedPin: TrackedRiderPin | null;
+  onFocusRider: (riderId: number | null) => void;
+}) {
+  const maxDistKm = Math.max(
+    1.5,
+    ...trackedPins.map((p) => p.distanceFromStoreKm * 1.25)
+  );
+  const ringStepKm = maxDistKm <= 2 ? 0.5 : maxDistKm <= 5 ? 1 : 2.5;
+  const latFactor = 110.574;
+  const lngFactor = 111.32 * Math.cos((STORE_ORIGIN.lat * Math.PI) / 180);
+
+  const projectPin = (lat: number, lng: number) => {
+    const dxKm = (lng - STORE_ORIGIN.lng) * lngFactor;
+    const dyKm = (lat - STORE_ORIGIN.lat) * latFactor;
+    const xPct = Math.max(8, Math.min(92, 50 + (dxKm / maxDistKm) * 40));
+    const yPct = Math.max(10, Math.min(90, 50 - (dyKm / maxDistKm) * 40));
+    return { xPct, yPct };
+  };
+
+  return (
+    <div
+      className="relative h-full w-full overflow-hidden bg-[radial-gradient(circle_at_center,_rgba(16,185,129,0.08)_0%,_rgba(15,23,42,0.03)_65%)] dark:bg-[radial-gradient(circle_at_center,_rgba(16,185,129,0.12)_0%,_rgba(9,9,11,0.95)_70%)] select-none"
+      onClick={() => onFocusRider(null)}
+    >
+      {/* Subtle coordinate grid */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 opacity-30 dark:opacity-20"
+        style={{
+          backgroundImage:
+            'linear-gradient(to right, rgba(148,163,184,0.35) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.35) 1px, transparent 1px)',
+          backgroundSize: '44px 44px',
+        }}
+      />
+
+      {/* Concentric distance radar rings around Agha Pizza HQ */}
+      {[0.33, 0.66, 0.95].map((scale, idx) => {
+        const kmVal = (maxDistKm * scale).toFixed(ringStepKm < 1 ? 1 : 1);
+        return (
+          <div
+            key={idx}
+            aria-hidden="true"
+            style={{
+              width: `${scale * 78}%`,
+              height: `${scale * 78}%`,
+              maxWidth: `${scale * 350}px`,
+              maxHeight: `${scale * 350}px`,
+            }}
+            className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border border-dashed border-slate-400/55 dark:border-zinc-700/80"
+          >
+            <span className="absolute -top-2.5 left-1/2 -translate-x-1/2 rounded bg-slate-100/90 dark:bg-zinc-900/90 px-1.5 font-mono text-[9.5px] font-semibold text-slate-500 dark:text-zinc-400">
+              {kmVal} km
+            </span>
+          </div>
+        );
+      })}
+
+      {/* Compass markers */}
+      <span className="pointer-events-none absolute top-2.5 left-1/2 -translate-x-1/2 font-mono text-[10px] font-bold text-slate-500 dark:text-zinc-400">
+        N · HUB CHOWKI
+      </span>
+      <span className="pointer-events-none absolute bottom-2.5 left-1/2 -translate-x-1/2 font-mono text-[10px] font-bold text-slate-400 dark:text-zinc-500">
+        S
+      </span>
+      <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-[10px] font-bold text-slate-400 dark:text-zinc-500">
+        W
+      </span>
+      <span className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 font-mono text-[10px] font-bold text-slate-400 dark:text-zinc-500">
+        E
+      </span>
+
+      {/* Center HQ Pin */}
+      <div className="pointer-events-none absolute left-1/2 top-1/2 z-10 -translate-x-1/2 -translate-y-1/2">
+        <div className="flex items-center gap-1.5 rounded-lg border-2 border-white dark:border-zinc-900 bg-[#c8172c] px-2.5 py-1 text-white shadow-md">
+          <Store className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+          <span className="text-[11px] font-bold whitespace-nowrap">Agha Pizza HQ</span>
+        </div>
+      </div>
+
+      {/* Live Tracked Rider Pins */}
+      {trackedPins.map((pin) => {
+        const { xPct, yPct } = projectPin(pin.position.lat, pin.position.lng);
+        const isSelected = focusedPin?.rider.id === pin.rider.id;
+        return (
+          <button
+            key={pin.rider.id}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onFocusRider(pin.rider.id);
+            }}
+            style={{ left: `${xPct}%`, top: `${yPct}%` }}
+            className={`absolute z-20 -translate-x-1/2 -translate-y-1/2 flex items-center gap-1.5 rounded-full border-2 px-2.5 py-1 shadow-lg transition-transform cursor-pointer ${
+              isSelected
+                ? 'scale-110 border-white bg-slate-950 text-white ring-2 ring-emerald-400'
+                : pin.isStale
+                ? 'border-white bg-amber-600 text-white hover:scale-105'
+                : pin.isMoving
+                ? 'border-white bg-emerald-600 text-white hover:scale-105'
+                : 'border-white bg-blue-600 text-white hover:scale-105'
+            }`}
+          >
+            <span className="relative flex h-2 w-2 shrink-0">
+              {!pin.isStale && (
+                <span className="absolute inline-flex h-full w-full rounded-full opacity-75 animate-ping bg-emerald-200" />
+              )}
+              <span
+                className={`relative inline-flex h-2 w-2 rounded-full ${
+                  pin.isStale ? 'bg-amber-200' : 'bg-emerald-200'
+                }`}
+              />
+            </span>
+            <Bike className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+            <span className="text-[11px] font-bold whitespace-nowrap">{pin.rider.name}</span>
+            <span className="rounded bg-black/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums">
+              {Math.round(pin.speedKmh)} km/h
+            </span>
+          </button>
+        );
+      })}
+
+      {/* Focused Rider Live Card or Waiting Hint */}
+      {focusedPin ? (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute bottom-3 left-3 right-3 sm:left-auto sm:right-3 sm:w-[340px] z-30 rounded-xl border border-slate-200 dark:border-zinc-700 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-sm p-3 shadow-xl space-y-2"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-slate-900 dark:text-zinc-100 truncate">
+                Tracking: {focusedPin.rider.name}
+              </div>
+              <div className="font-mono text-[10.5px] text-slate-500 dark:text-zinc-400">
+                {focusedPin.position.lat.toFixed(5)}, {focusedPin.position.lng.toFixed(5)} ·{' '}
+                {formatAgeLabel(focusedPin.ageSeconds)}
+              </div>
+            </div>
+            <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
+              {Math.round(focusedPin.speedKmh)} km/h
+            </span>
+          </div>
+
+          {focusedPin.activeOrder && (
+            <div className="rounded-lg bg-slate-100/80 dark:bg-zinc-950/70 px-2.5 py-1.5 text-[11px]">
+              <div className="font-mono font-bold text-slate-900 dark:text-zinc-100">
+                {focusedPin.activeOrder.orderNumber} · Rs.{' '}
+                {focusedPin.activeOrder.grandTotal.toLocaleString()} ({focusedPin.activeOrder.status})
+              </div>
+              <div className="text-slate-600 dark:text-zinc-400 truncate">
+                {focusedPin.activeOrder.customerName}
+                {focusedPin.activeOrder.deliveryAddress
+                  ? ` — ${focusedPin.activeOrder.deliveryAddress}`
+                  : ''}
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="font-mono text-slate-500 dark:text-zinc-400 tabular-nums">
+              {focusedPin.distanceFromStoreKm.toFixed(2)} km from HQ ·{' '}
+              {headingToCompass(focusedPin.heading)}
+            </span>
+            <a
+              href={`https://maps.google.com/?q=${focusedPin.position.lat},${focusedPin.position.lng}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-semibold text-[#c8172c] dark:text-red-400 hover:underline shrink-0"
+            >
+              <span>Google Maps</span>
+              <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+            </a>
+          </div>
+        </div>
+      ) : (
+        <div className="pointer-events-none absolute bottom-3 left-3 z-20 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 px-3 py-1.5 text-[11px] text-slate-600 dark:text-zinc-300 shadow-sm">
+          {trackedPins.length > 0
+            ? 'Live Hub Chowki Radar · Click any rider pin above or below to inspect GPS & Google Maps link.'
+            : 'Waiting for Rider App GPS ping from agha.pizza · Rider pins plot live as soon as Rider App shares GPS.'}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MapStatusOverlay({
+  trackedPins,
+  focusedPin,
+  onFocusRider,
+}: {
+  trackedPins: TrackedRiderPin[];
+  focusedPin: TrackedRiderPin | null;
+  onFocusRider: (riderId: number | null) => void;
+}) {
   const isLoaded = useApiIsLoaded();
   const status = useApiLoadingStatus();
 
   if (status === APILoadingStatus.FAILED || status === APILoadingStatus.AUTH_FAILURE) {
     return (
-      <div className="absolute inset-0 z-10 flex items-center justify-center bg-slate-100/95 dark:bg-zinc-900/95 p-6 text-center">
-        <div className="max-w-sm space-y-2">
-          <MapPin className="mx-auto h-6 w-6 text-amber-600" strokeWidth={1.75} />
-          <div className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
-            Unable to load Google Maps
-          </div>
-          <p className="text-xs text-slate-600 dark:text-zinc-400">
-            Please check your internet connection or API key quota. Live rider GPS speed &amp; coordinates still update below.
-          </p>
-        </div>
+      <div className="absolute inset-0 z-10">
+        <FallbackRadarMap
+          trackedPins={trackedPins}
+          focusedPin={focusedPin}
+          onFocusRider={onFocusRider}
+        />
       </div>
     );
   }
@@ -504,6 +709,79 @@ export function RiderLiveMap({
         </div>
       </div>
 
+      {/* Currently Tracked Rider Selector Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-zinc-800 bg-slate-50/80 dark:bg-zinc-950/70 px-5 py-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="mr-1 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-zinc-200">
+            <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+            <span>
+              {focusedPin
+                ? `Tracking Live: ${focusedPin.rider.name} (${Math.round(focusedPin.speedKmh)} km/h)`
+                : focusedRiderId
+                ? `Tracking: ${activeRiders.find((r) => r.id === focusedRiderId)?.name || 'Rider'} (Waiting GPS)`
+                : `Tracking All Riders (${trackedPins.length} live GPS)`}
+            </span>
+          </span>
+
+          <button
+            type="button"
+            onClick={handleFitAll}
+            className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+              focusedRiderId === null
+                ? 'bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                : 'bg-white dark:bg-zinc-900 text-slate-600 dark:text-zinc-300 border border-slate-200 dark:border-zinc-800 hover:bg-slate-100'
+            }`}
+          >
+            All ({activeRiders.length})
+          </button>
+
+          {activeRiders.map((rider) => {
+            const pin = trackedPins.find((p) => p.rider.id === rider.id);
+            const isSel = focusedRiderId === rider.id;
+            return (
+              <button
+                key={rider.id}
+                type="button"
+                onClick={() => onFocusRider(rider.id)}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  isSel
+                    ? 'bg-[#c8172c] text-white'
+                    : 'bg-white dark:bg-zinc-900 text-slate-700 dark:text-zinc-200 border border-slate-200 dark:border-zinc-800 hover:border-slate-300'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    pin
+                      ? pin.isStale
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400'
+                      : 'bg-slate-300 dark:bg-zinc-600'
+                  }`}
+                />
+                <span>{rider.name}</span>
+                {pin && (
+                  <span className="font-mono text-[10px] opacity-85 tabular-nums">
+                    {Math.round(pin.speedKmh)}km/h
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {focusedPin && (
+          <a
+            href={`https://maps.google.com/?q=${focusedPin.position.lat},${focusedPin.position.lng}`}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[#c8172c] dark:text-red-400 hover:underline shrink-0"
+          >
+            <span>Open {focusedPin.rider.name} in Google Maps</span>
+            <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+          </a>
+        )}
+      </div>
+
       {/* Explicit container height prevents collapse */}
       <div className="relative h-[420px] w-full bg-slate-100 dark:bg-zinc-900">
         {mapsApiKey ? (
@@ -513,7 +791,11 @@ export function RiderLiveMap({
             language="en"
             region="PK"
           >
-            <MapStatusOverlay />
+            <MapStatusOverlay
+              trackedPins={trackedPins}
+              focusedPin={focusedPin}
+              onFocusRider={onFocusRider}
+            />
             <GoogleMap
               mapId="DEMO_MAP_ID"
               defaultCenter={STORE_ORIGIN}
@@ -544,15 +826,11 @@ export function RiderLiveMap({
             </GoogleMap>
           </APIProvider>
         ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center">
-            <MapPin className="h-7 w-7 text-slate-400" strokeWidth={1.75} />
-            <div className="mt-2 text-sm font-semibold text-slate-900 dark:text-zinc-100">
-              Google Maps API key not configured
-            </div>
-            <p className="mt-1 max-w-md text-xs text-slate-500 dark:text-zinc-400">
-              Set <code className="font-mono">VITE_GOOGLE_MAPS_API_KEY</code> in your environment to display the live Google Map. Live speed &amp; GPS telemetry still appear below.
-            </p>
-          </div>
+          <FallbackRadarMap
+            trackedPins={trackedPins}
+            focusedPin={focusedPin}
+            onFocusRider={onFocusRider}
+          />
         )}
       </div>
 
@@ -692,6 +970,19 @@ export function RiderLiveMap({
                           <Clock className="h-3 w-3" strokeWidth={1.75} />
                           {formatAgeLabel(pin.ageSeconds)}
                         </span>
+                        <a
+                          href={`https://maps.google.com/?q=${pin.position.lat},${pin.position.lng}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          title="Open live GPS pin in Google Maps"
+                          className={`inline-flex items-center gap-0.5 font-semibold underline ${
+                            selected ? 'text-emerald-300' : 'text-[#c8172c] dark:text-red-400'
+                          }`}
+                        >
+                          <span>Map</span>
+                          <ExternalLink className="h-2.5 w-2.5" strokeWidth={1.75} />
+                        </a>
                       </span>
                     )}
                   </div>

@@ -151,6 +151,10 @@ export interface PrintQueueJob {
   printerName: string;
   status: 'queued' | 'printing' | 'printed' | 'failed';
   lines: { text: string; bold?: boolean; size?: number }[];
+  sentBy?: string;
+  paperWidthMm?: 58 | 80;
+  htmlPreview?: string;
+  orderSnapshot?: PosOrder;
   createdAt: string;
   completedAt?: string;
   error?: string;
@@ -166,6 +170,7 @@ export interface PrinterBridgeSettings {
   paperWidthMm: 80 | 58;
   pollIntervalSec: number;
   autoPrintEnabled: boolean;
+  soundAlertsEnabled?: boolean;
   restaurantName: string;
   restaurantAddress: string;
   restaurantPhone: string;

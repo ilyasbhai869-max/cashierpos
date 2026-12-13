@@ -4,7 +4,9 @@ import {
   CheckCircle2,
   Eye,
   FileText,
+  Monitor,
   MoonStar,
+  PackageCheck,
   Printer,
   Receipt,
   Search,
@@ -250,15 +252,71 @@ export function NightClosePanel({
         <div>
           <div className="text-xs text-slate-500 dark:text-zinc-400">Channel Split</div>
           <div className="mt-1.5 space-y-0.5 text-xs font-mono text-slate-700 dark:text-zinc-300 tabular-nums">
-            <div>POS Counter: Rs. {channels.pos.total.toLocaleString()} ({channels.pos.count})</div>
-            <div>Waiter App: Rs. {channels.waiter.total.toLocaleString()} ({channels.waiter.count})</div>
-            <div>WhatsApp: Rs. {channels.whatsapp.total.toLocaleString()} ({channels.whatsapp.count})</div>
-            <div>Online (Web/App): Rs. {channels.online.total.toLocaleString()} ({channels.online.count})</div>
+            {channels.pos.count > 0 && (
+              <div>POS Counter: {channels.pos.total.toLocaleString()} PKR ({channels.pos.count})</div>
+            )}
+            {channels.waiter.count > 0 && (
+              <div>Waiter App: {channels.waiter.total.toLocaleString()} PKR ({channels.waiter.count})</div>
+            )}
+            {channels.whatsapp.count > 0 && (
+              <div>WhatsApp: {channels.whatsapp.total.toLocaleString()} PKR ({channels.whatsapp.count})</div>
+            )}
+            {channels.online.count > 0 && (
+              <div>Online (Web/App): {channels.online.total.toLocaleString()} PKR ({channels.online.count})</div>
+            )}
+            {orders.length === 0 && <div className="text-slate-400">No sales recorded yet</div>}
           </div>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
+        <section className="surface-card p-5 space-y-3">
+          <div className="flex items-center justify-between border-b border-slate-100 dark:border-zinc-800 pb-2.5">
+            <div className="flex items-center gap-2">
+              <Monitor className="h-4 w-4 text-slate-700 dark:text-zinc-300" strokeWidth={1.75} />
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                POS Staff Collection
+              </h2>
+            </div>
+            <span className="font-mono text-xs text-slate-500 dark:text-zinc-400 tabular-nums">
+              {summary.posStaff.length} staff
+            </span>
+          </div>
+          {summary.posStaff.length === 0 ? (
+            <p className="text-xs text-slate-500 dark:text-zinc-400">
+              No POS counter orders in this shift.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {summary.posStaff.map((p) => (
+                <div
+                  key={p.name}
+                  className="border-b border-slate-100 dark:border-zinc-800/70 pb-1.5 last:border-b-0 last:pb-0 text-xs"
+                >
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="font-semibold text-slate-900 dark:text-zinc-100">
+                        {p.name}
+                      </span>
+                      <span className="ml-1.5 text-slate-500 dark:text-zinc-400 tabular-nums">
+                        ({p.count} ord)
+                      </span>
+                    </div>
+                    <span className="font-mono font-bold text-slate-900 dark:text-zinc-100 tabular-nums">
+                      {p.total.toLocaleString()} PKR
+                    </span>
+                  </div>
+                  <div className="mt-0.5 flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-zinc-400">
+                    <span>Paid: {p.paidTotal.toLocaleString()} PKR</span>
+                    {p.pendingTotal > 0 && (
+                      <span>Open: {p.pendingTotal.toLocaleString()} PKR</span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
         <section className="surface-card p-5 space-y-3">
           <div className="flex items-center justify-between border-b border-slate-100 dark:border-zinc-800 pb-2.5">
             <div className="flex items-center gap-2">
@@ -393,6 +451,51 @@ export function NightClosePanel({
           )}
         </section>
       </div>
+
+      {/* Exact Products & Deals Sold (zero extra items) */}
+      <section className="surface-card p-6 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-zinc-800 pb-3">
+          <div className="flex items-center gap-2">
+            <PackageCheck className="h-4 w-4 text-[#c8172c]" strokeWidth={1.75} />
+            <div>
+              <h2 className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100">
+                Products &amp; Deals Sold (Z-Report Breakdown)
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-zinc-400">
+                Shows only items &amp; deals actually sold in this shift — exact quantities and PKR totals.
+              </p>
+            </div>
+          </div>
+          <span className="font-mono text-xs font-semibold text-slate-600 dark:text-zinc-300 tabular-nums">
+            {summary.itemsSold.length} sold items
+          </span>
+        </div>
+
+        {summary.itemsSold.length === 0 ? (
+          <p className="py-4 text-center text-xs text-slate-500 dark:text-zinc-400">
+            No items sold yet in this shift.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {summary.itemsSold.map((item) => (
+              <div
+                key={item.label}
+                className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 px-3.5 py-2.5 text-xs"
+              >
+                <div className="min-w-0 font-semibold text-slate-900 dark:text-zinc-100 truncate">
+                  {item.label}{' '}
+                  <span className="ml-1 font-mono font-bold text-[#c8172c] dark:text-red-400 tabular-nums">
+                    x{Math.round(item.qty)}
+                  </span>
+                </div>
+                <span className="font-mono font-bold text-slate-900 dark:text-zinc-100 tabular-nums shrink-0">
+                  {Math.round(item.total).toLocaleString()} PKR
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Read-only Shift Orders Ledger (Anti-Fraud: No Single-Order Delete in Night Close) */}
       <section className="surface-card p-6 space-y-4">

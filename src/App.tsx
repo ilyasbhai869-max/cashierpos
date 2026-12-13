@@ -17,6 +17,8 @@ import {
   ShoppingBag,
   Sun,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
@@ -89,31 +91,11 @@ import {
   readOfflineSyncQueue,
   writeOfflineSyncQueue,
 } from './utils/offlineSyncQueue';
-
-function playNewOrderChime() {
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const now = ctx.currentTime;
-    const notes = [880, 1174.66];
-    notes.forEach((freq, idx) => {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.12);
-      gain.gain.setValueAtTime(0.001, now + idx * 0.12);
-      gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.12 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.12 + 0.28);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start(now + idx * 0.12);
-      osc.stop(now + idx * 0.12 + 0.3);
-    });
-  } catch {
-    // Ignore audio context autoplay blocks
-  }
-}
+import {
+  initOrderSoundUnlock,
+  playNewOrderChime,
+  triggerDesktopOrderNotification,
+} from './utils/orderSound';
 
 const NAV_GROUPS: {
   groupLabel: string;
@@ -427,6 +409,9 @@ export default function App() {
   const pendingRiderForLocalRef = useRef<Map<number, number>>(new Map());
   const syncLiveOrdersRef = useRef<() => Promise<void>>(async () => {});
   const syncFromServerRef = useRef<() => Promise<void>>(async () => {});
+  const deletedQueueIdsRef = useRef<Set<number>>(new Set());
+  const soundEnabledRef = useRef<boolean>(bridgeSettings.soundAlertsEnabled !== false);
+  soundEnabledRef.current = bridgeSettings.soundAlertsEnabled !== false;
   const logoSrc = useCachedLogo();
   const karachiClock = useKarachiClock();
 
@@ -438,13 +423,60 @@ export default function App() {
     });
   }, []);
 
+  const mergeRemotePrintQueue = useCallback(
+    (prev: PrintQueueJob[], remote: PrintQueueJob[]): PrintQueueJob[] => {
+      const prevById = new Map(prev.map((j) => [j.id, j]));
+      const filteredRemote = remote
+        .filter((r) => !deletedQueueIdsRef.current.has(r.id))
+        .map((r) => {
+          const old = prevById.get(r.id);
+          if (!old) return r;
+          return {
+            ...r,
+            sentBy: r.sentBy || old.sentBy,
+            paperWidthMm: r.paperWidthMm || old.paperWidthMm,
+            htmlPreview: old.htmlPreview,
+            orderSnapshot: old.orderSnapshot,
+            lines: r.lines.length > 0 ? r.lines : old.lines,
+          };
+        });
+      const remoteIds = new Set(filteredRemote.map((r) => r.id));
+      const localExtras = prev.filter(
+        (j) =>
+          !remoteIds.has(j.id) &&
+          !deletedQueueIdsRef.current.has(j.id) &&
+          (j.id > 2147483647 || j.orderNumber.startsWith('Z-REPORT'))
+      );
+      return [...localExtras, ...filteredRemote].slice(0, 60);
+    },
+    []
+  );
+
   const pushOnlineOrderToast = useCallback((order: PosOrder) => {
     const toastId = `${order.id}-${Date.now()}`;
     setOnlineToasts((prev) => [{ toastId, order }, ...prev].slice(0, 3));
-    playNewOrderChime();
+    if (soundEnabledRef.current) {
+      playNewOrderChime(true);
+    }
+    const sourceLabel =
+      order.source === 'MOBILE_APP'
+        ? 'Mobile App'
+        : order.source === 'WHATSAPP'
+        ? 'WhatsApp'
+        : 'Website';
+    triggerDesktopOrderNotification(
+      order.orderNumber,
+      sourceLabel,
+      order.customerName,
+      order.grandTotal
+    );
     window.setTimeout(() => {
       setOnlineToasts((prev) => prev.filter((t) => t.toastId !== toastId));
     }, 15000);
+  }, []);
+
+  useEffect(() => {
+    initOrderSoundUnlock();
   }, []);
 
   useEffect(() => {
@@ -483,16 +515,17 @@ export default function App() {
     };
   }, [session, bridgeSettings.bridgeToken, bridgeSettings.serverUrl]);
 
-  // Lightweight live-orders sync every 25s when visible & online (uses ref to avoid stale closures)
+  // Fast live-orders sync (configurable pollIntervalSec, default 4-5s) so Web & Mobile App orders chime promptly
   useEffect(() => {
     if (!session || !bridgeSettings.bridgeToken) return;
+    const intervalMs = Math.max(4, Number(bridgeSettings.pollIntervalSec || 5)) * 1000;
     const id = window.setInterval(() => {
       if (document.visibilityState === 'visible' && navigator.onLine) {
         void syncLiveOrdersRef.current();
       }
-    }, 25000);
+    }, intervalMs);
     const onFocus = () => {
-      if (navigator.onLine && Date.now() - lastSyncAtRef.current >= 15000) {
+      if (navigator.onLine && Date.now() - lastSyncAtRef.current >= 4000) {
         void syncLiveOrdersRef.current();
       }
     };
@@ -501,7 +534,12 @@ export default function App() {
       window.clearInterval(id);
       window.removeEventListener('focus', onFocus);
     };
-  }, [session, bridgeSettings.bridgeToken, bridgeSettings.serverUrl]);
+  }, [
+    session,
+    bridgeSettings.bridgeToken,
+    bridgeSettings.serverUrl,
+    bridgeSettings.pollIntervalSec,
+  ]);
 
   // Poll pos-auth.php?action=session_check every 20s + on resume/focus for Manager Shop Lock
   useEffect(() => {
@@ -541,7 +579,7 @@ export default function App() {
     };
   }, [session, bridgeSettings.serverUrl]);
 
-  // Sync printer configuration with Electron Desktop (.EXE) background poller
+  // Sync printer configuration with Desktop App background poller
   useEffect(() => {
     if (window.aghaDesktop) {
       void window.aghaDesktop.saveConfig({
@@ -797,7 +835,9 @@ export default function App() {
           if (res.orders) {
             applyRemoteOrdersSnapshot(res.orders, menu);
           }
-          if (res.printQueue) setPrintQueue(res.printQueue);
+          if (res.printQueue) {
+            setPrintQueue((prev) => mergeRemotePrintQueue(prev, res.printQueue!));
+          }
           setLastMenuSync(
             new Date().toLocaleTimeString('en-PK', {
               timeZone: 'Asia/Karachi',
@@ -821,6 +861,7 @@ export default function App() {
       bridgeSettings.serverUrl,
       flushOfflineQueue,
       menu,
+      mergeRemotePrintQueue,
     ]
   );
 
@@ -872,7 +913,9 @@ export default function App() {
               return [...nonDeals, ...res.deals!];
             });
           }
-          if (res.printQueue) setPrintQueue(res.printQueue);
+          if (res.printQueue) {
+            setPrintQueue((prev) => mergeRemotePrintQueue(prev, res.printQueue!));
+          }
           // Only adopt server printer names if no local printers have been chosen on this PC
           if (res.kitchenPrinterName || res.cashierPrinterName) {
             setBridgeSettings((prev) => {
@@ -913,6 +956,7 @@ export default function App() {
       bridgeSettings.bridgeToken,
       flushOfflineQueue,
       menu,
+      mergeRemotePrintQueue,
     ]
   );
 
@@ -995,6 +1039,16 @@ export default function App() {
 
     const targetLabel = rolePrinters.length > 0 ? rolePrinters.join(', ') : 'Windows Default';
     const cashier = order.cashierName || session?.username || 'CASHIER';
+    const sentBy =
+      enrichedOrder.source === 'WAITER'
+        ? enrichedOrder.waiterName || 'Waiter'
+        : enrichedOrder.source === 'MOBILE_APP'
+        ? 'Mobile App'
+        : enrichedOrder.source === 'WEB'
+        ? 'Website'
+        : enrichedOrder.source === 'WHATSAPP'
+        ? 'WhatsApp'
+        : session?.username || enrichedOrder.cashierName || 'CASHIER';
     const lines = buildTicketLines(enrichedOrder, kind, bridgeSettings, cashier, kotBadge);
     const html = buildThermalTicketHtml(enrichedOrder, kind, bridgeSettings, {
       cashierName: cashier,
@@ -1012,12 +1066,15 @@ export default function App() {
       printerName: targetLabel,
       status: bridgeSettings.autoPrintEnabled ? 'printed' : 'queued',
       lines,
+      sentBy,
+      paperWidthMm: bridgeSettings.paperWidthMm,
+      orderSnapshot: enrichedOrder,
       createdAt: now,
       completedAt: bridgeSettings.autoPrintEnabled ? now : undefined,
     };
-    setPrintQueue((prev) => [job, ...prev].slice(0, 50));
+    setPrintQueue((prev) => [job, ...prev].slice(0, 60));
 
-    // If running inside Agha POS .EXE, print directly & silently on EVERY active printer assigned to this role
+    // If running inside Agha POS Desktop App, print directly & silently on EVERY active printer assigned to this role
     if (window.aghaDesktop?.printTicket) {
       const dispatchTargets = rolePrinters.length > 0 ? rolePrinters : [''];
       for (const pName of dispatchTargets) {
@@ -1051,6 +1108,11 @@ export default function App() {
       logoDataUrl: '__AGHA_LOGO__',
       paperWidthMm,
     });
+    const browserHtml = buildShiftReportThermalHtml(orders, bridgeSettings, {
+      cashierName: cashier,
+      logoDataUrl: logoSrc,
+      paperWidthMm,
+    });
 
     const job: PrintQueueJob = {
       id: Date.now() + Math.floor(Math.random() * 1000),
@@ -1061,10 +1123,13 @@ export default function App() {
       printerName: targetLabel,
       status: 'printed',
       lines,
+      sentBy: cashier,
+      paperWidthMm,
+      htmlPreview: browserHtml,
       createdAt: now,
       completedAt: now,
     };
-    setPrintQueue((prev) => [job, ...prev].slice(0, 50));
+    setPrintQueue((prev) => [job, ...prev].slice(0, 60));
 
     if (window.aghaDesktop?.printTicket) {
       const dispatchTargets = rolePrinters.length > 0 ? rolePrinters : [''];
@@ -1080,11 +1145,6 @@ export default function App() {
       return;
     }
 
-    const browserHtml = buildShiftReportThermalHtml(orders, bridgeSettings, {
-      cashierName: cashier,
-      logoDataUrl: logoSrc,
-      paperWidthMm,
-    });
     const iframe = document.createElement('iframe');
     iframe.style.position = 'fixed';
     iframe.style.right = '0';
@@ -2236,6 +2296,34 @@ export default function App() {
               <span className="text-slate-500 dark:text-zinc-400">{karachiClock.dateStr}</span>
             </div>
 
+            <button
+              type="button"
+              onClick={() => {
+                const nextSound = bridgeSettings.soundAlertsEnabled === false;
+                setBridgeSettings((prev) => ({ ...prev, soundAlertsEnabled: nextSound }));
+                if (nextSound) {
+                  playNewOrderChime(false);
+                }
+              }}
+              title={
+                bridgeSettings.soundAlertsEnabled !== false
+                  ? 'Order notification sound ON (click to mute)'
+                  : 'Order notification sound MUTED (click to enable)'
+              }
+              className={
+                bridgeSettings.soundAlertsEnabled !== false
+                  ? 'btn-secondary btn-sm'
+                  : 'btn-danger-outline btn-sm'
+              }
+            >
+              {bridgeSettings.soundAlertsEnabled !== false ? (
+                <Volume2 className="h-3.5 w-3.5 text-emerald-600" strokeWidth={1.75} />
+              ) : (
+                <VolumeX className="h-3.5 w-3.5" strokeWidth={1.75} />
+              )}
+              <span>{bridgeSettings.soundAlertsEnabled !== false ? 'Sound' : 'Muted'}</span>
+            </button>
+
             {bridgeSettings.bridgeToken && (
               <button
                 type="button"
@@ -2399,13 +2487,30 @@ export default function App() {
             <PrinterBridgePanel
               settings={bridgeSettings}
               queue={printQueue}
+              orders={orders}
               onUpdateSettings={(patch) =>
                 setBridgeSettings((prev) => ({ ...prev, ...patch }))
               }
               onSimulateMobileOrder={handleSimulateMobileOrder}
+              onTestSound={() => playNewOrderChime(true)}
               onReprintJob={(job) => {
-                const targetOrder = orders.find((o) => o.id === job.orderId);
-                if (targetOrder) handlePrintOrder(targetOrder, job.kind);
+                if (job.orderId === 0 && job.orderNumber.startsWith('Z-REPORT')) {
+                  handlePrintShiftReport(job.paperWidthMm || 58);
+                  return;
+                }
+                const targetOrder =
+                  orders.find((o) => o.id === job.orderId || o.orderNumber === job.orderNumber) ||
+                  job.orderSnapshot;
+                if (targetOrder) {
+                  handlePrintOrder(targetOrder, job.kind);
+                } else if (window.aghaDesktop?.printTicket && job.lines.length > 0) {
+                  void window.aghaDesktop.printTicket({
+                    kind: job.kind,
+                    printer_name: job.printerName !== 'Default Printer' ? job.printerName : undefined,
+                    paper_width_mm: job.paperWidthMm || bridgeSettings.paperWidthMm,
+                    lines: job.lines,
+                  });
+                }
               }}
               onClearPendingQueue={() => {
                 setPrintQueue((prev) =>
@@ -2415,6 +2520,14 @@ export default function App() {
                       : j
                   )
                 );
+              }}
+              onDeleteQueueJob={(jobId) => {
+                deletedQueueIdsRef.current.add(jobId);
+                setPrintQueue((prev) => prev.filter((j) => j.id !== jobId));
+              }}
+              onClearAllQueue={() => {
+                printQueue.forEach((j) => deletedQueueIdsRef.current.add(j.id));
+                setPrintQueue([]);
               }}
             />
           )}

@@ -390,8 +390,14 @@ async function pollPhpPrinterQueue() {
       headers: { 'X-Printer-Token': bridgeConfig.bridgeToken },
       body: claimBody
     });
-    const data = await res.json();
-    if (!data.ok || !data.job) return;
+    const rawText = await res.text();
+    let data = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch (_) {
+      data = null;
+    }
+    if (!data || !data.ok || !data.job) return;
 
     const jobId = Number(data.job.id || 0);
 

@@ -317,6 +317,13 @@ export interface ShiftReportSummary {
     count: number;
     total: number;
   }[];
+  posStaff: {
+    name: string;
+    count: number;
+    total: number;
+    paidTotal: number;
+    pendingTotal: number;
+  }[];
   cashCollectors: {
     name: string;
     count: number;
@@ -356,6 +363,33 @@ export function computeShiftReportSummary(orders: PosOrder[]): ShiftReportSummar
     count: list.length,
     total: list.reduce((s, o) => s + (Number(o.grandTotal) || 0), 0),
   });
+
+  const posMap = new Map<
+    string,
+    { name: string; count: number; total: number; paidTotal: number; pendingTotal: number }
+  >();
+  for (const ord of orders) {
+    if (ord.source !== 'POS') continue;
+    const rawPosStaff =
+      (ord.cashierName || '').trim() ||
+      (ord.collectedBy || '').trim() ||
+      'POS Counter';
+    const key = rawPosStaff.toLowerCase();
+    const cur = posMap.get(key) || {
+      name: rawPosStaff,
+      count: 0,
+      total: 0,
+      paidTotal: 0,
+      pendingTotal: 0,
+    };
+    const amt = Number(ord.grandTotal) || 0;
+    cur.count += 1;
+    cur.total += amt;
+    if (ord.paymentStatus === 'Paid') cur.paidTotal += amt;
+    else cur.pendingTotal += amt;
+    posMap.set(key, cur);
+  }
+  const posStaff = Array.from(posMap.values()).sort((a, b) => b.total - a.total);
 
   const collectorMap = new Map<string, { name: string; count: number; total: number }>();
   for (const ord of paidOrders) {
@@ -430,11 +464,15 @@ export function computeShiftReportSummary(orders: PosOrder[]): ShiftReportSummar
   const itemMap = new Map<string, { label: string; qty: number; total: number }>();
   for (const ord of orders) {
     for (const it of ord.items || []) {
-      const label = `${it.name}${it.sizeName ? ` (${it.sizeName})` : ''}`.trim();
+      const qty = Number(it.qty || 0);
+      if (qty <= 0) continue;
+      const baseName = String(it.name || '').trim();
+      if (!baseName) continue;
+      const label = `${baseName}${it.sizeName ? ` (${it.sizeName})` : ''}`.trim();
       const key = label.toLowerCase();
       const existing = itemMap.get(key) || { label, qty: 0, total: 0 };
-      existing.qty += Number(it.qty || 1);
-      existing.total += Number(it.lineTotal || Number(it.unitPrice || 0) * Number(it.qty || 1));
+      existing.qty += qty;
+      existing.total += Number(it.lineTotal ?? Number(it.unitPrice || 0) * qty);
       itemMap.set(key, existing);
     }
   }
@@ -463,6 +501,7 @@ export function computeShiftReportSummary(orders: PosOrder[]): ShiftReportSummar
       { label: 'Takeaway', ...sumGroup(orders.filter((o) => o.serviceType === 'PICKUP')) },
       { label: 'Delivery', ...sumGroup(orders.filter((o) => o.serviceType === 'DELIVERY')) },
     ],
+    posStaff,
     cashCollectors,
     waiters,
     riders,
@@ -488,6 +527,8 @@ export function buildShiftReportLines(
   const nowStamp = formatKarachiReceiptStamp();
   const cashier = (options?.cashierName || 'MANAGER').toUpperCase();
   const sum = computeShiftReportSummary(orders);
+  const activeChannels = sum.channels.filter((c) => c.count > 0);
+  const activeServices = sum.services.filter((s) => s.count > 0);
 
   const lines: { text: string; bold?: boolean; size?: number }[] = [
     { text: centerLine((settings.restaurantName || 'AGHA PIZZA').toUpperCase()), bold: true, size: is58 ? 11 : 13 },
@@ -498,35 +539,45 @@ export function buildShiftReportLines(
     { text: lr('Closed By:', cashier), bold: true, size: 9 },
     { text: lr('Total Orders:', String(sum.totalOrders)), bold: true },
     { text: lr('Paid / Open:', `${sum.paidCount} / ${sum.unpaidCount}`), size: 9 },
-    { text: divider },
-    { text: centerLine('SALES BY CHANNEL'), bold: true, size: 9 },
   ];
 
-  for (const ch of sum.channels) {
-    lines.push({
-      text: lr(`${ch.label} (${ch.count})`, `Rs.${fmtMoney0(ch.total)}`),
-      size: 9,
-    });
-  }
-
-  lines.push({ text: divider });
-  lines.push({ text: centerLine('SERVICE TYPE'), bold: true, size: 9 });
-  for (const sv of sum.services) {
-    lines.push({
-      text: lr(`${sv.label} (${sv.count})`, `Rs.${fmtMoney0(sv.total)}`),
-      size: 9,
-    });
-  }
-
-  if (sum.cashCollectors.length > 0) {
+  if (activeChannels.length > 0) {
     lines.push({ text: divider });
-    lines.push({ text: centerLine('CASH TAKEN BY (PAID)'), bold: true, size: 9 });
-    for (const c of sum.cashCollectors) {
+    lines.push({ text: centerLine('SALES BY CHANNEL'), bold: true, size: 9 });
+    for (const ch of activeChannels) {
       lines.push({
-        text: lr(`${c.name} (${c.count})`, `Rs.${fmtMoney0(c.total)}`),
+        text: lr(`${ch.label} (${ch.count})`, `${fmtMoney0(ch.total)} PKR`),
+        size: 9,
+      });
+    }
+  }
+
+  if (activeServices.length > 0) {
+    lines.push({ text: divider });
+    lines.push({ text: centerLine('SERVICE TYPE'), bold: true, size: 9 });
+    for (const sv of activeServices) {
+      lines.push({
+        text: lr(`${sv.label} (${sv.count})`, `${fmtMoney0(sv.total)} PKR`),
+        size: 9,
+      });
+    }
+  }
+
+  if (sum.posStaff.length > 0) {
+    lines.push({ text: divider });
+    lines.push({ text: centerLine('POS COUNTER COLLECTION'), bold: true, size: 9 });
+    for (const p of sum.posStaff) {
+      lines.push({
+        text: lr(`${p.name} (${p.count})`, `${fmtMoney0(p.total)} PKR`),
         bold: true,
         size: 9,
       });
+      if (p.pendingTotal > 0) {
+        lines.push({
+          text: lr(` Paid:${fmtMoney0(p.paidTotal)}`, `Pend:${fmtMoney0(p.pendingTotal)}`),
+          size: 8,
+        });
+      }
     }
   }
 
@@ -535,7 +586,7 @@ export function buildShiftReportLines(
     lines.push({ text: centerLine('WAITER COLLECTION'), bold: true, size: 9 });
     for (const w of sum.waiters) {
       lines.push({
-        text: lr(`${w.name} (${w.count})`, `Rs.${fmtMoney0(w.total)}`),
+        text: lr(`${w.name} (${w.count})`, `${fmtMoney0(w.total)} PKR`),
         bold: true,
         size: 9,
       });
@@ -551,7 +602,7 @@ export function buildShiftReportLines(
     lines.push({ text: centerLine('RIDER COLLECTION'), bold: true, size: 9 });
     for (const r of sum.riders) {
       lines.push({
-        text: lr(`${r.name} (${r.count})`, `Rs.${fmtMoney0(r.total)}`),
+        text: lr(`${r.name} (${r.count})`, `${fmtMoney0(r.total)} PKR`),
         bold: true,
         size: 9,
       });
@@ -562,29 +613,43 @@ export function buildShiftReportLines(
     }
   }
 
+  if (sum.cashCollectors.length > 0) {
+    lines.push({ text: divider });
+    lines.push({ text: centerLine('CASH TAKEN BY (PAID)'), bold: true, size: 9 });
+    for (const c of sum.cashCollectors) {
+      lines.push({
+        text: lr(`${c.name} (${c.count})`, `${fmtMoney0(c.total)} PKR`),
+        bold: true,
+        size: 9,
+      });
+    }
+  }
+
   if (sum.itemsSold.length > 0) {
     lines.push({ text: divider });
-    lines.push({ text: centerLine('ITEMS SOLD SUMMARY'), bold: true, size: 9 });
-    for (const item of sum.itemsSold.slice(0, 40)) {
+    lines.push({ text: centerLine('PRODUCTS & DEALS SOLD'), bold: true, size: 9 });
+    for (const item of sum.itemsSold) {
       lines.push({
-        text: lr(`${Math.round(item.qty)}x ${item.label}`, fmtMoney0(item.total)),
+        text: lr(`${item.label} x${Math.round(item.qty)}`, `${fmtMoney0(item.total)} PKR`),
         size: 9,
       });
     }
   }
 
   lines.push({ text: divider });
-  lines.push({ text: lr('Collected Cash', `Rs.${fmtMoney0(sum.paidSales)}`), bold: true });
-  lines.push({ text: lr('Pending / COD', `Rs.${fmtMoney0(sum.unpaidSales)}`) });
+  lines.push({ text: lr('Collected Cash', `${fmtMoney0(sum.paidSales)} PKR`), bold: true });
+  if (sum.unpaidSales > 0) {
+    lines.push({ text: lr('Pending / COD', `${fmtMoney0(sum.unpaidSales)} PKR`) });
+  }
   if (sum.totalDiscount > 0) {
-    lines.push({ text: lr('Total Discount', `-${fmtMoney0(sum.totalDiscount)}`) });
+    lines.push({ text: lr('Total Discount', `-${fmtMoney0(sum.totalDiscount)} PKR`) });
   }
   if (sum.totalDelivery > 0) {
-    lines.push({ text: lr('Delivery Fees', fmtMoney0(sum.totalDelivery)) });
+    lines.push({ text: lr('Delivery Fees', `${fmtMoney0(sum.totalDelivery)} PKR`) });
   }
   lines.push({ text: '='.repeat(W) });
   lines.push({
-    text: lr('TOTAL SALES', `Rs.${fmtMoney0(sum.grossSales)}`),
+    text: lr('TOTAL SALES', `${fmtMoney0(sum.grossSales)} PKR`),
     bold: true,
     size: is58 ? 11 : 12,
   });
@@ -612,26 +677,39 @@ export function buildShiftReportThermalHtml(
   const nowStamp = formatKarachiReceiptStamp();
   const cashier = (options?.cashierName || 'MANAGER').toUpperCase();
   const sum = computeShiftReportSummary(orders);
+  const activeChannels = sum.channels.filter((c) => c.count > 0);
+  const activeServices = sum.services.filter((s) => s.count > 0);
+
   const logoHtml = options?.logoDataUrl
     ? `<img src="${options.logoDataUrl}" class="logo" alt="Agha Pizza" />`
     : '';
 
-  const channelRows = sum.channels
+  const channelRows = activeChannels
     .map(
       (ch) => `<tr>
         <td>${esc(ch.label)}</td>
-        <td class="num">${ch.count}</td>
-        <td class="num">Rs. ${fmtMoney0(ch.total)}</td>
+        <td class="num cnt">${ch.count}</td>
+        <td class="num">${fmtMoney0(ch.total)} PKR</td>
       </tr>`
     )
     .join('');
 
-  const serviceRows = sum.services
+  const serviceRows = activeServices
     .map(
       (sv) => `<tr>
         <td>${esc(sv.label)}</td>
-        <td class="num">${sv.count}</td>
-        <td class="num">Rs. ${fmtMoney0(sv.total)}</td>
+        <td class="num cnt">${sv.count}</td>
+        <td class="num">${fmtMoney0(sv.total)} PKR</td>
+      </tr>`
+    )
+    .join('');
+
+  const posStaffRows = sum.posStaff
+    .map(
+      (p) => `<tr>
+        <td class="item-col">${esc(p.name)}<div class="sub-line">Paid: ${fmtMoney0(p.paidTotal)}${p.pendingTotal > 0 ? ` · Open: ${fmtMoney0(p.pendingTotal)}` : ''}</div></td>
+        <td class="num cnt">${p.count}</td>
+        <td class="num">${fmtMoney0(p.total)} PKR</td>
       </tr>`
     )
     .join('');
@@ -640,8 +718,8 @@ export function buildShiftReportThermalHtml(
     .map(
       (c) => `<tr>
         <td class="item-col">${esc(c.name)}</td>
-        <td class="num">${c.count}</td>
-        <td class="num">Rs. ${fmtMoney0(c.total)}</td>
+        <td class="num cnt">${c.count}</td>
+        <td class="num">${fmtMoney0(c.total)} PKR</td>
       </tr>`
     )
     .join('');
@@ -650,8 +728,8 @@ export function buildShiftReportThermalHtml(
     .map(
       (w) => `<tr>
         <td class="item-col">${esc(w.name)}<div class="sub-line">Paid: ${fmtMoney0(w.paidTotal)} · Pend: ${fmtMoney0(w.pendingTotal)}</div></td>
-        <td class="num">${w.count}</td>
-        <td class="num">Rs. ${fmtMoney0(w.total)}</td>
+        <td class="num cnt">${w.count}</td>
+        <td class="num">${fmtMoney0(w.total)} PKR</td>
       </tr>`
     )
     .join('');
@@ -659,20 +737,18 @@ export function buildShiftReportThermalHtml(
   const riderRows = sum.riders
     .map(
       (r) => `<tr>
-        <td class="item-col">${esc(r.name)}<div class="sub-line">Paid: ${fmtMoney0(r.paidTotal)} · COD: ${fmtMoney0(r.codPendingTotal)}</div></td>
-        <td class="num">${r.count}</td>
-        <td class="num">Rs. ${fmtMoney0(r.total)}</td>
+        <td class="item-col">${esc(r.name)}<div class="sub-line">Settled: ${fmtMoney0(r.paidTotal)} · COD: ${fmtMoney0(r.codPendingTotal)}</div></td>
+        <td class="num cnt">${r.count}</td>
+        <td class="num">${fmtMoney0(r.total)} PKR</td>
       </tr>`
     )
     .join('');
 
   const itemRows = sum.itemsSold
-    .slice(0, 50)
     .map(
       (it) => `<tr>
-        <td class="item-col">${esc(it.label)}</td>
-        <td class="num">${Math.round(it.qty)}</td>
-        <td class="num">${fmtMoney0(it.total)}</td>
+        <td class="item-col">${esc(it.label)} <strong>x${Math.round(it.qty)}</strong></td>
+        <td class="num">${fmtMoney0(it.total)} PKR</td>
       </tr>`
     )
     .join('');
@@ -707,8 +783,8 @@ export function buildShiftReportThermalHtml(
   .sec-title { font-size: ${is58 ? '9.5px' : '10.5px'}; font-weight: 800; text-transform: uppercase; border-top: 1px solid #000; border-bottom: 1px solid #000; padding: 2px 0; margin: 5px 0 2px; text-align: center; }
   table.grid { width: 100%; border-collapse: collapse; font-size: ${is58 ? '8.8px' : '10px'}; table-layout: fixed; }
   table.grid th { text-align: left; border-bottom: 1px solid #000; padding: 2px 1px; font-weight: 800; }
-  table.grid th.num, table.grid td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; width: ${is58 ? '28%' : '26%'}; }
-  table.grid th.cnt, table.grid td.cnt { width: ${is58 ? '16%' : '15%'}; }
+  table.grid th.num, table.grid td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; width: ${is58 ? '32%' : '28%'}; }
+  table.grid th.cnt, table.grid td.cnt { width: ${is58 ? '14%' : '14%'}; }
   table.grid td { padding: 2px 1px; border-bottom: 1px dotted #999; vertical-align: top; }
   table.grid tr:last-child td { border-bottom: none; }
   table.grid td.item-col { word-break: break-word; overflow-wrap: anywhere; font-weight: 600; }
@@ -734,23 +810,25 @@ export function buildShiftReportThermalHtml(
     <tr><td>Total Orders</td><td class="v">${sum.totalOrders} (${sum.paidCount} Paid / ${sum.unpaidCount} Open)</td></tr>
   </table>
 
+  ${activeChannels.length > 0 ? `
   <div class="sec-title">Sales By Channel</div>
   <table class="grid">
     <thead><tr><th>Channel</th><th class="num cnt">Ord</th><th class="num">Amount</th></tr></thead>
     <tbody>${channelRows}</tbody>
-  </table>
+  </table>` : ''}
 
+  ${activeServices.length > 0 ? `
   <div class="sec-title">Service Breakdown</div>
   <table class="grid">
     <thead><tr><th>Service</th><th class="num cnt">Ord</th><th class="num">Amount</th></tr></thead>
     <tbody>${serviceRows}</tbody>
-  </table>
+  </table>` : ''}
 
-  ${sum.cashCollectors.length > 0 ? `
-  <div class="sec-title">Cash Taken By (Marked Paid)</div>
+  ${sum.posStaff.length > 0 ? `
+  <div class="sec-title">POS Staff Collection</div>
   <table class="grid">
-    <thead><tr><th>Collector</th><th class="num cnt">Ord</th><th class="num">Cash</th></tr></thead>
-    <tbody>${collectorRows}</tbody>
+    <thead><tr><th>Staff</th><th class="num cnt">Ord</th><th class="num">Total</th></tr></thead>
+    <tbody>${posStaffRows}</tbody>
   </table>` : ''}
 
   ${sum.waiters.length > 0 ? `
@@ -767,19 +845,26 @@ export function buildShiftReportThermalHtml(
     <tbody>${riderRows}</tbody>
   </table>` : ''}
 
-  ${sum.itemsSold.length > 0 ? `
-  <div class="sec-title">Items Sold Summary</div>
+  ${sum.cashCollectors.length > 0 ? `
+  <div class="sec-title">Cash Taken By (Marked Paid)</div>
   <table class="grid">
-    <thead><tr><th>Item</th><th class="num cnt">Qty</th><th class="num">Total</th></tr></thead>
+    <thead><tr><th>Collector</th><th class="num cnt">Ord</th><th class="num">Cash</th></tr></thead>
+    <tbody>${collectorRows}</tbody>
+  </table>` : ''}
+
+  ${sum.itemsSold.length > 0 ? `
+  <div class="sec-title">Products &amp; Deals Sold</div>
+  <table class="grid">
+    <thead><tr><th>Item / Qty</th><th class="num">Amount</th></tr></thead>
     <tbody>${itemRows}</tbody>
   </table>` : ''}
 
   <table class="totals">
-    <tr><td>Collected Cash (Paid)</td><td class="val">Rs. ${fmtMoney0(sum.paidSales)}</td></tr>
-    <tr><td>Pending / COD</td><td class="val">Rs. ${fmtMoney0(sum.unpaidSales)}</td></tr>
-    ${sum.totalDiscount > 0 ? `<tr><td>Total Discounts</td><td class="val">-Rs. ${fmtMoney0(sum.totalDiscount)}</td></tr>` : ''}
-    ${sum.totalDelivery > 0 ? `<tr><td>Delivery Charges</td><td class="val">Rs. ${fmtMoney0(sum.totalDelivery)}</td></tr>` : ''}
-    <tr class="grand"><td>TOTAL SHIFT SALES</td><td class="val">Rs. ${fmtMoney0(sum.grossSales)}</td></tr>
+    <tr><td>Collected Cash (Paid)</td><td class="val">${fmtMoney0(sum.paidSales)} PKR</td></tr>
+    ${sum.unpaidSales > 0 ? `<tr><td>Pending / COD</td><td class="val">${fmtMoney0(sum.unpaidSales)} PKR</td></tr>` : ''}
+    ${sum.totalDiscount > 0 ? `<tr><td>Total Discounts</td><td class="val">-${fmtMoney0(sum.totalDiscount)} PKR</td></tr>` : ''}
+    ${sum.totalDelivery > 0 ? `<tr><td>Delivery Charges</td><td class="val">${fmtMoney0(sum.totalDelivery)} PKR</td></tr>` : ''}
+    <tr class="grand"><td>TOTAL SHIFT SALES</td><td class="val">${fmtMoney0(sum.grossSales)} PKR</td></tr>
   </table>
 
   <div class="foot">END OF SHIFT REPORT · https://agha.pizza</div>
