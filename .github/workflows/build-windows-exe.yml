@@ -2,6 +2,12 @@ name: Build Windows .EXE (Agha POS)
 
 on:
   workflow_dispatch:
+    inputs:
+      upload_artifact:
+        description: 'Also upload to Actions Artifacts (requires free Artifact quota)'
+        required: false
+        default: false
+        type: boolean
   push:
 
 permissions:
@@ -44,33 +50,13 @@ jobs:
           npx electron-builder --win nsis portable --config electron-builder.json --publish never
           Get-ChildItem -Path release -Filter *.exe
 
-      - name: Publish Direct .EXE Download Release
-        id: release_step
-        continue-on-error: true
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Agha POS Windows Desktop (.EXE)
-          body: |
-            Direct Windows builds for **Agha POS (agha.pizza)**:
-            - **Agha-POS-Portable.exe** — Double-click and run immediately (no installation required)
-            - **Agha-POS-Setup.exe** — Full Windows installer with Desktop & Start Menu shortcut
-          draft: false
-          prerelease: false
-          make_latest: true
-          overwrite_files: true
-          files: |
-            release/Agha-POS-Setup.exe
-            release/Agha-POS-Portable.exe
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Clean Old Actions Artifacts to Free Storage Quota
         continue-on-error: true
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $ErrorActionPreference = 'Continue'
           $headers = @{
             Authorization = "Bearer $env:GH_TOKEN"
             Accept = "application/vnd.github+json"
@@ -80,8 +66,32 @@ jobs:
             Invoke-RestMethod -Method Delete -Uri "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/artifacts/$($art.id)" -Headers $headers | Out-Null
           }
 
-      - name: Upload .EXE Build Artifacts
-        id: artifact_step
+      - name: Publish Direct .EXE Download Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $tag = 'latest'
+          $notes = [string]::Join([char]10, @(
+            'Direct Windows builds for **Agha POS (agha.pizza)**:',
+            '- **Agha-POS-Portable.exe** - Double-click and run immediately (no installation required)',
+            '- **Agha-POS-Setup.exe** - Full Windows installer with Desktop & Start Menu shortcut'
+          ))
+          $null = gh release view $tag --repo $env:GITHUB_REPOSITORY 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag release/Agha-POS-Setup.exe release/Agha-POS-Portable.exe --repo $env:GITHUB_REPOSITORY --title "Agha POS Windows Desktop (.EXE)" --notes $notes --latest
+          } else {
+            gh release upload $tag release/Agha-POS-Setup.exe release/Agha-POS-Portable.exe --repo $env:GITHUB_REPOSITORY --clobber
+            gh release edit $tag --repo $env:GITHUB_REPOSITORY --title "Agha POS Windows Desktop (.EXE)" --notes $notes --latest
+          }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Failed to publish GitHub Release. Enable Repo Settings -> Actions -> General -> Workflow permissions -> Read and write permissions."
+            exit 1
+          }
+
+      - name: Upload .EXE Build Artifacts (Optional)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_artifact == true }}
         continue-on-error: true
         uses: actions/upload-artifact@v6
         with:
@@ -92,14 +102,4 @@ jobs:
             release/Agha-POS-Setup.exe
             release/Agha-POS-Portable.exe
 
-      - name: Verify Download Availability
-        shell: pwsh
-        run: |
-          if ("${{ steps.release_step.outcome }}" -ne "success" -and "${{ steps.artifact_step.outcome }}" -ne "success") {
-            Write-Error "Both GitHub Release upload and Actions Artifact upload failed. Enable Read and write permissions in Repo Settings -> Actions -> General, or delete old Artifacts in Settings -> Billing."
-            exit 1
-          }
-          if ("${{ steps.artifact_step.outcome }}" -ne "success") {
-            Write-Host "NOTE: Actions Artifact quota was full, so download .EXE files directly from GitHub -> Releases -> 'latest'!"
-          }
 
