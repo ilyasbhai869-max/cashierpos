@@ -177,6 +177,32 @@ export interface PrinterBridgeSettings {
   nightClearPassword: string;
 }
 
+export interface DesktopPollerStatus {
+  isDesktop?: boolean;
+  running: boolean;
+  isPolling?: boolean;
+  lastPollAt: string | null;
+  lastPollOk: boolean | null;
+  lastError: string;
+  lastPrintedOrder: string;
+  lastPrintedKind: string;
+  lastPrintedAt: string | null;
+  lastPrinterUsed: string;
+  printedCount: number;
+  activePrintersCount: number;
+}
+
+export interface DesktopPollerEvent {
+  status: DesktopPollerStatus;
+  event?: {
+    type: string;
+    jobId?: number;
+    ok?: boolean;
+    printerUsed?: string;
+    error?: string;
+  } | null;
+}
+
 declare global {
   interface Window {
     aghaDesktop?: {
@@ -187,9 +213,12 @@ declare global {
         paper_width_mm?: number;
         html?: string;
         lines: { text: string; bold?: boolean; size?: number }[];
-      }) => Promise<{ ok: boolean; error?: string }>;
+      }) => Promise<{ ok: boolean; error?: string; printerUsed?: string }>;
       getConfig: () => Promise<Partial<PrinterBridgeSettings>>;
       saveConfig: (cfg: Partial<PrinterBridgeSettings>) => Promise<Partial<PrinterBridgeSettings>>;
+      getPollerStatus?: () => Promise<DesktopPollerStatus>;
+      triggerPollNow?: () => Promise<{ ok: boolean; status?: DesktopPollerStatus }>;
+      onPollerEvent?: (callback: (payload: DesktopPollerEvent) => void) => () => void;
     };
   }
 }

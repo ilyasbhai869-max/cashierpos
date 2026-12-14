@@ -24,7 +24,9 @@ function buildHeaders(token?: string): HeadersInit {
     'Content-Type': 'application/json',
   };
   if (token && token.trim()) {
-    headers['X-Printer-Token'] = token.trim();
+    const clean = token.trim();
+    headers['X-Printer-Token'] = clean;
+    headers['Authorization'] = `Bearer ${clean}`;
   }
   return headers;
 }
@@ -1033,6 +1035,59 @@ export async function clearAllPrintQueueApi(
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Could not clear print queue',
+    };
+  }
+}
+
+export async function retryPrintJobApi(
+  serverUrl: string,
+  token: string,
+  jobId: number
+): Promise<{ ok: boolean; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/printer-queue.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: buildHeaders(token),
+      body: JSON.stringify({ action: 'retry_job', job_id: jobId }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    if (!res.ok || !data.ok) return { ok: false, error: String(data.error || `HTTP ${res.status}`) };
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not requeue print job',
+    };
+  }
+}
+
+export async function retryPendingPrintJobsApi(
+  serverUrl: string,
+  token: string
+): Promise<{ ok: boolean; requeued?: number; error?: string }> {
+  if (!token.trim()) return { ok: false, error: 'Offline mode' };
+  const endpoint = `${cleanBaseUrl(serverUrl)}/admin/api/printer-queue.php`;
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: buildHeaders(token),
+      body: JSON.stringify({ action: 'retry_pending' }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const { data, rawText } = await safeParseJsonResponse(res);
+    if (!data) return { ok: false, error: summarizeNonJsonError(res.status, endpoint, rawText) };
+    if (!res.ok || !data.ok) return { ok: false, error: String(data.error || `HTTP ${res.status}`) };
+    return { ok: true, requeued: Number(data.requeued || 0) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not requeue pending print jobs',
     };
   }
 }

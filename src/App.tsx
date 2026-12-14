@@ -33,6 +33,7 @@ import { useCachedLogo, warmAghaImageCache, warmProductImageUrls } from './utils
 import {
   CartItem,
   CustomerRecord,
+  DesktopPollerStatus,
   MenuProduct,
   OrderServiceType,
   PosOrder,
@@ -64,6 +65,7 @@ import {
   remoteToggleStaffApi,
   remoteUpdateStatusApi,
   remoteUploadProductImageApi,
+  syncPrintersToServerApi,
 } from './utils/aghaApiClient';
 import { LoginPage } from './components/LoginPage';
 import { PosTerminalPanel } from './components/PosTerminalPanel';
@@ -399,17 +401,20 @@ export default function App() {
   const [shopIsOpen, setShopIsOpen] = useState<boolean>(true);
   const [loginBannerError, setLoginBannerError] = useState<string | null>(null);
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+  const [desktopPollerStatus, setDesktopPollerStatus] = useState<DesktopPollerStatus | null>(null);
   const mutatingOrdersRef = useRef(false);
   const seenOrderIdsRef = useRef<Set<number>>(new Set(orders.map((o) => o.id)));
   const hasBaselineSyncRef = useRef(false);
   const menuDownloadedRef = useRef<boolean>(readPersisted('agha_pos_menu_downloaded_v1', false));
   const flushingQueueRef = useRef(false);
   const lastSyncAtRef = useRef<number>(0);
+  const lastFullSyncAtRef = useRef<number>(0);
   const localToRemoteIdRef = useRef<Map<number, number>>(new Map());
   const pendingRiderForLocalRef = useRef<Map<number, number>>(new Map());
   const syncLiveOrdersRef = useRef<() => Promise<void>>(async () => {});
   const syncFromServerRef = useRef<() => Promise<void>>(async () => {});
   const deletedQueueIdsRef = useRef<Set<number>>(new Set());
+  const autoSyncedPrintersForTokenRef = useRef<string>('');
   const soundEnabledRef = useRef<boolean>(bridgeSettings.soundAlertsEnabled !== false);
   soundEnabledRef.current = bridgeSettings.soundAlertsEnabled !== false;
   const logoSrc = useCachedLogo();
@@ -515,24 +520,172 @@ export default function App() {
     };
   }, [session, bridgeSettings.bridgeToken, bridgeSettings.serverUrl]);
 
-  // Fast live-orders sync (configurable pollIntervalSec, default 4-5s) so Web & Mobile App orders chime promptly
+  // Auto-detect and bind active Windows physical printers inside Agha POS Desktop (.EXE)
+  useEffect(() => {
+    const desktop = window.aghaDesktop;
+    if (!desktop?.getPrinters) return;
+    let active = true;
+
+    const autoBindWindowsPrinters = async () => {
+      try {
+        const installed = await desktop.getPrinters();
+        if (!active || !Array.isArray(installed) || installed.length === 0) return;
+
+        const defaultPrinter =
+          installed.find((p) => p.isDefault)?.name || installed[0]?.name || '';
+        if (!defaultPrinter) return;
+
+        const isPlaceholder = (name: string) => {
+          const low = name.trim().toLowerCase();
+          return (
+            !low ||
+            low === 'default printer' ||
+            low === 'windows default' ||
+            low === 'xp-80c kitchen' ||
+            low === 'xp-80c counter'
+          );
+        };
+
+        const resolveValidList = (rawList?: string[], singleFallback?: string): string[] => {
+          const candidates = (
+            rawList && rawList.length > 0
+              ? rawList
+              : singleFallback
+              ? [singleFallback]
+              : []
+          ).filter((n) => !isPlaceholder(n));
+
+          const valid: string[] = [];
+          for (const candidate of candidates) {
+            const match = installed.find(
+              (p) => p.name.trim().toLowerCase() === candidate.trim().toLowerCase()
+            );
+            if (match && !valid.includes(match.name)) {
+              valid.push(match.name);
+            }
+          }
+          return valid.length > 0 ? valid : [defaultPrinter];
+        };
+
+        let resolvedK: string[] = [];
+        let resolvedR: string[] = [];
+        setBridgeSettings((prev) => {
+          const nextK = resolveValidList(prev.kitchenPrinters, prev.kitchenPrinterName);
+          const nextR = resolveValidList(prev.receiptPrinters, prev.cashierPrinterName);
+          resolvedK = nextK;
+          resolvedR = nextR;
+
+          const sameK =
+            JSON.stringify(prev.kitchenPrinters || []) === JSON.stringify(nextK) &&
+            prev.kitchenPrinterName === nextK[0];
+          const sameR =
+            JSON.stringify(prev.receiptPrinters || []) === JSON.stringify(nextR) &&
+            prev.cashierPrinterName === nextR[0];
+
+          try {
+            localStorage.setItem(
+              'agha_pos_printer_routes_v1',
+              JSON.stringify({ kitchenPrinters: nextK, receiptPrinters: nextR })
+            );
+          } catch {}
+
+          if (sameK && sameR) return prev;
+          return {
+            ...prev,
+            kitchenPrinters: nextK,
+            receiptPrinters: nextR,
+            kitchenPrinterName: nextK[0] || '',
+            cashierPrinterName: nextR[0] || '',
+          };
+        });
+
+        const tokenKey = `${bridgeSettings.serverUrl}|${bridgeSettings.bridgeToken}|${resolvedK[0] || ''}|${resolvedR[0] || ''}`;
+        if (
+          bridgeSettings.bridgeToken &&
+          navigator.onLine &&
+          autoSyncedPrintersForTokenRef.current !== tokenKey &&
+          resolvedK.length > 0
+        ) {
+          autoSyncedPrintersForTokenRef.current = tokenKey;
+          void syncPrintersToServerApi(
+            bridgeSettings.serverUrl,
+            bridgeSettings.bridgeToken,
+            resolvedK[0] || defaultPrinter,
+            resolvedR[0] || defaultPrinter,
+            bridgeSettings.autoPrintEnabled !== false,
+            bridgeSettings.paperWidthMm || 80
+          );
+        }
+      } catch {
+        // Ignore printer discovery errors on startup
+      }
+    };
+
+    void autoBindWindowsPrinters();
+    return () => {
+      active = false;
+    };
+  }, [session?.id, bridgeSettings.bridgeToken, bridgeSettings.serverUrl]);
+
+  // Subscribe to Electron live auto-print poller events and refresh Print Queue UI when a job finishes
+  useEffect(() => {
+    const desktop = window.aghaDesktop;
+    if (!desktop) return;
+    if (desktop.getPollerStatus) {
+      void desktop.getPollerStatus().then((st) => {
+        if (st) setDesktopPollerStatus(st);
+      });
+    }
+    if (!desktop.onPollerEvent) return;
+    let refreshTimer: number | null = null;
+    const unsubscribe = desktop.onPollerEvent((payload) => {
+      if (payload?.status) {
+        setDesktopPollerStatus(payload.status);
+      }
+      if (
+        payload?.event?.type === 'job_completed' ||
+        payload?.event?.type === 'job_acked'
+      ) {
+        if (refreshTimer) window.clearTimeout(refreshTimer);
+        refreshTimer = window.setTimeout(() => {
+          void syncLiveOrdersRef.current();
+        }, 350);
+      }
+    });
+    return () => {
+      if (refreshTimer) window.clearTimeout(refreshTimer);
+      unsubscribe();
+    };
+  }, []);
+
+  // Fast live-orders auto-sync + periodic full sync (works even when POS .EXE is minimized/unfocused)
   useEffect(() => {
     if (!session || !bridgeSettings.bridgeToken) return;
-    const intervalMs = Math.max(4, Number(bridgeSettings.pollIntervalSec || 5)) * 1000;
+    const isDesktopApp = Boolean(window.aghaDesktop);
+    const intervalMs = Math.max(3, Number(bridgeSettings.pollIntervalSec || 4)) * 1000;
     const id = window.setInterval(() => {
-      if (document.visibilityState === 'visible' && navigator.onLine) {
+      if (!navigator.onLine) return;
+      // Keep Desktop POS synced even if hidden behind another window; throttle browser tabs slightly when hidden
+      if (!isDesktopApp && document.visibilityState !== 'visible') {
+        if (Date.now() - lastSyncAtRef.current < 12000) return;
+      }
+      if (Date.now() - lastFullSyncAtRef.current >= 60000) {
+        void syncFromServerRef.current();
+      } else {
         void syncLiveOrdersRef.current();
       }
     }, intervalMs);
     const onFocus = () => {
-      if (navigator.onLine && Date.now() - lastSyncAtRef.current >= 4000) {
+      if (navigator.onLine && Date.now() - lastSyncAtRef.current >= 2500) {
         void syncLiveOrdersRef.current();
       }
     };
     window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
     return () => {
       window.clearInterval(id);
       window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
     };
   }, [
     session,
@@ -837,6 +990,13 @@ export default function App() {
           }
           if (res.printQueue) {
             setPrintQueue((prev) => mergeRemotePrintQueue(prev, res.printQueue!));
+            if (
+              bridgeSettings.autoPrintEnabled !== false &&
+              res.printQueue.some((j) => j.status === 'queued') &&
+              window.aghaDesktop?.triggerPollNow
+            ) {
+              void window.aghaDesktop.triggerPollNow();
+            }
           }
           setLastMenuSync(
             new Date().toLocaleTimeString('en-PK', {
@@ -872,6 +1032,7 @@ export default function App() {
       const targetToken = tokenOverride || bridgeSettings.bridgeToken;
       if (!targetUrl || !targetToken || !navigator.onLine) return;
       lastSyncAtRef.current = Date.now();
+      lastFullSyncAtRef.current = Date.now();
       setSyncing(true);
       try {
         await flushOfflineQueue(targetUrl, targetToken);
@@ -915,15 +1076,38 @@ export default function App() {
           }
           if (res.printQueue) {
             setPrintQueue((prev) => mergeRemotePrintQueue(prev, res.printQueue!));
+            if (
+              bridgeSettings.autoPrintEnabled !== false &&
+              res.printQueue.some((j) => j.status === 'queued') &&
+              window.aghaDesktop?.triggerPollNow
+            ) {
+              void window.aghaDesktop.triggerPollNow();
+            }
           }
-          // Only adopt server printer names if no local printers have been chosen on this PC
-          if (res.kitchenPrinterName || res.cashierPrinterName) {
+          // Only adopt non-placeholder server printer names when NO local printers exist and NOT in Desktop (Desktop auto-detects real Windows printers)
+          const cleanServerPrinter = (raw?: string) => {
+            const t = (raw || '').trim();
+            const low = t.toLowerCase();
+            if (
+              !t ||
+              low === 'xp-80c kitchen' ||
+              low === 'xp-80c counter' ||
+              low === 'default printer' ||
+              low === 'windows default'
+            ) {
+              return '';
+            }
+            return t;
+          };
+          const srvK = cleanServerPrinter(res.kitchenPrinterName);
+          const srvR = cleanServerPrinter(res.cashierPrinterName);
+          if ((srvK || srvR) && !window.aghaDesktop) {
             setBridgeSettings((prev) => {
               const hasLocalK = (prev.kitchenPrinters && prev.kitchenPrinters.length > 0) || Boolean(prev.kitchenPrinterName);
               const hasLocalR = (prev.receiptPrinters && prev.receiptPrinters.length > 0) || Boolean(prev.cashierPrinterName);
               if (hasLocalK && hasLocalR) return prev;
-              const nextK = hasLocalK ? prev.kitchenPrinters || [prev.kitchenPrinterName] : (res.kitchenPrinterName ? [res.kitchenPrinterName] : []);
-              const nextR = hasLocalR ? prev.receiptPrinters || [prev.cashierPrinterName] : (res.cashierPrinterName ? [res.cashierPrinterName] : []);
+              const nextK = hasLocalK ? prev.kitchenPrinters || (prev.kitchenPrinterName ? [prev.kitchenPrinterName] : []) : (srvK ? [srvK] : []);
+              const nextR = hasLocalR ? prev.receiptPrinters || (prev.cashierPrinterName ? [prev.cashierPrinterName] : []) : (srvR ? [srvR] : []);
               return {
                 ...prev,
                 kitchenPrinters: nextK,
@@ -1914,12 +2098,22 @@ export default function App() {
         }) => {
           setLoginBannerError(null);
           setSession(nextSession);
+          const cleanName = (raw?: string) => {
+            const t = (raw || '').trim();
+            const low = t.toLowerCase();
+            return !t || low === 'xp-80c kitchen' || low === 'xp-80c counter' || low === 'default printer'
+              ? ''
+              : t;
+          };
+          const cleanK = cleanName(kitchenPrinterName);
+          const cleanR = cleanName(cashierPrinterName);
           const nextSettings: PrinterBridgeSettings = {
             ...bridgeSettings,
             serverUrl: nextSession.serverUrl || bridgeSettings.serverUrl,
             bridgeToken: bridgeToken || bridgeSettings.bridgeToken,
-            kitchenPrinterName: kitchenPrinterName || bridgeSettings.kitchenPrinterName,
-            cashierPrinterName: cashierPrinterName || bridgeSettings.cashierPrinterName,
+            autoPrintEnabled: true,
+            kitchenPrinterName: bridgeSettings.kitchenPrinterName || cleanK,
+            cashierPrinterName: bridgeSettings.cashierPrinterName || cleanR,
           };
           setBridgeSettings(nextSettings);
           if (nextSettings.bridgeToken) {
@@ -2488,9 +2682,21 @@ export default function App() {
               settings={bridgeSettings}
               queue={printQueue}
               orders={orders}
+              pollerStatus={desktopPollerStatus}
               onUpdateSettings={(patch) =>
                 setBridgeSettings((prev) => ({ ...prev, ...patch }))
               }
+              onTriggerSyncAndPrint={async () => {
+                await syncLiveOrders();
+                if (window.aghaDesktop?.triggerPollNow) {
+                  const res = await window.aghaDesktop.triggerPollNow();
+                  if (res?.status) setDesktopPollerStatus(res.status);
+                  await syncLiveOrders();
+                }
+              }}
+              onQueueUpdated={() => {
+                void syncLiveOrders();
+              }}
               onSimulateMobileOrder={handleSimulateMobileOrder}
               onTestSound={() => playNewOrderChime(true)}
               onReprintJob={(job) => {

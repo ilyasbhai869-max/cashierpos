@@ -15,11 +15,18 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { PosOrder, PrintQueueJob, PrinterBridgeSettings } from '../types/pos';
+import {
+  DesktopPollerStatus,
+  PosOrder,
+  PrintQueueJob,
+  PrinterBridgeSettings,
+} from '../types/pos';
 import {
   clearAllPrintQueueApi,
   clearPendingPrintQueueApi,
   deletePrintJobApi,
+  retryPendingPrintJobsApi,
+  retryPrintJobApi,
   syncPrintersToServerApi,
 } from '../utils/aghaApiClient';
 import { buildThermalTicketHtml } from '../utils/thermalPrintHtml';
@@ -30,7 +37,10 @@ interface PrinterBridgePanelProps {
   settings: PrinterBridgeSettings;
   queue: PrintQueueJob[];
   orders?: PosOrder[];
+  pollerStatus?: DesktopPollerStatus | null;
   onUpdateSettings: (patch: Partial<PrinterBridgeSettings>) => void;
+  onTriggerSyncAndPrint?: () => Promise<void> | void;
+  onQueueUpdated?: () => void;
   onSimulateMobileOrder: () => void;
   onReprintJob: (job: PrintQueueJob) => void;
   onClearPendingQueue?: () => void;
@@ -101,7 +111,10 @@ export function PrinterBridgePanel({
   settings,
   queue,
   orders = [],
+  pollerStatus = null,
   onUpdateSettings,
+  onTriggerSyncAndPrint,
+  onQueueUpdated,
   onSimulateMobileOrder,
   onReprintJob,
   onClearPendingQueue,
@@ -120,6 +133,8 @@ export function PrinterBridgePanel({
   const [manualKitchenName, setManualKitchenName] = useState('');
   const [manualReceiptName, setManualReceiptName] = useState('');
   const [syncBusy, setSyncBusy] = useState(false);
+  const [syncPrintNowBusy, setSyncPrintNowBusy] = useState(false);
+  const [retryingJobId, setRetryingJobId] = useState<number | null>(null);
   const [clearingQueue, setClearingQueue] = useState(false);
   const [deletingAllQueue, setDeletingAllQueue] = useState(false);
   const [deletingJobId, setDeletingJobId] = useState<number | null>(null);
@@ -128,6 +143,21 @@ export function PrinterBridgePanel({
   const [previewWidthMm, setPreviewWidthMm] = useState<58 | 80>(settings.paperWidthMm);
   const [testPrintingKind, setTestPrintingKind] = useState<'kot' | 'receipt' | null>(null);
   const [syncMessage, setSyncMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    const extK = settings.kitchenPrinters?.filter(Boolean) || [];
+    const extR = settings.receiptPrinters?.filter(Boolean) || [];
+    if (extK.length === 0 && extR.length === 0) return;
+    setRoutes((prev) => {
+      const sameK = JSON.stringify(prev.kitchenPrinters) === JSON.stringify(extK);
+      const sameR = JSON.stringify(prev.receiptPrinters) === JSON.stringify(extR);
+      if (sameK && sameR) return prev;
+      return {
+        kitchenPrinters: extK.length > 0 ? extK : prev.kitchenPrinters,
+        receiptPrinters: extR.length > 0 ? extR : prev.receiptPrinters,
+      };
+    });
+  }, [settings.kitchenPrinters, settings.receiptPrinters]);
 
   const commitRoutes = (next: LocalPrinterRoutes) => {
     const deduped: LocalPrinterRoutes = {
@@ -452,6 +482,77 @@ export function PrinterBridgePanel({
     }
   };
 
+  const handleSyncAndPrintQueueNow = async () => {
+    setSyncPrintNowBusy(true);
+    setSyncMessage(null);
+    try {
+      let requeued = 0;
+      if (settings.serverUrl && settings.bridgeToken) {
+        const retryRes = await retryPendingPrintJobsApi(
+          settings.serverUrl,
+          settings.bridgeToken
+        );
+        if (retryRes.ok) {
+          requeued = retryRes.requeued || 0;
+        }
+      }
+      if (window.aghaDesktop?.saveConfig) {
+        await window.aghaDesktop.saveConfig({
+          serverUrl: settings.serverUrl,
+          bridgeToken: settings.bridgeToken,
+          kitchenPrinters: routes.kitchenPrinters,
+          receiptPrinters: routes.receiptPrinters,
+          kitchenPrinterName: routes.kitchenPrinters[0] || '',
+          cashierPrinterName: routes.receiptPrinters[0] || '',
+          paperWidthMm: settings.paperWidthMm,
+          pollIntervalSec: settings.pollIntervalSec,
+          autoPrintEnabled: true,
+        });
+      }
+      if (!settings.autoPrintEnabled) {
+        onUpdateSettings({ autoPrintEnabled: true });
+      }
+      await onTriggerSyncAndPrint?.();
+      setSyncMessage({
+        ok: true,
+        text: window.aghaDesktop
+          ? `Synced live queue & ran Windows auto-print check${requeued > 0 ? ` (${requeued} stalled/failed job(s) re-queued)` : ''}.`
+          : `Queue synced${requeued > 0 ? ` (${requeued} job(s) re-queued)` : ''}. Open Agha POS Desktop (.exe) on the counter PC for silent Windows auto-printing.`,
+      });
+    } finally {
+      setSyncPrintNowBusy(false);
+    }
+  };
+
+  const handleRetrySingleJob = async (job: PrintQueueJob) => {
+    if (job.id > 2147483647 || !settings.serverUrl || !settings.bridgeToken) {
+      onReprintJob(job);
+      return;
+    }
+    setRetryingJobId(job.id);
+    setSyncMessage(null);
+    try {
+      const res = await retryPrintJobApi(settings.serverUrl, settings.bridgeToken, job.id);
+      if (res.ok) {
+        if (window.aghaDesktop?.triggerPollNow) {
+          await window.aghaDesktop.triggerPollNow();
+        }
+        onQueueUpdated?.();
+        setSyncMessage({
+          ok: true,
+          text: `Re-queued ${job.orderNumber} (${job.kind.toUpperCase()}) for auto-printing.`,
+        });
+      } else {
+        setSyncMessage({
+          ok: false,
+          text: res.error || 'Could not re-queue job.',
+        });
+      }
+    } finally {
+      setRetryingJobId(null);
+    }
+  };
+
   const availableForKot = activePrinterNames.filter(
     (p) => !routes.kitchenPrinters.includes(p.name)
   );
@@ -506,6 +607,16 @@ export function PrinterBridgePanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={syncPrintNowBusy}
+            onClick={() => void handleSyncAndPrintQueueNow()}
+            className="btn-secondary btn-md"
+            title="Sync queue and immediately trigger Windows silent auto-print"
+          >
+            <RefreshCw className={`h-[15px] w-[15px] ${syncPrintNowBusy ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+            <span>{syncPrintNowBusy ? 'Printing Queue...' : 'Sync & Print Now'}</span>
+          </button>
           {onTestSound && (
             <button
               type="button"
@@ -527,6 +638,49 @@ export function PrinterBridgePanel({
           </button>
         </div>
       </div>
+
+      {typeof window !== 'undefined' && window.aghaDesktop && (
+        <div
+          className={`rounded-xl border px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2 ${
+            pollerStatus?.lastError
+              ? 'border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200'
+              : settings.autoPrintEnabled
+              ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200'
+              : 'border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 text-slate-700 dark:text-zinc-300'
+          }`}
+        >
+          <div className="space-y-0.5">
+            <div className="font-semibold">
+              {settings.autoPrintEnabled
+                ? `Windows Auto-Print Bridge Active · ${
+                    pollerStatus?.lastPollAt
+                      ? `Last check ${new Date(pollerStatus.lastPollAt).toLocaleTimeString('en-PK', {
+                          timeZone: 'Asia/Karachi',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          second: '2-digit',
+                        })}`
+                      : 'Polling server print queue...'
+                  }`
+                : 'Windows Auto-Print Bridge Paused — click "Auto-Print Active" below to resume automatic printing'}
+            </div>
+            {pollerStatus?.lastPrintedOrder && (
+              <div className="opacity-85">
+                Last auto-printed: {pollerStatus.lastPrintedOrder} ({pollerStatus.lastPrintedKind}) on{' '}
+                <span className="font-mono">{pollerStatus.lastPrinterUsed || 'Windows Default'}</span>
+              </div>
+            )}
+            {pollerStatus?.lastError && (
+              <div className="font-medium text-red-700 dark:text-red-300">
+                Bridge Notice: {pollerStatus.lastError}
+              </div>
+            )}
+          </div>
+          <span className="font-mono text-[11px] font-semibold">
+            {pollerStatus?.printedCount ? `${pollerStatus.printedCount} printed this session` : 'Ready'}
+          </span>
+        </div>
+      )}
 
       {syncMessage && (
         <div
@@ -1059,6 +1213,21 @@ export function PrinterBridgePanel({
                     </td>
                     <td className="py-2.5 text-right">
                       <div className="inline-flex items-center justify-end gap-1.5">
+                        {(job.status === 'failed' || job.status === 'printing') && (
+                          <button
+                            type="button"
+                            disabled={retryingJobId === job.id}
+                            onClick={() => void handleRetrySingleJob(job)}
+                            className="btn-secondary btn-sm"
+                            title="Re-queue this job for auto-printing"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${retryingJobId === job.id ? 'animate-spin' : ''}`}
+                              strokeWidth={1.75}
+                            />
+                            <span>{retryingJobId === job.id ? 'Retrying...' : 'Retry'}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {

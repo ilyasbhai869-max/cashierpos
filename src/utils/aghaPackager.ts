@@ -1017,7 +1017,18 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
                  WHERE q.status='queued' AND ((q.order_id > 0 AND o.id IS NULL) OR o.status='Cancelled')"
             );
 
-            // Strict at-most-once claim: NEVER auto-requeue 'printing' jobs back to 'queued'
+            // Recover any orphaned 'printing' job that crashed/stalled > 90s (PC ledger agha-printed-jobs.json prevents duplicate paper)
+            try {
+                $pdo->exec(
+                    "UPDATE ilayas_printer_queue
+                     SET status='queued', error_message=''
+                     WHERE status='printing'
+                       AND claimed_at IS NOT NULL
+                       AND claimed_at < DATE_SUB(NOW(), INTERVAL 90 SECOND)
+                       AND attempt_count < 3"
+                );
+            } catch (Throwable $ignore) {}
+
             $query = $pdo->query("SELECT * FROM ilayas_printer_queue WHERE status='queued' ORDER BY id ASC LIMIT 1 FOR UPDATE");
             $job = $query->fetch();
             if (!$job) {
@@ -1202,6 +1213,27 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
         $reply(['ok' => true, 'deleted' => $deleted, 'cursor_order_id' => $latestId]);
     }
 
+    if ($action === 'retry_job') {
+        $jobId = (int)($_POST['job_id'] ?? $_GET['job_id'] ?? $jsonBody['job_id'] ?? 0);
+        if ($jobId < 1) {
+            $reply(['ok' => false, 'error' => 'Invalid job_id.'], 422);
+        }
+        $stmt = $pdo->prepare("UPDATE ilayas_printer_queue SET status='queued',error_message='',claimed_at=NULL,completed_at=NULL WHERE id=?");
+        $stmt->execute([$jobId]);
+        $reply(['ok' => true, 'job_id' => $jobId, 'requeued' => $stmt->rowCount()]);
+    }
+
+    if ($action === 'retry_pending') {
+        $stmt = $pdo->prepare(
+            "UPDATE ilayas_printer_queue
+             SET status='queued',error_message='',claimed_at=NULL,completed_at=NULL
+             WHERE status='printing'
+                OR (status='failed' AND requested_at >= DATE_SUB(NOW(), INTERVAL 12 HOUR) AND (error_message IS NULL OR error_message NOT LIKE 'Cleared by%' AND error_message NOT LIKE 'Skipped:%'))"
+        );
+        $stmt->execute();
+        $reply(['ok' => true, 'requeued' => $stmt->rowCount()]);
+    }
+
     if ($action === 'job_status') {
         $queueId = (int)($_GET['queue_id'] ?? $_POST['queue_id'] ?? $jsonBody['queue_id'] ?? 0);
         if ($queueId < 1) $reply(['ok' => false, 'error' => 'Invalid queue_id.'], 422);
@@ -1250,7 +1282,7 @@ if ($providedToken !== '' && $bridgeToken !== '' && hash_equals($bridgeToken, $p
 
 // 2) Waiter Phone browser session flow
 if (!in_array($action, ['enqueue', 'status'], true)) {
-    if (in_array($action, ['claim', 'complete', 'clear_pending', 'sync_cursor', 'mobile_enqueue', 'waiter_enqueue', 'manager_enqueue', 'reprint', 'print_report', 'custom_enqueue', 'delete_job', 'clear_all', 'job_status', 'list'], true)) {
+    if (in_array($action, ['claim', 'complete', 'clear_pending', 'sync_cursor', 'retry_job', 'retry_pending', 'mobile_enqueue', 'waiter_enqueue', 'manager_enqueue', 'reprint', 'print_report', 'custom_enqueue', 'delete_job', 'clear_all', 'job_status', 'list'], true)) {
         $reply(['ok' => false, 'error' => 'Invalid or missing X-Printer-Token.'], 403);
     }
     $reply(['ok' => false, 'error' => 'Printer helper connection was rejected.'], 403);
@@ -3704,8 +3736,14 @@ export function getPhpApiFiles(): PhpSnippetFile[] {
 export function buildElectronMainJs(settings: PrinterBridgeSettings): string {
   return `const { app, BrowserWindow, ipcMain } = require('electron');
 const http = require('http');
+const os = require('os');
 const path = require('path');
 const fs = require('fs');
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+}
 
 let mainWindow = null;
 let bridgeConfig = {
@@ -3713,10 +3751,84 @@ let bridgeConfig = {
   bridgeToken: ${JSON.stringify(settings.bridgeToken)},
   kitchenPrinterName: ${JSON.stringify(settings.kitchenPrinterName)},
   cashierPrinterName: ${JSON.stringify(settings.cashierPrinterName)},
+  kitchenPrinters: ${JSON.stringify(settings.kitchenPrinters || [])},
+  receiptPrinters: ${JSON.stringify(settings.receiptPrinters || [])},
   paperWidthMm: ${settings.paperWidthMm},
   pollIntervalSec: ${settings.pollIntervalSec},
   autoPrintEnabled: ${settings.autoPrintEnabled}
 };
+
+let pollerStatus = {
+  isDesktop: true,
+  running: false,
+  isPolling: false,
+  lastPollAt: null,
+  lastPollOk: null,
+  lastError: '',
+  lastPrintedOrder: '',
+  lastPrintedKind: '',
+  lastPrintedAt: null,
+  lastPrinterUsed: '',
+  printedCount: 0,
+  activePrintersCount: 0
+};
+
+function emitPollerStatus(extraEvent) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('agha:poller-status', { status: pollerStatus, event: extraEvent || null });
+    } catch (_) {}
+  }
+}
+
+const VIRTUAL_PRINTER_RE = /(microsoft print to pdf|microsoft xps|onenote|fax|send to onenote|adobe pdf|foxit|cutepdf|pdfcreator)/i;
+const PLACEHOLDER_PRINTER_NAMES = new Set(['', 'default printer', 'windows default', 'xp-80c kitchen', 'xp-80c counter']);
+
+function filterActivePrinters(printers) {
+  const all = Array.isArray(printers) ? printers : [];
+  const nonVirtual = all.filter((p) => {
+    const name = String(p?.name || '').trim();
+    return Boolean(name) && !VIRTUAL_PRINTER_RE.test(name);
+  });
+  const readyPhysical = nonVirtual.filter((p) => !(typeof p.status === 'number' && (p.status === 5 || (p.status & 0x80) !== 0)));
+  const chosen = readyPhysical.length > 0 ? readyPhysical : nonVirtual.length > 0 ? nonVirtual : all;
+  return chosen.slice().sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
+}
+
+async function getInstalledPrintersSafe() {
+  if (!mainWindow || mainWindow.isDestroyed()) return { raw: [], active: [] };
+  try {
+    const raw = await mainWindow.webContents.getPrintersAsync();
+    const active = filterActivePrinters(raw);
+    pollerStatus.activePrintersCount = active.length;
+    return { raw: Array.isArray(raw) ? raw : [], active };
+  } catch (_) {
+    return { raw: [], active: [] };
+  }
+}
+
+async function resolvePrinterDeviceName(requestedName) {
+  const { raw, active } = await getInstalledPrintersSafe();
+  const cleaned = String(requestedName || '').trim();
+  const lowered = cleaned.toLowerCase();
+  if (cleaned && !PLACEHOLDER_PRINTER_NAMES.has(lowered)) {
+    const exactPhysical = active.find((p) => p.name === cleaned);
+    if (exactPhysical) return exactPhysical.name;
+    const exactRaw = raw.find((p) => p.name === cleaned);
+    if (exactRaw) return exactRaw.name;
+    const ciPhysical = active.find((p) => String(p.name || '').trim().toLowerCase() === lowered);
+    if (ciPhysical) return ciPhysical.name;
+    const partialPhysical = active.find((p) => {
+      const pn = String(p.name || '').trim().toLowerCase();
+      return pn.includes(lowered) || lowered.includes(pn);
+    });
+    if (partialPhysical) return partialPhysical.name;
+  }
+  const defaultPhysical = active.find((p) => p.isDefault) || active[0];
+  if (defaultPhysical?.name) return defaultPhysical.name;
+  const anyDefault = raw.find((p) => p.isDefault) || raw[0];
+  return anyDefault?.name ? String(anyDefault.name) : '';
+}
 
 const configPath = path.join(app.getPath('userData'), 'agha-pos-bridge.json');
 try {
@@ -3726,8 +3838,8 @@ try {
 } catch (_) {}
 
 function saveConfig(next) {
-  bridgeConfig = { ...bridgeConfig, ...next };
-  fs.writeFileSync(configPath, JSON.stringify(bridgeConfig, null, 2));
+  bridgeConfig = { ...bridgeConfig, ...(next || {}) };
+  try { fs.writeFileSync(configPath, JSON.stringify(bridgeConfig, null, 2)); } catch (_) {}
 }
 
 // Local HTTP Printer Discovery Server (127.0.0.1:38471/printers)
@@ -3739,14 +3851,15 @@ function startLocalPrinterServer() {
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
     if (req.url === '/printers' && req.method === 'GET') {
-      const printers = mainWindow ? await mainWindow.webContents.getPrintersAsync() : [];
+      const { active } = await getInstalledPrintersSafe();
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, printers: printers.map(p => ({ name: p.name, isDefault: p.isDefault })) }));
+      res.end(JSON.stringify({ ok: true, printers: active.map(p => ({ name: p.name, displayName: p.displayName || p.name, isDefault: Boolean(p.isDefault), status: p.status })) }));
       return;
     }
     res.writeHead(404);
     res.end('Not found');
   });
+  server.on('error', () => {});
   server.listen(38471, '127.0.0.1');
 }
 
@@ -3885,25 +3998,28 @@ function buildHtmlFromServerTicket(ticket, wMm, logoDataUrl) {
     '<div class="foot-row"><span>Print Count: ' + (ticket.print_count || 1) + '</span><span>+923098386362</span></div></body></html>';
 }
 
+let cachedLogoDataUrl = null;
+function getLogoDataUrl() {
+  if (cachedLogoDataUrl !== null) return cachedLogoDataUrl;
+  const candidates = [path.join(__dirname, 'assets', 'agha-logo.webp'), path.join(__dirname, 'assets', 'icon.png')];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) {
+        const ext = c.endsWith('.png') ? 'png' : 'webp';
+        cachedLogoDataUrl = 'data:image/' + ext + ';base64,' + fs.readFileSync(c).toString('base64');
+        return cachedLogoDataUrl;
+      }
+    } catch (_) {}
+  }
+  cachedLogoDataUrl = '';
+  return '';
+}
+
 async function printThermalLinesSilent(job) {
   const rawW = Number(bridgeConfig.paperWidthMm || job.paper_width_mm || 80);
   const wMm = rawW <= 60 ? 58 : 80;
   const is58 = wMm === 58;
-
-  const win = new BrowserWindow({
-    show: false,
-    width: is58 ? 220 : 320,
-    height: 820,
-    backgroundColor: '#ffffff',
-    webPreferences: { sandbox: false }
-  });
-
-  const logoPath = path.join(__dirname, 'assets', 'agha-logo.webp');
-  let logoDataUrl = '';
-  if (fs.existsSync(logoPath)) {
-    const b64 = fs.readFileSync(logoPath).toString('base64');
-    logoDataUrl = 'data:image/webp;base64,' + b64;
-  }
+  const logoDataUrl = getLogoDataUrl();
 
   let html = '';
   if (job.html && typeof job.html === 'string') {
@@ -3931,18 +4047,52 @@ async function printThermalLinesSilent(job) {
       logoTag + linesHtml + '</body></html>';
   }
 
-  await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
-  const targetPrinter = job.printer_name || (job.kind === 'kot' ? bridgeConfig.kitchenPrinterName : bridgeConfig.cashierPrinterName) || '';
+  const localRolePrinter = job.kind === 'kot' ? bridgeConfig.kitchenPrinterName : bridgeConfig.cashierPrinterName;
+  const targetPrinter = await resolvePrinterDeviceName(job.printer_name || localRolePrinter || '');
+  const tmpHtmlPath = path.join(os.tmpdir(), 'agha-ticket-' + Date.now() + '-' + Math.random().toString(36).slice(2) + '.html');
+  let win = null;
 
-  return new Promise((resolve) => {
-    win.webContents.print(
-      { silent: true, printBackground: true, deviceName: targetPrinter || undefined, margins: { marginType: 'none' } },
-      (success, failureReason) => {
-        win.close();
-        resolve({ ok: success, error: failureReason || '' });
+  try {
+    fs.writeFileSync(tmpHtmlPath, html, 'utf8');
+    win = new BrowserWindow({
+      show: false,
+      width: is58 ? 220 : 320,
+      height: 820,
+      backgroundColor: '#ffffff',
+      webPreferences: { sandbox: false, backgroundThrottling: false }
+    });
+    await win.loadFile(tmpHtmlPath);
+    try {
+      await win.webContents.executeJavaScript(
+        'Promise.all([(document.fonts&&document.fonts.ready)?document.fonts.ready.catch(function(){}):Promise.resolve(),Promise.all(Array.prototype.slice.call(document.images||[]).map(function(img){if(img.complete)return Promise.resolve();return new Promise(function(r){img.onload=r;img.onerror=r;setTimeout(r,1200);});}))]).then(function(){return new Promise(function(r){setTimeout(r,120);});});'
+      );
+    } catch (_) {
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    return await new Promise((resolve) => {
+      let settled = false;
+      const finish = (ok, err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(guard);
+        resolve({ ok, error: err || '', printerUsed: targetPrinter });
+      };
+      const guard = setTimeout(() => finish(false, 'Windows print spooler timed out (18s)'), 18000);
+      try {
+        win.webContents.print(
+          { silent: true, printBackground: true, deviceName: targetPrinter || undefined, margins: { marginType: 'none' } },
+          (success, failureReason) => finish(Boolean(success), failureReason || '')
+        );
+      } catch (e) {
+        finish(false, e && e.message ? e.message : 'Print failed');
       }
-    );
-  });
+    });
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : 'Failed to render thermal ticket', printerUsed: targetPrinter };
+  } finally {
+    if (win && !win.isDestroyed()) { try { win.destroy(); } catch (_) {} }
+    try { if (fs.existsSync(tmpHtmlPath)) fs.unlinkSync(tmpHtmlPath); } catch (_) {}
+  }
 }
 
 // Persistent disk ledger + sequential polling + 3x ACK retry (zero expiry, zero duplicates)
@@ -3962,14 +4112,20 @@ function recordPrintedJobId(jobId) {
   try { fs.writeFileSync(ledgerPath, JSON.stringify(Array.from(printedJobIds))); } catch (_) {}
 }
 
+function buildAuthHeaders() {
+  const token = String(bridgeConfig.bridgeToken || '').trim();
+  return { 'X-Printer-Token': token, Authorization: 'Bearer ' + token };
+}
+
 async function sendCompleteAckWithRetry(endpoint, payload) {
   for (const delay of [0, 700, 1800]) {
     if (delay > 0) await new Promise((r) => setTimeout(r, delay));
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'X-Printer-Token': bridgeConfig.bridgeToken },
-        body: new URLSearchParams(payload)
+        headers: buildAuthHeaders(),
+        body: new URLSearchParams(payload),
+        signal: AbortSignal.timeout(10000)
       });
       if (res.ok) return true;
     } catch (_) {}
@@ -3979,33 +4135,61 @@ async function sendCompleteAckWithRetry(endpoint, payload) {
 
 let isPollingQueue = false;
 let pollTimer = null;
-function scheduleNextPoll() {
+function scheduleNextPoll(delayOverrideMs) {
   if (pollTimer) clearTimeout(pollTimer);
-  pollTimer = setTimeout(() => { void pollPhpPrinterQueue(); }, Math.max(2000, (bridgeConfig.pollIntervalSec || 4) * 1000));
+  const defaultMs = Math.max(2000, (bridgeConfig.pollIntervalSec || 4) * 1000);
+  const delayMs = typeof delayOverrideMs === 'number' ? Math.max(150, delayOverrideMs) : defaultMs;
+  pollTimer = setTimeout(() => { void pollPhpPrinterQueue(); }, delayMs);
 }
 
-// Mobile + Website -> agha.pizza PHP Server -> PC Connected Printer Auto-Print Poller
+// Mobile + Website + Waiter -> agha.pizza PHP Server -> PC Connected Printer Auto-Print Poller
 async function pollPhpPrinterQueue() {
   if (isPollingQueue) return;
   if (!bridgeConfig.autoPrintEnabled || !bridgeConfig.serverUrl || !bridgeConfig.bridgeToken) {
+    pollerStatus.running = false;
+    pollerStatus.isPolling = false;
+    emitPollerStatus();
     scheduleNextPoll();
     return;
   }
   isPollingQueue = true;
+  pollerStatus.running = true;
+  pollerStatus.isPolling = true;
+  let claimedJob = false;
   const endpoint = bridgeConfig.serverUrl.replace(/\\/+$/, '') + '/admin/api/printer-queue.php';
   try {
     const claimBody = new URLSearchParams({ action: 'claim' });
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'X-Printer-Token': bridgeConfig.bridgeToken },
-      body: claimBody
+      headers: buildAuthHeaders(),
+      body: claimBody,
+      signal: AbortSignal.timeout(10000)
     });
     const raw = await res.text();
     let data = null;
     try { data = raw ? JSON.parse(raw) : null; } catch (_) { data = null; }
-    if (!data || !data.ok || !data.job) return;
+    pollerStatus.lastPollAt = new Date().toISOString();
+    if (!res.ok || !data || !data.ok) {
+      pollerStatus.lastPollOk = false;
+      pollerStatus.lastError = (data && data.error) || ('HTTP ' + res.status + ' from printer-queue.php');
+      emitPollerStatus();
+      return;
+    }
+    pollerStatus.lastPollOk = true;
+    if (!data.job) {
+      pollerStatus.lastError = '';
+      emitPollerStatus();
+      return;
+    }
 
+    claimedJob = true;
     const jobId = Number(data.job.id || 0);
+    let parsedJobPayload = data.job.job;
+    if (typeof parsedJobPayload === 'string') {
+      try { parsedJobPayload = JSON.parse(parsedJobPayload); } catch (_) { parsedJobPayload = {}; }
+    }
+    if (!parsedJobPayload || typeof parsedJobPayload !== 'object') parsedJobPayload = {};
+
     if (printedJobIds.has(jobId)) {
       await sendCompleteAckWithRetry(endpoint, {
         action: 'complete',
@@ -4014,30 +4198,70 @@ async function pollPhpPrinterQueue() {
         printer_name: data.job.printer_name || '',
         error: ''
       });
+      emitPollerStatus({ type: 'job_acked', jobId, ok: true });
       return;
     }
 
-    const result = await printThermalLinesSilent({
-      kind: data.job.kind,
-      printer_name: data.job.printer_name,
-      paper_width_mm: bridgeConfig.paperWidthMm || data.job.paper_width_mm,
-      lines: data.job.job?.lines || [],
-      ticket: data.job.job?.ticket || null
-    });
+    const roleList = data.job.kind === 'kot'
+      ? (Array.isArray(bridgeConfig.kitchenPrinters) && bridgeConfig.kitchenPrinters.length > 0 ? bridgeConfig.kitchenPrinters : (bridgeConfig.kitchenPrinterName ? [bridgeConfig.kitchenPrinterName] : []))
+      : (Array.isArray(bridgeConfig.receiptPrinters) && bridgeConfig.receiptPrinters.length > 0 ? bridgeConfig.receiptPrinters : (bridgeConfig.cashierPrinterName ? [bridgeConfig.cashierPrinterName] : []));
+    const rawTargets = roleList.length > 0 ? roleList : [data.job.printer_name || ''];
+    const resolvedTargets = [];
+    for (const c of rawTargets) {
+      const r = await resolvePrinterDeviceName(c);
+      if (!resolvedTargets.includes(r)) resolvedTargets.push(r);
+    }
+    if (resolvedTargets.length === 0) resolvedTargets.push('');
 
-    if (result.ok) recordPrintedJobId(jobId);
+    let anyPrinted = false;
+    const usedPrinters = [];
+    const errors = [];
+    for (const printerName of resolvedTargets) {
+      const resPrint = await printThermalLinesSilent({
+        kind: data.job.kind,
+        printer_name: printerName,
+        paper_width_mm: bridgeConfig.paperWidthMm || data.job.paper_width_mm,
+        lines: parsedJobPayload.lines || data.job.lines || [],
+        ticket: parsedJobPayload.ticket || data.job.ticket || null
+      });
+      if (resPrint.ok) {
+        anyPrinted = true;
+        if (resPrint.printerUsed) usedPrinters.push(resPrint.printerUsed);
+      } else if (resPrint.error) {
+        errors.push((printerName || 'Default') + ': ' + resPrint.error);
+      }
+    }
+
+    if (anyPrinted) {
+      recordPrintedJobId(jobId);
+      const orderNum = (parsedJobPayload.ticket && parsedJobPayload.ticket.order_number) || parsedJobPayload.title || ('JOB-' + jobId);
+      pollerStatus.lastPrintedOrder = String(orderNum);
+      pollerStatus.lastPrintedKind = String(data.job.kind || '').toUpperCase();
+      pollerStatus.lastPrintedAt = new Date().toISOString();
+      pollerStatus.lastPrinterUsed = usedPrinters.join(', ') || 'Windows Default';
+      pollerStatus.printedCount += 1;
+      pollerStatus.lastError = '';
+    } else {
+      pollerStatus.lastError = errors.join(' | ') || 'Windows printer rejected the job.';
+    }
 
     await sendCompleteAckWithRetry(endpoint, {
       action: 'complete',
       job_id: String(jobId),
-      result: result.ok ? 'printed' : 'failed',
-      printer_name: data.job.printer_name || bridgeConfig.cashierPrinterName || '',
-      error: result.error || ''
+      result: anyPrinted ? 'printed' : 'failed',
+      printer_name: usedPrinters.join(', ') || resolvedTargets.filter(Boolean).join(', ') || '',
+      error: anyPrinted ? '' : (errors.join(' | ') || 'Printer rejected the job.')
     });
-  } catch (_) {
+    emitPollerStatus({ type: 'job_completed', jobId, ok: anyPrinted, printerUsed: usedPrinters.join(', '), error: anyPrinted ? '' : pollerStatus.lastError });
+  } catch (err) {
+    pollerStatus.lastPollAt = new Date().toISOString();
+    pollerStatus.lastPollOk = false;
+    pollerStatus.lastError = err && err.message ? err.message : 'Auto-print poll failed';
+    emitPollerStatus();
   } finally {
     isPollingQueue = false;
-    scheduleNextPoll();
+    pollerStatus.isPolling = false;
+    scheduleNextPoll(claimedJob ? 300 : undefined);
   }
 }
 
@@ -4055,24 +4279,36 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: false
     }
   });
   mainWindow.loadFile(path.join(__dirname, 'app', 'index.html'));
 }
 
 ipcMain.handle('agha:getPrinters', async () => {
-  if (!mainWindow) return [];
-  return mainWindow.webContents.getPrintersAsync();
+  const { active } = await getInstalledPrintersSafe();
+  return active.map(p => ({ name: p.name, displayName: p.displayName || p.name, isDefault: Boolean(p.isDefault), status: p.status }));
 });
 ipcMain.handle('agha:printTicket', async (_ev, job) => printThermalLinesSilent(job));
 ipcMain.handle('agha:getConfig', () => bridgeConfig);
-ipcMain.handle('agha:saveConfig', (_ev, next) => { saveConfig(next); return bridgeConfig; });
+ipcMain.handle('agha:saveConfig', (_ev, next) => {
+  saveConfig(next);
+  if (bridgeConfig.autoPrintEnabled && bridgeConfig.bridgeToken) {
+    scheduleNextPoll(150);
+  } else {
+    pollerStatus.running = false;
+    emitPollerStatus();
+  }
+  return bridgeConfig;
+});
+ipcMain.handle('agha:getPollerStatus', () => pollerStatus);
+ipcMain.handle('agha:triggerPollNow', async () => {
+  if (!isPollingQueue) await pollPhpPrinterQueue();
+  return { ok: true, status: pollerStatus };
+});
 
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-} else {
+if (gotLock) {
   app.on('second-instance', () => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
@@ -4082,7 +4318,7 @@ if (!gotLock) {
   app.whenReady().then(() => {
     createWindow();
     startLocalPrinterServer();
-    scheduleNextPoll();
+    scheduleNextPoll(500);
   });
 }
 
@@ -4472,7 +4708,15 @@ contextBridge.exposeInMainWorld('aghaDesktop', {
   getPrinters: () => ipcRenderer.invoke('agha:getPrinters'),
   printTicket: (job) => ipcRenderer.invoke('agha:printTicket', job),
   getConfig: () => ipcRenderer.invoke('agha:getConfig'),
-  saveConfig: (cfg) => ipcRenderer.invoke('agha:saveConfig', cfg)
+  saveConfig: (cfg) => ipcRenderer.invoke('agha:saveConfig', cfg),
+  getPollerStatus: () => ipcRenderer.invoke('agha:getPollerStatus'),
+  triggerPollNow: () => ipcRenderer.invoke('agha:triggerPollNow'),
+  onPollerEvent: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_ev, payload) => callback(payload);
+    ipcRenderer.on('agha:poller-status', handler);
+    return () => ipcRenderer.removeListener('agha:poller-status', handler);
+  }
 });
 `;
 
