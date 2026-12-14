@@ -125,7 +125,10 @@ export function AghaExeExportPanel({ settings }: AghaExeExportPanelProps) {
         const rel = await relRes.json();
         const assets: GithubReleaseAsset[] = Array.isArray(rel.assets)
           ? rel.assets
-              .filter((a: GithubReleaseAsset) => a.name.toLowerCase().endsWith('.exe'))
+              .filter((a: GithubReleaseAsset) => {
+                const lower = a.name.toLowerCase();
+                return lower.endsWith('.zip') || lower.endsWith('.exe');
+              })
               .map((a: GithubReleaseAsset) => ({
                 id: Number(a.id),
                 name: String(a.name),
@@ -175,11 +178,14 @@ export function AghaExeExportPanel({ settings }: AghaExeExportPanelProps) {
     } catch {}
   };
 
+  const directBothUrl = validRepo
+    ? `https://github.com/${repoSlug}/releases/latest/download/Agha-POS-Both-Software.zip`
+    : '';
   const directPortableUrl = validRepo
-    ? `https://github.com/${repoSlug}/releases/latest/download/Agha-POS-Portable.exe`
+    ? `https://github.com/${repoSlug}/releases/latest/download/Agha-POS-Portable.zip`
     : '';
   const directSetupUrl = validRepo
-    ? `https://github.com/${repoSlug}/releases/latest/download/Agha-POS-Setup.exe`
+    ? `https://github.com/${repoSlug}/releases/latest/download/Agha-POS-Setup.zip`
     : '';
 
   return (
@@ -343,14 +349,23 @@ export function AghaExeExportPanel({ settings }: AghaExeExportPanelProps) {
         )}
 
         {validRepo && (!releaseInfo || releaseInfo.assets.length === 0) && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 pt-1">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 pt-1">
+            <a
+              href={directBothUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn-primary btn-md justify-between"
+            >
+              <span className="truncate font-mono">Agha-POS-Both-Software.zip</span>
+              <Download className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+            </a>
             <a
               href={directPortableUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="btn-dark btn-md justify-between"
             >
-              <span className="truncate font-mono">Agha-POS-Portable.exe</span>
+              <span className="truncate font-mono">Agha-POS-Portable.zip</span>
               <Download className="h-4 w-4 shrink-0" strokeWidth={1.75} />
             </a>
             <a
@@ -359,7 +374,7 @@ export function AghaExeExportPanel({ settings }: AghaExeExportPanelProps) {
               rel="noopener noreferrer"
               className="btn-secondary btn-md justify-between"
             >
-              <span className="truncate font-mono">Agha-POS-Setup.exe</span>
+              <span className="truncate font-mono">Agha-POS-Setup.zip</span>
               <Download className="h-4 w-4 shrink-0" strokeWidth={1.75} />
             </a>
           </div>

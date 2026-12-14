@@ -4143,7 +4143,10 @@ jobs:
       - name: Build Windows Installer & Portable .EXE
         run: |
           npx electron-builder --win nsis portable --config electron-builder.json --publish never
-          Get-ChildItem -Path release -Filter *.exe
+          Compress-Archive -Path "release/Agha-POS-Setup.exe" -DestinationPath "release/Agha-POS-Setup.zip" -Force
+          Compress-Archive -Path "release/Agha-POS-Portable.exe" -DestinationPath "release/Agha-POS-Portable.zip" -Force
+          Compress-Archive -Path "release/Agha-POS-Setup.exe", "release/Agha-POS-Portable.exe" -DestinationPath "release/Agha-POS-Both-Software.zip" -Force
+          Get-ChildItem -Path release -Filter *.zip
 
       - name: Clean Old Actions Artifacts to Free Storage Quota
         continue-on-error: true
@@ -4161,7 +4164,7 @@ jobs:
             Invoke-RestMethod -Method Delete -Uri "\$env:GITHUB_API_URL/repos/\$env:GITHUB_REPOSITORY/actions/artifacts/\$(\$art.id)" -Headers \$headers | Out-Null
           }
 
-      - name: Publish Direct .EXE Download Release
+      - name: Publish Direct .ZIP Download Release
         shell: pwsh
         env:
           GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
@@ -4169,33 +4172,40 @@ jobs:
           \$ErrorActionPreference = 'Continue'
           \$tag = 'latest'
           \$notes = [string]::Join([char]10, @(
-            'Direct Windows builds for **Agha POS (agha.pizza)**:',
-            '- **Agha-POS-Portable.exe** - Double-click and run immediately (no installation required)',
-            '- **Agha-POS-Setup.exe** - Full Windows installer with Desktop & Start Menu shortcut'
+            'Direct Windows release ZIPs for **Agha POS (agha.pizza)**:',
+            '- **Agha-POS-Both-Software.zip** - Contains both Setup Installer + Portable Edition',
+            '- **Agha-POS-Portable.zip** - Portable version (extract and run immediately)',
+            '- **Agha-POS-Setup.zip** - Full Windows Installer ZIP'
           ))
+          \$assets = @(
+            'release/Agha-POS-Both-Software.zip',
+            'release/Agha-POS-Setup.zip',
+            'release/Agha-POS-Portable.zip'
+          )
           \$null = gh release view \$tag --repo \$env:GITHUB_REPOSITORY 2>&1
           if (\$LASTEXITCODE -ne 0) {
-            gh release create \$tag release/Agha-POS-Setup.exe release/Agha-POS-Portable.exe --repo \$env:GITHUB_REPOSITORY --title "Agha POS Windows Desktop (.EXE)" --notes \$notes --latest
+            gh release create \$tag @assets --repo \$env:GITHUB_REPOSITORY --title "Agha POS Windows Release (.ZIP)" --notes \$notes --latest
           } else {
-            gh release upload \$tag release/Agha-POS-Setup.exe release/Agha-POS-Portable.exe --repo \$env:GITHUB_REPOSITORY --clobber
-            gh release edit \$tag --repo \$env:GITHUB_REPOSITORY --title "Agha POS Windows Desktop (.EXE)" --notes \$notes --latest
+            gh release upload \$tag @assets --repo \$env:GITHUB_REPOSITORY --clobber
+            gh release edit \$tag --repo \$env:GITHUB_REPOSITORY --title "Agha POS Windows Release (.ZIP)" --notes \$notes --latest
           }
           if (\$LASTEXITCODE -ne 0) {
             Write-Error "Failed to publish GitHub Release. Enable Repo Settings -> Actions -> General -> Workflow permissions -> Read and write permissions."
             exit 1
           }
 
-      - name: Upload .EXE Build Artifacts (Optional)
+      - name: Upload .ZIP Build Artifacts (Optional)
         if: \${{ github.event_name == 'workflow_dispatch' && inputs.upload_artifact == true }}
         continue-on-error: true
         uses: actions/upload-artifact@v6
         with:
-          name: Agha-POS-Windows-EXE
+          name: Agha-POS-Windows-ZIP
           retention-days: 1
           if-no-files-found: error
           path: |
-            release/Agha-POS-Setup.exe
-            release/Agha-POS-Portable.exe
+            release/Agha-POS-Both-Software.zip
+            release/Agha-POS-Setup.zip
+            release/Agha-POS-Portable.zip
 `;
 }
 
@@ -4487,7 +4497,12 @@ jobs:
         with:
           node-version: '22'
       - run: npm install --legacy-peer-deps --no-audit --no-fund
-      - run: npx electron-builder --win nsis portable --publish never
+      - shell: pwsh
+        run: |
+          npx electron-builder --win nsis portable --publish never
+          Compress-Archive -Path "release/Agha-POS-Setup.exe" -DestinationPath "release/Agha-POS-Setup.zip" -Force
+          Compress-Archive -Path "release/Agha-POS-Portable.exe" -DestinationPath "release/Agha-POS-Portable.zip" -Force
+          Compress-Archive -Path "release/Agha-POS-Setup.exe", "release/Agha-POS-Portable.exe" -DestinationPath "release/Agha-POS-Both-Software.zip" -Force
       - continue-on-error: true
         shell: pwsh
         env:
@@ -4506,16 +4521,22 @@ jobs:
           \$ErrorActionPreference = 'Continue'
           \$tag = 'latest'
           \$notes = [string]::Join([char]10, @(
-            'Direct Windows builds for **Agha POS (agha.pizza)**:',
-            '- **Agha-POS-Portable.exe** - Double-click and run immediately (no installation required)',
-            '- **Agha-POS-Setup.exe** - Full Windows installer with Desktop & Start Menu shortcut'
+            'Direct Windows release ZIPs for **Agha POS (agha.pizza)**:',
+            '- **Agha-POS-Both-Software.zip** - Contains both Setup Installer + Portable Edition',
+            '- **Agha-POS-Portable.zip** - Portable version (extract and run immediately)',
+            '- **Agha-POS-Setup.zip** - Full Windows Installer ZIP'
           ))
+          \$assets = @(
+            'release/Agha-POS-Both-Software.zip',
+            'release/Agha-POS-Setup.zip',
+            'release/Agha-POS-Portable.zip'
+          )
           \$null = gh release view \$tag --repo \$env:GITHUB_REPOSITORY 2>&1
           if (\$LASTEXITCODE -ne 0) {
-            gh release create \$tag release/Agha-POS-Setup.exe release/Agha-POS-Portable.exe --repo \$env:GITHUB_REPOSITORY --title "Agha POS Windows Desktop (.EXE)" --notes \$notes --latest
+            gh release create \$tag @assets --repo \$env:GITHUB_REPOSITORY --title "Agha POS Windows Release (.ZIP)" --notes \$notes --latest
           } else {
-            gh release upload \$tag release/Agha-POS-Setup.exe release/Agha-POS-Portable.exe --repo \$env:GITHUB_REPOSITORY --clobber
-            gh release edit \$tag --repo \$env:GITHUB_REPOSITORY --title "Agha POS Windows Desktop (.EXE)" --notes \$notes --latest
+            gh release upload \$tag @assets --repo \$env:GITHUB_REPOSITORY --clobber
+            gh release edit \$tag --repo \$env:GITHUB_REPOSITORY --title "Agha POS Windows Release (.ZIP)" --notes \$notes --latest
           }
           if (\$LASTEXITCODE -ne 0) {
             Write-Error "Failed to publish GitHub Release. Enable Repo Settings -> Actions -> General -> Workflow permissions -> Read and write permissions."
